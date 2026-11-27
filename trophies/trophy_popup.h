@@ -5,17 +5,24 @@
  * frame, sharp and unblurred (start_overlay_popup, overlay_tick). Otherwise, as before, it is written as RGBA16F into
  * a host-visible staging buffer and the render hook (AFTER_UPSCALE) copies it onto the picture with
  * vkCmdCopyBufferToImage. A copy has no alpha blend, so:
- *   - the rounded shape is made by copying only the pixels inside it, one span per row (hard edge, no fade);
+ *   - the card is copied one span per row (a plain rectangle here, hard edge, no fade);
  *   - the card slides in from the left edge and out again (no fade: that needs a compute shader).
  * The hook only records transfer work, as the plugin API requires.
+ *
+ * The player's own images live in <plugin dir>/icons/ (the "Open image folder" button opens it):
+ *   bb.<ext>           the right-hand mark, drawn as it is (no circle, no ring) instead of the default BB mark;
+ *   trophy00..39.<ext> the icon of one trophy, instead of the game's own.
+ * <ext> is any image type Windows can read (png, jpg, bmp, gif, tiff, ico, webp with its codec), in any size: the
+ * image is scaled to fit, keeping its proportions.
  */
 #include "png_lite.h"
-#include "trophy_font.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
 #include <vulkan/vulkan.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <wincodec.h>
+#else
 #include <time.h>
 #endif
 
@@ -38,6 +45,92 @@ static uint64_t now_ms(void) {
 
 /* ---------- icons ---------- */
 
+#ifdef _WIN32
+/* WIC (Windows Imaging Component) reads png, jpg, bmp, gif, tiff, ico and, where its codec is installed, webp. The GUIDs
+ * are written out here, and ole32 is loaded at run time, so nothing extra has to be linked. */
+static const GUID k_clsid_wic_factory = {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};
+static const GUID k_iid_wic_factory = {0xec5ec8a9, 0xc395, 0x4314, {0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}};
+static const GUID k_wic_pbgra = {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10}};
+static const GUID k_wic_rgba = {0xf5c7ad2d, 0x6a8d, 0x43dd, {0xa7, 0xa8, 0xa2, 0x99, 0x35, 0x26, 0x1a, 0xe9}};
+
+typedef HRESULT (WINAPI *CoInitializeEx_t)(LPVOID, DWORD);
+typedef void (WINAPI *CoUninitialize_t)(void);
+typedef HRESULT (WINAPI *CoCreateInstance_t)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+
+/* The image file at `path` (UTF-8) as RGBA8 (straight alpha), scaled to fit inside bw x bh with its proportions kept
+ * (smaller ones are enlarged, larger ones shrunk). *w x *h is the result's size. malloc'd; NULL when it cannot be read. */
+static unsigned char* load_image_fit(const char* path, int bw, int bh, int* w, int* h) {
+    wchar_t wp[1100];
+    if (bw < 1 || bh < 1 || MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 1100) == 0) return NULL;
+    HMODULE ole = LoadLibraryA("ole32.dll"); /* loaded here, so no extra library has to be linked */
+    if (!ole) return NULL;
+    CoInitializeEx_t co_init = (CoInitializeEx_t)(void*)GetProcAddress(ole, "CoInitializeEx");
+    CoUninitialize_t co_uninit = (CoUninitialize_t)(void*)GetProcAddress(ole, "CoUninitialize");
+    CoCreateInstance_t co_create = (CoCreateInstance_t)(void*)GetProcAddress(ole, "CoCreateInstance");
+    if (!co_init || !co_uninit || !co_create) { FreeLibrary(ole); return NULL; }
+    HRESULT co = co_init(NULL, COINIT_MULTITHREADED);
+    if (FAILED(co) && co != RPC_E_CHANGED_MODE) { FreeLibrary(ole); return NULL; }
+    IWICImagingFactory* fac = NULL;
+    IWICBitmapDecoder* dec = NULL;
+    IWICBitmapFrameDecode* fr = NULL;
+    IWICFormatConverter* c1 = NULL;
+    IWICBitmapScaler* sc = NULL;
+    IWICFormatConverter* c2 = NULL;
+    unsigned char* out = NULL;
+    UINT sw = 0, sh = 0;
+    if (FAILED(co_create(&k_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER, &k_iid_wic_factory, (void**)&fac)) || !fac) goto done;
+    if (FAILED(fac->lpVtbl->CreateDecoderFromFilename(fac, wp, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))) goto done;
+    if (FAILED(dec->lpVtbl->GetFrame(dec, 0, &fr))) goto done;
+    if (FAILED(fr->lpVtbl->GetSize(fr, &sw, &sh)) || sw == 0 || sh == 0) goto done;
+    /* scaled premultiplied: scaling straight alpha would pull the colour of transparent pixels into the edge */
+    if (FAILED(fac->lpVtbl->CreateFormatConverter(fac, &c1))) goto done;
+    if (FAILED(c1->lpVtbl->Initialize(c1, (IWICBitmapSource*)fr, &k_wic_pbgra, WICBitmapDitherTypeNone, NULL, 0.0,
+                                      WICBitmapPaletteTypeCustom))) goto done;
+    {
+        double k = (double)bw / (double)sw;
+        if ((double)bh / (double)sh < k) k = (double)bh / (double)sh;
+        int tw = (int)((double)sw * k + 0.5), th = (int)((double)sh * k + 0.5);
+        if (tw < 1) tw = 1;
+        if (th < 1) th = 1;
+        if (FAILED(fac->lpVtbl->CreateBitmapScaler(fac, &sc))) goto done;
+        if (FAILED(sc->lpVtbl->Initialize(sc, (IWICBitmapSource*)c1, (UINT)tw, (UINT)th, WICBitmapInterpolationModeFant))) goto done;
+        if (FAILED(fac->lpVtbl->CreateFormatConverter(fac, &c2))) goto done;
+        if (FAILED(c2->lpVtbl->Initialize(c2, (IWICBitmapSource*)sc, &k_wic_rgba, WICBitmapDitherTypeNone, NULL, 0.0,
+                                          WICBitmapPaletteTypeCustom))) goto done;
+        size_t bytes = (size_t)tw * (size_t)th * 4;
+        out = (unsigned char*)malloc(bytes);
+        if (out && FAILED(c2->lpVtbl->CopyPixels(c2, NULL, (UINT)tw * 4u, (UINT)bytes, out))) {
+            free(out);
+            out = NULL;
+        }
+        if (out) {
+            *w = tw;
+            *h = th;
+        }
+    }
+done:
+    if (c2) c2->lpVtbl->Release(c2);
+    if (sc) sc->lpVtbl->Release(sc);
+    if (c1) c1->lpVtbl->Release(c1);
+    if (fr) fr->lpVtbl->Release(fr);
+    if (dec) dec->lpVtbl->Release(dec);
+    if (fac) fac->lpVtbl->Release(fac);
+    if (SUCCEEDED(co)) co_uninit();
+    FreeLibrary(ole);
+    return out;
+}
+
+/* <plugin dir>/icons/<base>.<ext> for the first image extension that exists: into `out`, 1 when found. */
+static int find_user_image(const char* base, char* out, size_t cap) {
+    static const char* const ext[] = {"png", "jpg", "jpeg", "jfif", "bmp", "gif", "webp", "tif", "tiff", "ico"};
+    for (size_t i = 0; i < sizeof(ext) / sizeof(ext[0]); i++) {
+        wchar_t wp[1100];
+        snprintf(out, cap, "%s/icons/%s.%s", api->plugin_dir("trophies"), base, ext[i]);
+        if (MultiByteToWideChar(CP_UTF8, 0, out, -1, wp, 1100) && GetFileAttributesW(wp) != INVALID_FILE_ATTRIBUTES) return 1;
+    }
+    return 0;
+}
+#else
 static unsigned char* load_png_path(const char* path, int* w, int* h) {
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
@@ -51,13 +144,26 @@ static unsigned char* load_png_path(const char* path, int* w, int* h) {
     fclose(f);
     return px;
 }
+#endif
 
-/* The icon's RGBA8: <plugin dir>/icons/trophyNN.png first, else the game's own trophy00.trp. */
-static unsigned char* load_icon(int id, int* w, int* h) {
+/* The icon's RGBA8: the player's <plugin dir>/icons/trophyNN.<image> first (scaled to fit box x box on Windows),
+ * else the game's own trophy00.trp. */
+static unsigned char* load_icon(int id, int box, int* w, int* h) {
+#ifdef _WIN32
+    char base[16], path[1100];
+    snprintf(base, sizeof(base), "trophy%02d", id);
+    if (find_user_image(base, path, sizeof(path))) {
+        unsigned char* px = load_image_fit(path, box, box, w, h);
+        if (px) return px;
+        api->log("trophies: could not read %s", path);
+    }
+#else
     char path[1100];
     snprintf(path, sizeof(path), "%s/icons/trophy%02d.png", api->plugin_dir("trophies"), id);
     unsigned char* px = load_png_path(path, w, h);
+    (void)box;
     if (px) return px;
+#endif
     static const char* const trp_paths[] = {"/sce_sys/trophy/trophy00.trp", "/dvdroot_ps4/sce_sys/trophy/trophy00.trp"};
     for (int k = 0; k < 2; k++) {
         const void* data = NULL;
@@ -145,6 +251,19 @@ static void blit_scaled(unsigned char* px, int cw, int ch, const unsigned char* 
         }
 }
 
+/* Alpha-blends img (iw x ih, RGBA8) onto the card with its top-left at (dx,dy), pixel for pixel: the image as it is. */
+static void blit_plain(unsigned char* px, int cw, int ch, const unsigned char* img, int iw, int ih, int dx, int dy) {
+    for (int y = 0; y < ih; y++)
+        for (int x = 0; x < iw; x++) {
+            int X = dx + x, Y = dy + y;
+            if (X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
+            const unsigned char* c = img + ((size_t)y * iw + x) * 4;
+            if (!c[3]) continue;
+            float rgb[3] = {(float)c[0], (float)c[1], (float)c[2]};
+            put_mix(px + ((size_t)Y * cw + X) * 4, rgb, (float)c[3] / 255.0f);
+        }
+}
+
 /* The trophy cup, in the grade color. u: -0.5..0.5 across, v: 0 (top) .. 1 (bottom). */
 static int cup_in(float u, float v) {
     float au = fabsf(u);
@@ -187,7 +306,7 @@ static void draw_cup(unsigned char* px, int cw, int ch, float cx, float top, flo
 /* Light card: trophy icon on the left, small cup, a black circle with a blood-red ring on the right (the "BB" letters
  * are drawn into it afterwards by draw_bb_mark), RGBA8. Returns the x where the text starts. */
 static int compose_base(unsigned char* px, int cw, int ch, float s, const unsigned char* acc, const unsigned char* icon,
-                        int iw, int ih) {
+                        int iw, int ih, int draw_disc) {
     for (size_t i = 0; i < (size_t)cw * ch; i++) {
         px[i * 4 + 0] = 244;
         px[i * 4 + 1] = 244;
@@ -196,17 +315,25 @@ static int compose_base(unsigned char* px, int cw, int ch, float s, const unsign
     }
     int isz = (int)(80 * s + 0.5f);
     float bcol[3] = {150, 152, 160};
-    blit_scaled(px, cw, ch, icon, iw, ih, (int)(18 * s + 0.5f), (ch - isz) / 2, isz, isz, 3 * s, 1.5f * s, bcol);
+    int dw = isz, dh = isz; /* a non-square icon keeps its proportions, centred in the isz box */
+    if (icon && iw > 0 && ih > 0) {
+        if (iw > ih) dh = (int)((float)isz * (float)ih / (float)iw + 0.5f);
+        else if (ih > iw) dw = (int)((float)isz * (float)iw / (float)ih + 0.5f);
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    blit_scaled(px, cw, ch, icon, iw, ih, (int)(18 * s + 0.5f) + (isz - dw) / 2, (ch - dh) / 2, dw, dh, 3 * s, 1.5f * s,
+                bcol);
 
     unsigned char cc[3]; /* the cup's color: darker so that it shows on the light card */
     for (int k = 0; k < 3; k++) cc[k] = (unsigned char)(acc[k] * 0.82f);
     if (acc[0] == 200 && acc[1] == 205) { cc[0] = 140; cc[1] = 145; cc[2] = 158; } /* silver */
     draw_cup(px, cw, ch, 135 * s, 63 * s, 26 * s, cc);
 
-    /* the black circle at the right */
+    /* the black circle at the right (left out when the player's own mark takes its place) */
     float dia = 64 * s, ccx = (float)cw - 56 * s, ccy = (float)ch / 2;
     float black[3] = {14, 12, 14}, ring[3] = {128, 18, 22};
-    for (int y = (int)(ccy - dia / 2) - 1; y < (int)(ccy + dia / 2) + 2; y++)
+    for (int y = (int)(ccy - dia / 2) - 1; draw_disc && y < (int)(ccy + dia / 2) + 2; y++)
         for (int x = (int)(ccx - dia / 2) - 1; x < (int)(ccx + dia / 2) + 2; x++) {
             if (x < 0 || y < 0 || x >= cw || y >= ch) continue;
             float dx = (float)x + 0.5f - ccx, dy = (float)y + 0.5f - ccy;
@@ -233,22 +360,12 @@ static void to_wide(const char* u8, wchar_t* w, int cap) {
     if (MultiByteToWideChar(CP_UTF8, 0, u8, -1, w, cap) == 0) w[0] = 0;
 }
 
-/* The "fleshandblood" font is loaded from the copy embedded in the DLL, for this process only. */
-static const wchar_t* bb_font_name(void) {
-    static int tried, ok;
-    if (!tried) {
-        tried = 1;
-        DWORD n = 0;
-        HANDLE h = AddFontMemResourceEx((PVOID)trophy_font_data, (DWORD)trophy_font_len, NULL, &n);
-        ok = h != NULL && n > 0;
-        if (!ok) api->log("trophies: could not load the embedded BB font (using Georgia)");
-    }
-    return ok ? L"fleshandblood" : L"Georgia";
-}
+/* The font of the "BB" in the default mark. */
+static const wchar_t* bb_font_name(void) { return L"Georgia"; }
 
 /* The blood-red "BB" in the black circle at (ccx, ccy). The letters are drawn white on a scratch bitmap, their ink
- * box is measured, and they are placed so that the ink (not the font's line box) is centred: this font's B has a long
- * swash below the baseline. A soft dark-red glow goes under them. */
+ * box is measured, and they are placed so that the ink (not the font's line box) is centred, as a swash below the baseline
+ * would shift it. A soft dark-red glow goes under them. */
 static void draw_bb_mark(unsigned char* px, int cw, int ch, float s, float ccx, float ccy) {
     int sz = (int)(96 * s + 0.5f);
     BITMAPINFO bi;
@@ -610,11 +727,24 @@ static unsigned char* build_card(int id, int ko, float s, int* pcw, int* pch) {
     unsigned char acc[3];
     grade_color(t->grade, acc);
     int iw = 0, ih = 0;
-    unsigned char* icon = load_icon(id, &iw, &ih);
-    int tx = compose_base(px, cw, ch, s, acc, icon, iw, ih);
+    unsigned char* icon = load_icon(id, (int)(80 * s + 0.5f), &iw, &ih);
+    /* the right-hand mark: <plugin dir>/icons/bb.<image> as it is (no circle, no ring), else the drawn default */
+    int mw = 0, mh = 0;
+    unsigned char* mark = NULL;
+    char mp[1100];
+    if (find_user_image("bb", mp, sizeof(mp))) {
+        mark = load_image_fit(mp, (int)(88 * s + 0.5f), (int)(96 * s + 0.5f), &mw, &mh);
+        if (!mark) api->log("trophies: could not read %s", mp);
+    }
+    int tx = compose_base(px, cw, ch, s, acc, icon, iw, ih, mark == NULL);
     free(icon);
     draw_text(px, cw, ch, s, tx, ko ? "트로피를 획득했습니다!" : "Trophy earned!", ko ? t->ko_name : t->en_name);
-    draw_bb_mark(px, cw, ch, s, (float)cw - 56 * s, (float)ch / 2);
+    if (mark) {
+        blit_plain(px, cw, ch, mark, mw, mh, (int)((float)cw - 56 * s - (float)mw / 2.0f + 0.5f), (ch - mh) / 2);
+        free(mark);
+    } else {
+        draw_bb_mark(px, cw, ch, s, (float)cw - 56 * s, (float)ch / 2);
+    }
     *pcw = cw;
     *pch = ch;
     return px;

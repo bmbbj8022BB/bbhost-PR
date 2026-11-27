@@ -1,17 +1,23 @@
 /* trophies: trophy popup (icon card) + chime + in-game trophy list for bbhost (plugin API 29).
  *
+ * - Trophy grades, names and descriptions (English and Korean) are read from the game's own trophy00.trp when the
+ *   first frame runs (trophy_data.h); nothing of the text is built into the DLL.
  * - Watches <data>/trophies.txt (bbhost writes "id unix-time" per unlock) and, for each new id, shows a popup
  *   (an icon card drawn onto the frame, see trophy_popup.h; the text banner when that is off or unavailable)
  *   and plays a chime. The first scan after start is the baseline: no popups for old unlocks.
- * - The platinum (id 0): if trophies.txt has an id 0 line (the host awards it) that is used; otherwise, like
- *   bloodborne_pc, it counts as earned once trophies 1-33 are, dated by the latest of those 33 (the moment it
- *   really unlocked), so the date is the same on every start. Nothing is written: the plugin never touches the
+ * - The platinum (id 0): if trophies.txt has an id 0 line (the host awards it) that is used; otherwise it counts as
+ *   earned once trophies 1-33 are, dated by the latest of those 33 (the moment it really unlocked), so the date is
+ *   the same on every start. Nothing is written: the plugin never touches the
  *   host's trophies.txt, and an old <plugin dir>/platinum.txt from an earlier version is only read.
  * - trophies.txt lines are checked one by one ("id unix-time", 0-39, a plausible time); a torn or junk line is
  *   skipped and read again once the file grows, and the file is not re-read while its size and time are unchanged.
  * - An in-game menu page "Trophies" (F10 -> Open Trophies) lists all 40 with grade and date.
  * - Sound: Windows only (winmm PlaySound). A built-in synthesized chime, or your own <plugin dir>/trophy.wav
  *   (16-bit PCM WAV; volume is applied to it). Plugin dir = <data>/plugins/trophies/.
+ *
+ * - Your own images: <plugin dir>/icons/ (the "Open image folder" button opens it). bb.<image> replaces the BB mark on
+ *   the right of the popup and is drawn as it is; trophy00.<image> .. trophy39.<image> replace one trophy's icon.
+ *   <image> is png, jpg, bmp, gif, tiff, ico (or webp where Windows has the codec), any size: it is scaled to fit.
  *
  * With bbhost's overlay image (plugin API 30) the popup is drawn over the finished frame: sharp, not blurred. On an
  * older host it is copied onto the picture before the post-processing, as before.
@@ -22,7 +28,6 @@
  *   cc -shared -fPIC -O2 -I<bbhost>/include -o plugins/trophies.so trophies.c -lm
  */
 #include "bbhost_plugin.h"
-#include "trophy_table.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -49,6 +54,7 @@ static char mp3_path[1024];  /* <plugin dir>/trophy.mp3, played through MCI */
 static int have_mp3;
 static char plat_mp3_path[1024];  /* <plugin dir>/trophy_platinum.mp3 */
 static int have_plat_mp3;
+static char dir_path[1024];      /* <plugin dir>: where trophy.wav / trophy.mp3 / trophy_platinum.mp3 go */
 
 static char known[N_TROPHIES];
 static long long when[N_TROPHIES];
@@ -63,6 +69,8 @@ static int (*ov_area_fn)(uint32_t* w, uint32_t* h);
 static int queue[QUEUE_MAX];
 static int q_head, q_count;
 static time_t next_show;
+
+#include "trophy_data.h"
 
 /* ---------- config helpers (config() pointers are short-lived: copy at once) ---------- */
 
@@ -374,9 +382,17 @@ static void rebuild(void) {
 
 /* ---------- callbacks ---------- */
 
+/* The trophy text from the game's trophy00.trp, once (the list is rebuilt with it). */
+static void ensure_trophy_data(void) {
+    if (td_state) return;
+    td_state = td_load() ? 1 : -1;
+    dirty = 1;
+}
+
 static void on_frame(void* user) {
     (void)user;
     frames++;
+    ensure_trophy_data();
     { int k = cfg_is_ko(); if (k != last_ko) { last_ko = k; dirty = 1; } } /* game language changed */
     overlay_tick();
     if (frames % SCAN_EVERY_FRAMES == 1) scan();
@@ -394,8 +410,42 @@ static void on_option(const char* k, const char* v, void* user) {
     dirty = 1; /* language may have changed */
 }
 
+/* Opens `dir` (made first if it is not there yet) in the file manager. Shell32 is bound at run time so the build line
+ * stays the same. Windows only; on other hosts the click only logs the path. */
+static void open_folder(const char* dir) {
+    if (!dir || !dir[0]) return;
+#ifdef _WIN32
+    char p[1100];
+    snprintf(p, sizeof(p), "%s", dir);
+    for (char* c = p; *c; c++)
+        if (*c == '/') *c = '\\';
+    CreateDirectoryA(p, NULL); /* harmless if it exists */
+    typedef HINSTANCE(WINAPI * ShellExecuteAFn)(HWND, const char*, const char*, const char*, const char*, int);
+    HMODULE sh = LoadLibraryA("shell32.dll");
+    ShellExecuteAFn fn = sh ? (ShellExecuteAFn)(void*)GetProcAddress(sh, "ShellExecuteA") : NULL;
+    if (fn && (INT_PTR)fn(NULL, "open", p, NULL, NULL, SW_SHOWNORMAL) > 32) api->log("trophies: opened %s", p);
+    else api->log("trophies: could not open %s", p);
+    if (sh) FreeLibrary(sh);
+#else
+    api->log("trophies: folder is %s", dir);
+#endif
+}
+
+/* The plugin folder: where trophy.wav / trophy.mp3 / trophy_platinum.mp3 are read from. */
+static void open_sound_folder(void) { open_folder(dir_path); }
+
+/* <plugin dir>/icons: the player's own bb.<image> and trophyNN.<image> (see trophy_popup.h). */
+static void open_icons_folder(void) {
+    char p[1100];
+    if (!dir_path[0]) return;
+    snprintf(p, sizeof(p), "%s/icons", dir_path);
+    open_folder(p);
+}
+
 static void on_action(const char* action, void* user) {
     (void)user;
+    if (strcmp(action, "open_sound") == 0) { open_sound_folder(); return; }
+    if (strcmp(action, "open_icons") == 0) { open_icons_folder(); return; }
     if (strcmp(action, "test") == 0) push_new(21); /* Cleric Beast */
     else if (strcmp(action, "test_plat") == 0) push_new(0);
 }
@@ -417,6 +467,10 @@ BB_PLUGIN_EXPORT const BbOption bb_plugin_options[] = {
     {BB_OPT_FLOAT | BB_OPT_LIVE, "seconds", "Banner seconds", "How long the banner stays.", "5", 2.0, 15.0},
     {BB_OPT_ACTION, "test", "Test banner and sound", "Shows the Cleric Beast trophy as if just unlocked."},
     {BB_OPT_ACTION, "test_plat", "Test platinum", "Shows the platinum as if just unlocked."},
+    {BB_OPT_ACTION, "open_sound", "Open sound folder", "Opens the folder for trophy.wav, trophy.mp3 and trophy_platinum.mp3."},
+    {BB_OPT_ACTION, "open_icons", "Open image folder",
+     "Opens the icons folder. bb.png (or .jpg, .bmp ...) replaces the popup's right mark; trophy00.png to trophy39.png "
+     "replace a trophy's icon. Any size or image type; it is scaled to fit."},
     {BB_OPT_HEADING | BB_OPT_PANEL | BB_OPT_MENU, "list", "Trophies", "Every trophy and when it was unlocked.",
      "Trophies"},
     {0}};
@@ -441,6 +495,7 @@ BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
 
     snprintf(data_path, sizeof(data_path), "%s/trophies.txt", api->data_dir());
     const char* pd = api->plugin_dir("trophies");
+    snprintf(dir_path, sizeof(dir_path), "%s", pd);
     snprintf(plat_path, sizeof(plat_path), "%s/platinum.txt", pd);
     snprintf(wav_path, sizeof(wav_path), "%s/trophy.wav", pd);
     snprintf(mp3_path, sizeof(mp3_path), "%s/trophy.mp3", pd);
