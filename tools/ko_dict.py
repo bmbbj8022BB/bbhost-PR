@@ -1609,3 +1609,97 @@ KO.update({
     "Short and long are on the same button.": "짧게와 길게가 같은 버튼입니다.",
     "An earlier set already uses one of these buttons.": "앞 세트가 이미 이 버튼 중 하나를 사용합니다.",
 })
+
+# --- gem_menu plugin 0.11.8 (F10 screen)
+KO.update({
+    "Blood Gem Menu": "혈석 메뉴",
+    "A menu page listing the Blood Gems you carry; pick one and change its shape or roll its shape, effects and levels (test).": "가지고 있는 혈석을 나열하는 메뉴 페이지입니다. 하나를 골라 모양을 바꾸거나 모양, 효과, 레벨을 굴릴 수 있습니다 (테스트).",
+    "Rolls cost materials": "굴릴 때 소비재화 사용",
+    "On: a roll costs blood echoes, materials and insight. Off: rolls are free and nothing is checked or taken.": "켬: 굴릴 때 피의 유지, 재료, 계몽이 듭니다. 끔: 무료이며 아무것도 확인하거나 가져가지 않습니다.",
+    "Rolls before a gem wears out": "혈석이 닳기까지 굴림 횟수",
+    "0 = never. After this many rolls of one gem its effects drop to level 5 and stay in that level band.": "0 = 닳지 않음. 한 혈석을 이만큼 굴리면 효과가 5레벨로 내려가고 그 레벨 구간에 머뭅니다.",
+    "Write a debug log": "디버그 로그 쓰기",
+    "On: writes extra details to the log (every template, effect names, the carried materials and the effect table). Off: only the roll results and their costs. Switch it on for a bug report.": "켬: 로그에 추가 정보를 씁니다 (모든 템플릿, 효과 이름, 가진 재료, 효과표). 끔: 굴림 결과와 소비만 남깁니다. 버그를 신고할 때 켜세요.",
+    "How the dice work": "주사위 방식",
+    "Roll the dice on a carried gem: new shape, effects and levels like the game's own templates. Gems with rune effects only roll their shape.": "가진 혈석에 주사위를 굴리면 게임의 템플릿처럼 새 모양, 효과, 레벨이 나옵니다. 룬 효과가 있는 혈석은 모양만 바뀝니다.",
+    "Level bands": "레벨 구간",
+    "A gem stays in its level band: it never rolls into a higher one.": "혈석은 자기 레벨 구간에 머뭅니다: 더 높은 구간으로 올라가지 않습니다.",
+    "Level bands (2)": "레벨 구간 (2)",
+    "Wear out": "닳음",
+    "After the slider's number of rolls of one gem, every effect drops to level 5 and cannot climb back (the count restarts with the game).": "슬라이더에 정한 횟수만큼 한 혈석을 굴리면 모든 효과가 5레벨로 내려가고 다시 오르지 않습니다 (횟수는 게임을 다시 켜면 처음부터).",
+    "to level 5": "5레벨로",
+    "Chances of a roll (estimate)": "굴림 확률 (추정)",
+    "Table calculation from the game's files: the template is picked by the game's drop chance, then ONE chalice that can make the gem, all equal (our assumption). Not measured in game. A curse counts as one of the effects.": "게임 파일로 표를 계산한 값입니다: 게임의 드랍 확률로 템플릿을 고른 뒤, 그 혈석을 만들 수 있는 성배 하나를 고릅니다 (모두 같은 확률, 이쪽의 가정). 게임에서 직접 재지 않았습니다. 저주는 효과 하나로 셉니다.",
+    "Level 5-7": "레벨 5-7",
+    "Gem level 5-7. Curse 1.6%. Effects: 1 effect 10.7%, 2 effects 88.5%, 3 effects 0.8%. Shape: radial 95.0%, triangle 3.2%, chipped 1.3%, droplet 0.5%.": "혈석 레벨 5-7. 저주 1.6%. 효과: 1개 10.7%, 2개 88.5%, 3개 0.8%. 모양: 방사 95.0%, 삼각 3.2%, 결손 1.3%, 물방울 0.5%.",
+    "curse 2% | 3 eff 1%": "저주 2% | 효과3 1%",
+    "Level 8-9": "레벨 8-9",
+    "Gem level 8-9. Curse 1.1%. Effects: 1 effect 7.6%, 2 effects 91.9%, 3 effects 0.5%. Shape: radial 74.0%, triangle 24.4%, chipped 1.2%, droplet 0.4%.": "혈석 레벨 8-9. 저주 1.1%. 효과: 1개 7.6%, 2개 91.9%, 3개 0.5%. 모양: 방사 74.0%, 삼각 24.4%, 결손 1.2%, 물방울 0.4%.",
+    "curse 1% | 3 eff 1%": "저주 1% | 효과3 1%",
+    "Level 10-12": "레벨 10-12",
+    "Gem level 10-12. Curse 1.6%. Effects: 1 effect 7.3%, 2 effects 92.0%, 3 effects 0.7%. Shape: radial 53.8%, triangle 43.6%, chipped 2.3%, droplet 0.4%.": "혈석 레벨 10-12. 저주 1.6%. 효과: 1개 7.3%, 2개 92.0%, 3개 0.7%. 모양: 방사 53.8%, 삼각 43.6%, 결손 2.3%, 물방울 0.4%.",
+    "Level 13-14": "레벨 13-14",
+    "Gem level 13-14. Curse 18.0%. Effects: 1 effect 5.8%, 2 effects 78.5%, 3 effects 15.7%. Shape: radial 48.5%, triangle 31.4%, chipped 19.7%, droplet 0.4%.": "혈석 레벨 13-14. 저주 18.0%. 효과: 1개 5.8%, 2개 78.5%, 3개 15.7%. 모양: 방사 48.5%, 삼각 31.4%, 결손 19.7%, 물방울 0.4%.",
+    "curse 18% | 3 eff 16%": "저주 18% | 효과3 16%",
+    "Level 15-17": "레벨 15-17",
+    "Gem level 15-17. Curse 41.5%. Effects: 1 effect 4.6%, 2 effects 57.5%, 3 effects 37.9%. Shape: radial 40.7%, triangle 25.3%, chipped 33.6%, droplet 0.4%.": "혈석 레벨 15-17. 저주 41.5%. 효과: 1개 4.6%, 2개 57.5%, 3개 37.9%. 모양: 방사 40.7%, 삼각 25.3%, 결손 33.6%, 물방울 0.4%.",
+    "curse 42% | 3 eff 38%": "저주 42% | 효과3 38%",
+    "Level 18-20": "레벨 18-20",
+    "Gem level 18-20. Curse 50.2%. Effects: 1 effect 2.6%, 2 effects 49.8%, 3 effects 47.6%. Shape: radial 33.3%, triangle 33.3%, chipped 33.3%, droplet 0.1%.": "혈석 레벨 18-20. 저주 50.2%. 효과: 1개 2.6%, 2개 49.8%, 3개 47.6%. 모양: 방사 33.3%, 삼각 33.3%, 결손 33.3%, 물방울 0.1%.",
+    "curse 50% | 3 eff 48%": "저주 50% | 효과3 48%",
+    "Effect count": "효과 개수",
+    "A gem has 1, 2 or 3 effects: the game's template decides (see the rows above).": "혈석의 효과는 1개, 2개, 3개이며 게임의 템플릿이 정합니다 (위 줄 참고).",
+    "game's own": "게임 기준",
+    "Circle / droplet gems": "원형 / 물방울 혈석",
+    "A circle or droplet gem keeps its shape and is rolled only among the game's templates that can make that shape (with or without a curse).": "원형이나 물방울 혈석은 모양을 유지하며, 그 모양을 만들 수 있는 게임 템플릿(저주 유무 상관없이) 안에서만 굴립니다.",
+    "keep shape": "모양 유지",
+    "Cost of a roll": "굴림 소비재화",
+    "Paid per roll by the gem's current level, taken after a roll that worked. A roll that is refused costs nothing.": "혈석의 현재 레벨에 따라 굴릴 때마다 내며, 굴림이 성공한 뒤에 가져갑니다. 거절된 굴림은 아무것도 들지 않습니다.",
+    "Level 1-7": "레벨 1-7",
+    "1000 blood echoes + 3 Blood Stone Shards.": "피의 유지 1000 + 혈석의 파편 3개.",
+    "1000 + shard x3": "1000 + 파편 x3",
+    "Level 8-14": "레벨 8-14",
+    "10000 blood echoes + 5 Twin Blood Stone Shards + 1 insight.": "피의 유지 10000 + 혈석의 쌍둥이 파편 5개 + 계몽 1.",
+    "10000+twin x5+ins 1": "10000+쌍둥이 x5+계몽 1",
+    "Level 15-19": "레벨 15-19",
+    "20000 blood echoes + 1 Blood Stone Chunk + 2 insight.": "피의 유지 20000 + 혈석의 덩어리 1개 + 계몽 2.",
+    "20000+chunk+ins 2": "20000+덩어리+계몽 2",
+    "Level 20": "레벨 20",
+    "50000 blood echoes + 2 Blood Stone Chunks + 5 insight.": "피의 유지 50000 + 혈석의 덩어리 2개 + 계몽 5.",
+    "50000+chunk x2+ins 5": "50000+덩어리 x2+계몽 5",
+    "Blood Gems": "혈석",
+    "The Blood Gems you carry.": "가지고 있는 혈석입니다.",
+    "Refresh list": "목록 새로고침",
+    "Reads the carried Blood Gems.": "가지고 있는 혈석을 읽습니다.",
+    "Blood Gem": "혈석",
+    "Change the shape of this gem.": "이 혈석의 모양을 바꿉니다.",
+})
+
+# --- gem_menu 0.11.9 (tables are headings now)
+KO.update({
+    "A gem stays in its level band and never rolls into a higher one. Bands: 5-7 / 8-9 / 10-12 / 13-14 / 15-17 / 18-20.": "혈석은 자기 레벨 구간에 머물며 더 높은 구간으로 올라가지 않습니다. 구간: 5-7 / 8-9 / 10-12 / 13-14 / 15-17 / 18-20.",
+    "A gem has 1, 2 or 3 effects: the game's template decides (see the chances below).": "혈석의 효과는 1개, 2개, 3개이며 게임의 템플릿이 정합니다 (아래 확률 참고).",
+})
+
+# --- gem_menu 0.11.10 (shape / option change boost)
+KO.update({
+    "Boost shape change and option change": "형상변환·옵션변환 확률업",
+    "On: a changed shape and an effect from outside the chalice's own groups come up 5 times as often. The cost stays the same. Off: the game's own odds.": "켬: 형상변환(다른 모양)과 옵션변환(성배 계열 밖 효과)이 5배 더 자주 나옵니다. 소비재화는 그대로입니다. 끔: 게임 확률 그대로.",
+})
+
+# --- gem_menu 0.11.15 (option change boost only)
+KO.update({
+    "Boost option change": "옵션변환 확률업",
+    "On: an effect from outside the chalice's own groups comes up 5 times as often. The shape and the cost stay the same. Off: the game's own odds.": "켬: 성배 계열 밖 효과(옵션변환)가 5배 더 자주 나옵니다. 모양과 소비재화는 그대로입니다. 끔: 게임 확률 그대로.",
+})
+
+# --- gem_menu 0.11.19 (roll cost by level band)
+KO.update({
+    "Level 1-12": "레벨 1-12",
+    "1000 blood echoes.": "피의 유지 1000.",
+})
+# gem_menu 0.11.20: the new help text of "odds_up" (the label is unchanged).
+KO.update({
+    "On: an effect from outside the chalice's own groups comes up 5 times as often. The shape and the cost stay the same. Off: odds computed from the game's files.":
+    '켜짐: 효과가 성배 자체 계열 밖에서 나올 확률이 5배가 됩니다. 모양과 소비재화는 그대로입니다. 꺼짐: 게임 파일로 계산한 확률입니다.',
+})
