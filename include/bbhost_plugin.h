@@ -38,7 +38,7 @@
 extern "C" {
 #endif
 
-#define BB_PLUGIN_API_VERSION 30
+#define BB_PLUGIN_API_VERSION 31
 
 #if defined(_WIN32)
 #define BB_PLUGIN_EXPORT __declspec(dllexport)
@@ -486,6 +486,15 @@ typedef struct BbPanel {
                                   menu that holds `page` (BB_OPT_MENU), or all its pages without one */
     uint32_t page_count;
 } BbPanel;
+/* Version 30: a triangle of a plugin's 2D over the picture (screen_shapes):
+ * its corners in the game's picture, 0 to 1 across (x, from the left) and
+ * down (y, from the top), whatever the window's or the picture's size; its
+ * colour 0xRRGGBBAA, blended over what is beneath by its alpha. */
+typedef struct BbScreenTri {
+    float x[3], y[3];
+    uint32_t rgba;
+} BbScreenTri;
+
 typedef struct BbPanelState {
     uint32_t size;      /* set to sizeof(BbPanelState) before the call: the host fills as much as both know */
     int32_t shown;      /* 1 while the panel is up */
@@ -1197,7 +1206,20 @@ typedef struct BbHostApi {
      * can see it begin and end). Any thread. */
     int (*cutscene)(void);
 
-    /* Version 30: an RGBA image drawn over the finished frame - after the game's post-processing and its HUD, in the
+    /* Version 30: a plugin's 2D over the picture. The triangles (BbScreenTri)
+     * the plugin named `name` shows, in place of the ones it gave before;
+     * n = 0 takes them away. The host draws them with its own overlay (the
+     * FPS counter's, the pointer's) over every frame it presents, after the
+     * game's HUD and under the host's text boxes, menus and pointer - never
+     * into the 3D: frame generation, the upscalers, the motion blur and the
+     * TAA leave them alone, as they leave the HUD. They stay up a quarter of a
+     * second after the last call, so a plugin keeps them up by calling each
+     * frame (on_camera, on_frame) and they go by themselves once it stops;
+     * also while the plugin is off. At most 2048 triangles. Main thread. 0 on
+     * success; 1 for a bad argument, too many, or a plugin that is off. */
+    int (*screen_shapes)(const char* name, const BbScreenTri* tris, size_t n);
+
+    /* Version 31: an RGBA image drawn over the finished frame - after the game's post-processing and its HUD, in the
      * presenter, where bbhost's own overlay is - so it is not blurred or colour-fringed by them. One image at a time,
      * at most 1280 x 576. A trophy card, a toast.
      * overlay_image_set: `rgba` is w*h*4 bytes, R first, straight alpha, sRGB, copied. It is uploaded by the next
