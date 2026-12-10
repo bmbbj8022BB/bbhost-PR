@@ -1544,7 +1544,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 // changed and saved at once (Off, On, Variable).
                 ui::row_label("V-Sync", row_lw);
                 {
-                    static const char* const kVsync[] = {"Off", "On", "Variable"};
+                    const char* const kVsync[] = {tr("Off"), tr("On"), tr("Variable")};
                     int vsync = host_opt_index("vsync");
                     if (vsync < 0 || vsync > 2) vsync = 1;
                     if (ui::segmented("##vsync", &vsync, kVsync, 3, ImGui::GetContentRegionAvail().x)) host_opt_set_index("vsync", vsync);
