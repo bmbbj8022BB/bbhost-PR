@@ -483,8 +483,8 @@ BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
      * against either header: sharp popup on a host that has them, the old way on one that does not. */
     ov_ok = 0;
     {
-        size_t base = offsetof(BbHostApi, cutscene) + sizeof(host->cutscene);
-        if (host->version >= 30 && host->size >= base + 3 * sizeof(void*)) {
+        size_t base = offsetof(BbHostApi, cutscene) + 2 * sizeof(void*); /* screen_shapes (30) follows cutscene; overlay_image_* are 31 */
+        if (host->version >= 31 && host->size >= base + 3 * sizeof(void*)) {
             const char* ext = (const char*)host + base;
             memcpy(&ov_set_fn, ext, sizeof(void*));
             memcpy(&ov_place_fn, ext + sizeof(void*), sizeof(void*));
