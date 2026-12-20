@@ -7,6 +7,8 @@ rem this script then starts it again here: same window, a new log file.
 cd /d "%~dp0"
 set BBHOST_SUPERVISED=1
 set EXTRA=
+rem The log for a report: tooling and logging on for this run (off by default).
+if not defined BBHOST_TOOLING set BBHOST_TOOLING=1
 if not exist logs mkdir logs
 :run
 powershell -NoProfile -Command "Get-ChildItem logs\bbhost-*.log | Sort-Object LastWriteTime -Descending | Select-Object -Skip 9 | Remove-Item" 2>nul

@@ -26,6 +26,7 @@
 // never destroyed (sampler_for caches them), so their slots are permanent.
 // Slot 0 of each array holds a dummy, for a params block a draw left unset.
 #include "host/gpu_internal.h"
+#include "host/nativeplus.h"
 #include "log.h"
 
 #include <cstdlib>
@@ -92,10 +93,22 @@ void write_sampler(std::uint32_t slot, VkSampler sampler) {
 
 }  // namespace
 
+// Off by default since v0.2.38's release (BBHOST_BINDLESS=1 turns it on, even with Native+ HDR, whose replacements
+// of the composite and the chain's passes are built for the stage's own bindings - nativeplus.cpp refuses them
+// bindless; a device without descriptor indexing falls back in gpu.cpp). Bindless, a draw names its views' and
+// samplers' slots instead of building, hashing and looking up a set of its own: at Central Yharnam uncapped on a
+// Radeon 8060S, 119.5 / 117.8 / 118.1 fps against 106.5 / 110.8 / 114.4 (alternating runs, the command processor the
+// limit). But it refuses the draw pool (list_config_ok_locked, run_config_refused), so on a discrete GPU, where the
+// pool takes draws, the recording thread recorded every draw itself: 14-44% slower at 1080p on an RTX 3070 Ti Laptop
+// and an RTX 4070 (2026-12-19), and no GPU time saved on NVIDIA. With it and the arena off, level with v0.2.37.
 bool bindless_wanted() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_BINDLESS");
-        return e && e[0] == '1';
+        if (e && e[0] == '1') {
+            if (nativeplus::wanted()) host_log("gpu: bindless descriptors on (BBHOST_BINDLESS=1) with Native+ HDR: its passes stay the game's");
+            return true;
+        }
+        return false;
     }();
     return on;
 }
