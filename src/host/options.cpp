@@ -2845,7 +2845,7 @@ void online_card() {
     const float lw = std::min(96 * sc, ImGui::GetContentRegionAvail().x * 0.3f);
     std::vector<std::string> names;
     for (int i = 0; i < kOnlineServerCount; ++i) names.emplace_back(kOnlineServers[i].label);
-    if (t.server == kOnlineServerCount) names.push_back("Custom (" + t.host + ")");
+    if (t.server == kOnlineServerCount) names.push_back(i18n::tf("Custom (%s)", t.host.c_str()));
     std::vector<const char*> labels;
     for (const std::string& n : names) labels.push_back(n.c_str());
     ui::row_label("Server", lw);
@@ -2960,14 +2960,12 @@ std::string aa_taker() { return g_setup_page ? plugins_aa_owner_scanned() : plug
 const char* upscaler_note() {
     const int u = shown_index(kUpscaler);  // the menu's Off, TAA, FSR 3, FSR 4, DLSS
     static std::string note;
-    const char* ours = "TAA, FSR or DLSS";
+    const char* ours = i18n::tr("TAA, FSR or DLSS");
     if (const std::string who = aa_taker(); !who.empty()) {
-        note = g_setup_page ? who + " (a plugin turned on in the Plugins tab) does the anti-aliasing itself: while it is on, bbhost runs no " +
-                                  ours + " (nor Sharpness, which follows them), and the 3D is drawn at the Resolution. Your choice is kept for "
-                                         "when the plugin is off."
-                            : "Off while the " + who + " plugin is on: it does the anti-aliasing itself, so bbhost moves no draws and runs no " +
-                                  ours + " (nor Sharpness, which follows them), and the 3D is drawn at the Resolution. Your choice is kept for "
-                                         "when the plugin is off (F9).";
+        note = g_setup_page ? i18n::tf("%s (a plugin turned on in the Plugins tab) does the anti-aliasing itself: while it is on, bbhost runs no %s (nor Sharpness, which follows them), and the 3D is drawn at the Resolution. Your choice is kept for when the plugin is off.",
+                                       who.c_str(), ours)
+                            : i18n::tf("Off while the %s plugin is on: it does the anti-aliasing itself, so bbhost moves no draws and runs no %s (nor Sharpness, which follows them), and the 3D is drawn at the Resolution. Your choice is kept for when the plugin is off (F9).",
+                                       who.c_str(), ours);
         return note.c_str();
     }
     if (u == 1 && !g_setup_page && upscaler_layer_blocks_taa()) {
@@ -3268,7 +3266,7 @@ HostEffectTimingRow host_effect_timing_row() {
     if (r.index >= 0) return r;
     const bool env = std::strcmp(t.from, "BBHOST_SFX_STEP") == 0;
     r.index = kEffectTimingCount;
-    r.custom = "Custom: " + v + (env ? " (BBHOST_SFX_STEP)" : " (bbhost.toml)");
+    r.custom = i18n::tf(env ? "Custom: %s (BBHOST_SFX_STEP)" : "Custom: %s (bbhost.toml)", v.c_str());
     r.tip = (v == "frame"    ? std::string(i18n::tr("Effects move by each frame's own time"))
              : v == "smooth" ? std::string(i18n::tr("Effects move at your frame rate while what the game counts keeps 30 a second (the old Smooth)"))
                              : i18n::tf("Effects step %s times a second", v.c_str())) +
