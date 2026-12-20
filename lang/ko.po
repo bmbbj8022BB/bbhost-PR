@@ -5152,3 +5152,90 @@ msgstr "%s(플러그인 탭에서 켠 플러그인)이 안티앨리어싱을 직
 msgid "Off while the %s plugin is on: it does the anti-aliasing itself, so bbhost moves no draws and runs no %s (nor Sharpness, which follows them), and the 3D is drawn at the Resolution. Your choice is kept for when the plugin is off (F9)."
 msgstr "%s 플러그인이 켜져 있는 동안은 꺼집니다. 플러그인이 안티앨리어싱을 직접 처리하므로 bbhost는 그리기를 옮기지 않고 %s(그와 함께 따르는 선명도 포함)를 실행하지 않으며 3D는 해상도 그대로 그립니다. 고른 값은 플러그인을 끌 때를 위해 그대로 보관됩니다(F9)."
 
+msgid "Another program has UDP port %d (%s): choose another."
+msgstr "다른 프로그램이 UDP 포트 %d번을 쓰고 있습니다(%s). 다른 포트를 고르세요."
+
+msgid "Files that replace the game's own: textures, models, text, sounds."
+msgstr "게임 자체 파일을 대체하는 파일입니다: 텍스처, 모델, 텍스트, 사운드."
+
+msgid "Changes to the game's code, each a switch."
+msgstr "게임 코드를 바꾸는 항목이며, 각각 켜고 끌 수 있습니다."
+
+msgid "Dismiss"
+msgstr "닫기"
+
+msgid "Retry"
+msgstr "다시 시도"
+
+msgid "Details"
+msgstr "자세히"
+
+msgid "Refresh"
+msgstr "새로 고침"
+
+msgid "Read the mods folder again."
+msgstr "mods 폴더를 다시 읽습니다."
+
+msgid "Made if it is not there yet."
+msgstr "아직 없으면 만들어집니다."
+
+msgid "NO MODS YET"
+msgstr "아직 모드가 없습니다"
+
+msgid "A mod is a folder in the mods folder, named for the mod, holding the game's files it replaces laid out as in the game folder (dvdroot_ps4/...). The game dump itself is never changed."
+msgstr "모드는 mods 폴더 안의 폴더이며 모드 이름으로 짓습니다. 그 안에 대체할 게임 파일을 게임 폴더(dvdroot_ps4/...)와 같은 구조로 넣습니다. 게임 덤프 자체는 바뀌지 않습니다."
+
+msgid "Each mod is switched on or off here, and they load in the order listed: where two change the same file, the one lower in the list wins. mod.toml can give a name, version, author and description. Files put straight in the mods folder still work, ahead of every mod."
+msgstr "모드는 여기서 켜고 끌 수 있으며, 목록 순서대로 로드됩니다. 두 모드가 같은 파일을 바꾸면 목록에서 아래에 있는 모드가 우선합니다. mod.toml에 이름, 버전, 제작자, 설명을 적을 수 있습니다. mods 폴더에 바로 넣은 파일도 계속 동작하며, 모든 모드보다 먼저 읽습니다."
+
+msgid "Make the example mod"
+msgstr "예시 모드 만들기"
+
+msgid "Makes mods/Example-Mod - a mod with no game files, switched off, with notes in plain words on where a mod's files go - and opens the mods folder."
+msgstr "mods/Example-Mod를 만들고 mods 폴더를 엽니다. 게임 파일이 없고 꺼져 있는 모드이며, 모드 파일을 어디에 두는지 쉬운 말로 적은 메모가 들어 있습니다."
+
+msgid "by %s"
+msgstr "제작: %s"
+
+msgid "%d file"
+msgstr "파일 %d개"
+
+msgid "%d files"
+msgstr "파일 %d개"
+
+msgid "(no dvdroot_ps4 and no game folders: nothing to read)"
+msgstr "(dvdroot_ps4도 게임 폴더도 없음: 읽을 파일이 없습니다)"
+
+msgid "JSGME layout"
+msgstr "JSGME 구조"
+
+msgid "Its folder's name has = or \" in it, which bbhost.toml's [mods] cannot hold: rename the folder."
+msgstr "폴더 이름에 =나 \"가 들어 있어 bbhost.toml의 [mods]에 담을 수 없습니다. 폴더 이름을 바꾸세요."
+
+msgid "Load order %d of %d"
+msgstr "로드 순서 %d / %d"
+
+msgid "(loads last: wins where mods overlap)"
+msgstr "(마지막에 로드됨: 모드가 겹치면 이 모드가 우선)"
+
+msgid "Load earlier"
+msgstr "먼저 로드"
+
+msgid "Load later (wins over the mods above it)"
+msgstr "나중에 로드 (위에 있는 모드보다 우선)"
+
+msgid "Order changed: saved with Save or Play, read at the game's next start."
+msgstr "순서가 바뀌었습니다. 저장이나 플레이를 누르면 저장되며, 게임을 다음에 시작할 때 읽습니다."
+
+msgid "Changed: saved with Save or Play, read at the game's next start."
+msgstr "바뀌었습니다. 저장이나 플레이를 누르면 저장되며, 게임을 다음에 시작할 때 읽습니다."
+
+msgid "Files in the mods folder itself"
+msgstr "mods 폴더에 바로 들어 있는 파일"
+
+msgid "%d file, always read, ahead of every mod. Move them into a folder of their own to switch them."
+msgstr "파일 %d개가 항상 읽히며, 모든 모드보다 먼저 적용됩니다. 켜고 끄려면 각각 별도 폴더로 옮기세요."
+
+msgid "%d files, always read, ahead of every mod. Move them into a folder of their own to switch them."
+msgstr "파일 %d개가 항상 읽히며, 모든 모드보다 먼저 적용됩니다. 켜고 끄려면 각각 별도 폴더로 옮기세요."
+

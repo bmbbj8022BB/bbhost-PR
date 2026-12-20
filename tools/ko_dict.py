@@ -1870,3 +1870,37 @@ _new = {
 }
 for _k, _v in _new.items():
     KO.setdefault(_k, _v)
+# launcher.cpp 새 문구 (Mods 페이지 등): 기존 번역이 있으면 그대로 둡니다
+_new_launcher = {
+    'Another program has UDP port %d (%s): choose another.': '다른 프로그램이 UDP 포트 %d번을 쓰고 있습니다(%s). 다른 포트를 고르세요.',
+    "Files that replace the game's own: textures, models, text, sounds.": '게임 자체 파일을 대체하는 파일입니다: 텍스처, 모델, 텍스트, 사운드.',
+    "Changes to the game's code, each a switch.": '게임 코드를 바꾸는 항목이며, 각각 켜고 끌 수 있습니다.',
+    'Dismiss': '닫기',
+    'Retry': '다시 시도',
+    'Details': '자세히',
+    'Refresh': '새로 고침',
+    'Read the mods folder again.': 'mods 폴더를 다시 읽습니다.',
+    'Made if it is not there yet.': '아직 없으면 만들어집니다.',
+    'NO MODS YET': '아직 모드가 없습니다',
+    "A mod is a folder in the mods folder, named for the mod, holding the game's files it replaces laid out as in the game folder (dvdroot_ps4/...). The game dump itself is never changed.": '모드는 mods 폴더 안의 폴더이며 모드 이름으로 짓습니다. 그 안에 대체할 게임 파일을 게임 폴더(dvdroot_ps4/...)와 같은 구조로 넣습니다. 게임 덤프 자체는 바뀌지 않습니다.',
+    'Each mod is switched on or off here, and they load in the order listed: where two change the same file, the one lower in the list wins. mod.toml can give a name, version, author and description. Files put straight in the mods folder still work, ahead of every mod.': '모드는 여기서 켜고 끌 수 있으며, 목록 순서대로 로드됩니다. 두 모드가 같은 파일을 바꾸면 목록에서 아래에 있는 모드가 우선합니다. mod.toml에 이름, 버전, 제작자, 설명을 적을 수 있습니다. mods 폴더에 바로 넣은 파일도 계속 동작하며, 모든 모드보다 먼저 읽습니다.',
+    'Make the example mod': '예시 모드 만들기',
+    "Makes mods/Example-Mod - a mod with no game files, switched off, with notes in plain words on where a mod's files go - and opens the mods folder.": 'mods/Example-Mod를 만들고 mods 폴더를 엽니다. 게임 파일이 없고 꺼져 있는 모드이며, 모드 파일을 어디에 두는지 쉬운 말로 적은 메모가 들어 있습니다.',
+    'by %s': '제작: %s',
+    '%d file': '파일 %d개',
+    '%d files': '파일 %d개',
+    '(no dvdroot_ps4 and no game folders: nothing to read)': '(dvdroot_ps4도 게임 폴더도 없음: 읽을 파일이 없습니다)',
+    'JSGME layout': 'JSGME 구조',
+    'Its folder\'s name has = or " in it, which bbhost.toml\'s [mods] cannot hold: rename the folder.': '폴더 이름에 =나 "가 들어 있어 bbhost.toml의 [mods]에 담을 수 없습니다. 폴더 이름을 바꾸세요.',
+    'Load order %d of %d': '로드 순서 %d / %d',
+    '(loads last: wins where mods overlap)': '(마지막에 로드됨: 모드가 겹치면 이 모드가 우선)',
+    'Load earlier': '먼저 로드',
+    'Load later (wins over the mods above it)': '나중에 로드 (위에 있는 모드보다 우선)',
+    "Order changed: saved with Save or Play, read at the game's next start.": '순서가 바뀌었습니다. 저장이나 플레이를 누르면 저장되며, 게임을 다음에 시작할 때 읽습니다.',
+    "Changed: saved with Save or Play, read at the game's next start.": '바뀌었습니다. 저장이나 플레이를 누르면 저장되며, 게임을 다음에 시작할 때 읽습니다.',
+    'Files in the mods folder itself': 'mods 폴더에 바로 들어 있는 파일',
+    '%d file, always read, ahead of every mod. Move them into a folder of their own to switch them.': '파일 %d개가 항상 읽히며, 모든 모드보다 먼저 적용됩니다. 켜고 끄려면 각각 별도 폴더로 옮기세요.',
+    '%d files, always read, ahead of every mod. Move them into a folder of their own to switch them.': '파일 %d개가 항상 읽히며, 모든 모드보다 먼저 적용됩니다. 켜고 끄려면 각각 별도 폴더로 옮기세요.',
+}
+for _k, _v in _new_launcher.items():
+    KO.setdefault(_k, _v)

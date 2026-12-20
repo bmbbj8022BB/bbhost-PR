@@ -782,7 +782,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         std::string why = net::nat::p2p_port_problem(typed, net::nat::parse_ports(config().nat_test_ports));
         if (why.empty()) {
             if (const std::string t = net::nat::port_taken(static_cast<std::uint16_t>(typed)); !t.empty())
-                why = "Another program has UDP port " + std::to_string(typed) + " (" + t + "): choose another.";
+                why = tf("Another program has UDP port %d (%s): choose another.", typed, t.c_str());
         }
         if (why.empty()) {
             host_log("setup: P2P port %d (was %d)", typed, p2p_port);
@@ -1411,9 +1411,9 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         if (mods_section(page)) {
             // The section's tabs: the file mods first, then the game's code
             // (patches). The plugins are their own page.
-            static const char* const kTabs[] = {"Mods", "Patches"};
-            static const char* const kTabTips[] = {"Files that replace the game's own: textures, models, text, sounds.",
-                                                   "Changes to the game's code, each a switch."};
+            const char* const kTabs[] = {tr("Mods"), tr("Patches")};
+            const char* const kTabTips[] = {tr("Files that replace the game's own: textures, models, text, sounds."),
+                                            tr("Changes to the game's code, each a switch.")};
             static constexpr int kTabPages[] = {kPageMods, kPagePatches};
             int tab = page == kPagePatches ? 1 : 0;
             if (ui::segmented("##modtabs", &tab, kTabs, 2, std::min(ImGui::GetContentRegionAvail().x, 300 * scale), kTabTips)) go(kTabPages[tab]);
@@ -1501,13 +1501,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             // The folder in use, and Dismiss, at the right.
             const std::string folder = moves.back().failed.empty() ? moves.back().to : moves.back().from;
             const char* open_label = "Open the folder";
-            const float dw = ImGui::CalcTextSize("Dismiss").x + st.FramePadding.x * 3,
+            const float dw = ImGui::CalcTextSize(tr("Dismiss")).x + st.FramePadding.x * 3,
                         ow = ImGui::CalcTextSize(open_label).x + st.FramePadding.x * 2;
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - dw - ow - st.ItemSpacing.x));
             if (ui::ghost_button(open_label)) SDL_OpenURL(("file:///" + generic(folder)).c_str());
             ui::tooltip_for_item(nullptr, generic(folder));
             ImGui::SameLine();
-            if (ui::primary_button("Dismiss##moved", ImVec2(dw, 0))) {
+            if (ui::primary_button((std::string(tr("Dismiss")) + "##moved").c_str(), ImVec2(dw, 0))) {
                 config_moves_dismiss();
                 moves.clear();
             }
@@ -1621,7 +1621,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 const float right = at.x + ImGui::GetContentRegionAvail().x;
                 const char* out_label = busy ? tr("Cancel") : tr("Sign out");
                 const float bw = ImGui::CalcTextSize(out_label).x + st.FramePadding.x * 3;
-                const char* retry = in && si.unchecked && !busy ? "Retry" : nullptr;
+                const char* retry = in && si.unchecked && !busy ? tr("Retry") : nullptr;
                 const float rw = retry ? ImGui::CalcTextSize(retry).x + st.FramePadding.x * 3 + st.ItemSpacing.x : 0.0f;
                 ui::avatar(in ? net::account_name() : std::string(), av);
                 ImGui::SameLine(0, 12 * scale);
@@ -1806,7 +1806,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 numbered(card.steps, ui::kIce);
                 if (!nat_view.running && !card.details.empty()) {
                     ImGui::Dummy(ImVec2(0, 1 * scale));
-                    ui::disclosure("Details", &nat_details);
+                    ui::disclosure(tr("Details"), &nat_details);
                     ui::tooltip_for_item(nullptr, nat_details ? tr("Hide the technical lines.") : tr("The ports, what the server saw, and whether the result was kept."));
                     if (nat_details) {
                         ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextFaint);
@@ -2374,20 +2374,20 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             plugin_seen = true;
         } else if (page == kPageMods) {
             {
-                const float b1 = ImGui::CalcTextSize("Open the folder").x + st.FramePadding.x * 2,
-                            b2 = ImGui::CalcTextSize("Refresh").x + st.FramePadding.x * 2;
+                const float b1 = ImGui::CalcTextSize(tr("Open the folder")).x + st.FramePadding.x * 2,
+                            b2 = ImGui::CalcTextSize(tr("Refresh")).x + st.FramePadding.x * 2;
                 const ImVec2 back = head_actions(b1 + b2 + st.ItemSpacing.x);
                 std::error_code ec;
-                if (ui::ghost_button("Open the folder")) {
+                if (ui::ghost_button(tr("Open the folder"))) {
                     // Made the first time with the example in it: the layout to copy.
                     if (!std::filesystem::exists(mods_dir, ec) && mods_make_example(mods_dir)) scan_mods();
                     std::filesystem::create_directories(mods_dir, ec);
                     SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
                 }
-                ui::tooltip_for_item(nullptr, generic(mods_dir) + "\n\nMade if it is not there yet.");
+                ui::tooltip_for_item(nullptr, generic(mods_dir) + "\n\n" + tr("Made if it is not there yet."));
                 ImGui::SameLine();
-                if (ui::ghost_button("Refresh")) scan_mods();
-                ui::tooltip_for_item(nullptr, "Read the mods folder again.");
+                if (ui::ghost_button(tr("Refresh"))) scan_mods();
+                ui::tooltip_for_item(nullptr, tr("Read the mods folder again."));
                 ImGui::SetCursorScreenPos(back);
             }
             const float w = ImGui::GetContentRegionAvail().x;
@@ -2399,26 +2399,26 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ImGui::PopStyleColor();
             };
             if (mod_rows.empty() && !mod_loose) {
-                ui::card_begin("##nomods", ImVec2(w, 0), "NO MODS YET");
-                dim("A mod is a folder in the mods folder, named for the mod, holding the game's files it replaces laid out "
-                    "as in the game folder (dvdroot_ps4/...). The game dump itself is never changed.");
+                ui::card_begin("##nomods", ImVec2(w, 0), tr("NO MODS YET"));
+                dim(tr("A mod is a folder in the mods folder, named for the mod, holding the game's files it replaces laid out "
+                       "as in the game folder (dvdroot_ps4/...). The game dump itself is never changed."));
                 ImGui::Dummy(ImVec2(0, 4 * scale));
                 ImGui::PushStyleColor(ImGuiCol_Text, ui::kIce);
                 ImGui::TextUnformatted("  mods/My-Mod/dvdroot_ps4/...\n  mods/My-Mod/mod.toml   (optional)");
                 ImGui::PopStyleColor();
                 ImGui::Dummy(ImVec2(0, 4 * scale));
-                dim("Each mod is switched on or off here, and they load in the order listed: where two change the same file, "
-                    "the one lower in the list wins. mod.toml can give a name, version, author and description. Files put "
-                    "straight in the mods folder still work, ahead of every mod.");
+                dim(tr("Each mod is switched on or off here, and they load in the order listed: where two change the same file, "
+                       "the one lower in the list wins. mod.toml can give a name, version, author and description. Files put "
+                       "straight in the mods folder still work, ahead of every mod."));
                 ImGui::Dummy(ImVec2(0, 4 * scale));
-                if (ui::ghost_button("Make the example mod")) {
+                if (ui::ghost_button(tr("Make the example mod"))) {
                     if (mods_make_example(mods_dir)) {
                         scan_mods();
                         SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
                     }
                 }
-                ui::tooltip_for_item(nullptr, "Makes mods/Example-Mod - a mod with no game files, switched off, with notes in "
-                                              "plain words on where a mod's files go - and opens the mods folder.");
+                ui::tooltip_for_item(nullptr, tr("Makes mods/Example-Mod - a mod with no game files, switched off, with notes in "
+                                                 "plain words on where a mod's files go - and opens the mods folder."));
                 ui::card_end();
             }
             for (std::size_t i = 0; i < mod_rows.size(); ++i) {
@@ -2427,14 +2427,14 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ImGui::PushID(static_cast<int>(i));
                 ui::card_begin("##mod", ImVec2(w, 0), nullptr);
                 std::string sub = m.version.empty() ? std::string() : "v" + m.version;
-                if (!m.author.empty()) sub += (sub.empty() ? "by " : "  \u00b7  by ") + m.author;
-                sub += (sub.empty() ? "" : "  \u00b7  ") + std::to_string(m.file_count) + (m.file_count == 1 ? " file" : " files");
-                if (!m.has_files) sub += " (no dvdroot_ps4 and no game folders: nothing to read)";
-                else if (m.bare) sub += "  ·  JSGME layout";
+                if (!m.author.empty()) sub += (sub.empty() ? "" : "  \u00b7  ") + tf("by %s", m.author.c_str());
+                sub += (sub.empty() ? "" : "  \u00b7  ") + tf(m.file_count == 1 ? "%d file" : "%d files", static_cast<int>(m.file_count));
+                if (!m.has_files) sub += std::string(" ") + tr("(no dvdroot_ps4 and no game folders: nothing to read)");
+                else if (m.bare) sub += std::string("  ·  ") + tr("JSGME layout");
                 ImGui::BeginDisabled(!m.switchable || !m.error.empty());
                 bool on = m.enabled;
                 if (ui::toggle_row(m.name.c_str(), sub.c_str(), &on,
-                                   m.switchable ? nullptr : "Its folder's name has = or \" in it, which bbhost.toml's [mods] cannot hold: rename the folder."))
+                                   m.switchable ? nullptr : tr("Its folder's name has = or \" in it, which bbhost.toml's [mods] cannot hold: rename the folder.")))
                     r.m.enabled = on;
                 ImGui::EndDisabled();
                 if (!m.description.empty()) {
@@ -2447,8 +2447,9 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     ImGui::Dummy(ImVec2(0, 2 * scale));
                     ImGui::AlignTextToFramePadding();
                     ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
-                    ImGui::Text("Load order %zu of %zu%s", i + 1, mod_rows.size(),
-                                i + 1 == mod_rows.size() ? "  (loads last: wins where mods overlap)" : "");
+                    ImGui::TextUnformatted((tf("Load order %d of %d", static_cast<int>(i + 1), static_cast<int>(mod_rows.size())) +
+                                            (i + 1 == mod_rows.size() ? std::string("  ") + tr("(loads last: wins where mods overlap)") : std::string()))
+                                               .c_str());
                     ImGui::PopStyleColor();
                     ImGui::SameLine();
                     ImGui::BeginDisabled(i == 0);
@@ -2457,7 +2458,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                         mod_order_changed = true;
                     }
                     ImGui::EndDisabled();
-                    ui::tooltip_for_item(nullptr, "Load earlier");
+                    ui::tooltip_for_item(nullptr, tr("Load earlier"));
                     ImGui::SameLine();
                     ImGui::BeginDisabled(i + 1 >= mod_rows.size());
                     if (ImGui::ArrowButton("##down", ImGuiDir_Down)) {
@@ -2465,23 +2466,24 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                         mod_order_changed = true;
                     }
                     ImGui::EndDisabled();
-                    ui::tooltip_for_item(nullptr, "Load later (wins over the mods above it)");
+                    ui::tooltip_for_item(nullptr, tr("Load later (wins over the mods above it)"));
                 }
                 if (mod_order_changed) {
                     ImGui::Dummy(ImVec2(0, 2 * scale));
-                    dim("Order changed: saved with Save or Play, read at the game's next start.");
+                    dim(tr("Order changed: saved with Save or Play, read at the game's next start."));
                 } else if (r.m.enabled != r.was) {
                     ImGui::Dummy(ImVec2(0, 2 * scale));
-                    dim("Changed: saved with Save or Play, read at the game's next start.");
+                    dim(tr("Changed: saved with Save or Play, read at the game's next start."));
                 }
                 ui::card_end();
                 ImGui::PopID();
             }
             if (mod_loose) {
                 ui::card_begin("##loose", ImVec2(w, 0), nullptr);
-                ImGui::TextUnformatted("Files in the mods folder itself");
-                dim(std::to_string(mod_loose) + (mod_loose == 1 ? " file" : " files") +
-                    ", always read, ahead of every mod. Move them into a folder of their own to switch them.");
+                ImGui::TextUnformatted(tr("Files in the mods folder itself"));
+                dim(tf(mod_loose == 1 ? "%d file, always read, ahead of every mod. Move them into a folder of their own to switch them."
+                                       : "%d files, always read, ahead of every mod. Move them into a folder of their own to switch them.",
+                       static_cast<int>(mod_loose)));
                 ui::card_end();
             }
         } else if (page == kPageSettings) {
