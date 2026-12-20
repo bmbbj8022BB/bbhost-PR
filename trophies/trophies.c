@@ -1,16 +1,19 @@
-/* trophies: trophy popup (icon card) + chime + in-game trophy list for bbhost (plugin API 29).
+/* trophies 0.7.0: trophy popup (icon card) + chime + in-game trophy list for bbhost (plugin API 29).
+ * 0.7.0: the unlocks are read from <data>/trophies.toml (bbhost 0.2.38 and later write that file, not trophies.txt).
+ * Run it with bbhost's own card off: the fork's window.cpp skips it while this plugin is on.
  *
  * - Trophy grades, names and descriptions (English and Korean) are read from the game's own trophy00.trp when the
  *   first frame runs (trophy_data.h); nothing of the text is built into the DLL.
- * - Watches <data>/trophies.txt (bbhost writes "id unix-time" per unlock) and, for each new id, shows a popup
+ * - Watches <data>/trophies.toml (bbhost writes "id = unix-time" under [unlocked] per unlock) and, for each new id, shows a popup
  *   (an icon card drawn onto the frame, see trophy_popup.h; the text banner when that is off or unavailable)
  *   and plays a chime. The first scan after start is the baseline: no popups for old unlocks.
- * - The platinum (id 0): if trophies.txt has an id 0 line (the host awards it) that is used; otherwise it counts as
+ * - The platinum (id 0): if trophies.toml has an id 0 line (the host awards it) that is used; otherwise it counts as
  *   earned once trophies 1-33 are, dated by the latest of those 33 (the moment it really unlocked), so the date is
  *   the same on every start. Nothing is written: the plugin never touches the
- *   host's trophies.txt, and an old <plugin dir>/platinum.txt from an earlier version is only read.
- * - trophies.txt lines are checked one by one ("id unix-time", 0-39, a plausible time); a torn or junk line is
- *   skipped and read again once the file grows, and the file is not re-read while its size and time are unchanged.
+ *   host's trophies.toml, and an old <plugin dir>/platinum.txt from an earlier version is only read.
+ * - trophies.toml lines are checked one by one ("id = unix-time" under [unlocked], 0-39, a plausible time, an
+ *   optional "# name" after it); comments, other sections and junk lines are skipped, and the file is not re-read
+ *   while its size and time are unchanged. bbhost writes it as a whole file (written beside it, then renamed).
  * - An in-game menu page "Trophies" (F10 -> Open Trophies) lists all 40 with grade and date.
  * - Sound: Windows only (winmm PlaySound). A built-in synthesized chime, or your own <plugin dir>/trophy.wav
  *   (16-bit PCM WAV; volume is applied to it). Plugin dir = <data>/plugins/trophies/.
@@ -47,7 +50,7 @@
 #define SCAN_EVERY_FRAMES 30
 
 static const BbHostApi* api;
-static char data_path[1024];     /* <data>/trophies.txt */
+static char data_path[1024];     /* <data>/trophies.toml */
 static char plat_path[1024];     /* <plugin dir>/platinum.txt */
 static char wav_path[1024];      /* <plugin dir>/trophy.wav */
 static char mp3_path[1024];  /* <plugin dir>/trophy.mp3, played through MCI */
@@ -242,16 +245,19 @@ static void push_new(int id) {
     q_count++;
 }
 
-/* One trophies.txt line: "<id> <unix time>" and nothing else. Anything torn (a line the host is still writing),
- * a comment or a stray value is refused; a truncated time is always below 1e9, so it cannot pass as a real one. */
+/* One trophies.toml line: "<id> = <unix time>", then nothing or a "# comment". Anything else (a comment line, a
+ * section header, a stray value) is refused; a truncated time is always below 1e9, so it cannot pass as a real one. */
 static int parse_line(const char* s, int* id, long long* ts) {
     char *e1, *e2;
     long a = strtol(s, &e1, 10);
     if (e1 == s) return 0;
+    while (*e1 == ' ' || *e1 == '\t') e1++;
+    if (*e1 != '=') return 0;
+    e1++;
     long long t = strtoll(e1, &e2, 10);
     if (e2 == e1) return 0;
     while (*e2 == ' ' || *e2 == '\t' || *e2 == '\r' || *e2 == '\n') e2++;
-    if (*e2) return 0;
+    if (*e2 && *e2 != '#') return 0;
     if (a < 0 || a >= N_TROPHIES) return 0;
     if (t < 1000000000LL || t > 253402300799LL) return 0;
     *id = (int)a;
@@ -261,8 +267,8 @@ static int parse_line(const char* s, int* id, long long* ts) {
 
 static long long seen_size = -1, seen_mtime = -1;
 
-/* Reads trophies.txt (only when its size or time changed); every id not seen before is marked (and queued once
- * the baseline is in). */
+/* Reads trophies.toml (only when its size or time changed); every id not seen before is marked (and queued once
+ * the baseline is in). Only the lines under [unlocked] count. */
 static void scan(void) {
     struct stat st;
     if (stat(data_path, &st) == 0 &&
@@ -271,11 +277,18 @@ static void scan(void) {
         seen_mtime = (long long)st.st_mtime;
         FILE* f = fopen(data_path, "r");
         if (f) {
-            char line[128];
+            char line[256];
+            int in_unlocked = 0;
             while (fgets(line, sizeof(line), f)) {
                 int id;
                 long long ts;
-                if (!parse_line(line, &id, &ts) || known[id]) continue;
+                const char* p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '[') {
+                    in_unlocked = strncmp(p, "[unlocked]", 10) == 0;
+                    continue;
+                }
+                if (!in_unlocked || !parse_line(p, &id, &ts) || known[id]) continue;
                 known[id] = 1;
                 when[id] = ts;
                 dirty = 1;
@@ -453,7 +466,7 @@ static void on_action(const char* action, void* user) {
 /* ---------- plugin entry ---------- */
 
 BB_PLUGIN_EXPORT const BbPluginInfo bb_plugin_info = {
-    BB_PLUGIN_API_VERSION, 0, "trophies", "Trophies", "0.6.0", "community",
+    BB_PLUGIN_API_VERSION, 0, "trophies", "Trophies", "0.7.0", "community",
     "Trophy banner and chime when one unlocks, and an in-game trophy list."};
 
 BB_PLUGIN_EXPORT const BbOption bb_plugin_options[] = {
@@ -493,7 +506,7 @@ BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
         }
     }
 
-    snprintf(data_path, sizeof(data_path), "%s/trophies.txt", api->data_dir());
+    snprintf(data_path, sizeof(data_path), "%s/trophies.toml", api->data_dir());
     const char* pd = api->plugin_dir("trophies");
     snprintf(dir_path, sizeof(dir_path), "%s", pd);
     snprintf(plat_path, sizeof(plat_path), "%s/platinum.txt", pd);
