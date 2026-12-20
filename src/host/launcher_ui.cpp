@@ -989,6 +989,7 @@ void child_cards() {
 }
 
 void caption(const char* text) {
+    text = i18n::tr(text);
     const float s = g_scale, fs = 11.5f * s, tr = 1.7f * s;
     ImFont* f = font_strong();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -997,6 +998,7 @@ void caption(const char* text) {
 }
 
 void row_label(const char* label, float x) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     const float x0 = ImGui::GetCursorScreenPos().x;
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text, kTextDim);
@@ -1018,6 +1020,9 @@ bool toggle(const char* id, bool* v) {
 }
 
 bool toggle_row(const char* label, const char* sub, bool* v, const char* tip) {
+    const char* const label_id = label;  // the id stays the English text, whatever the language
+    label = i18n::tr(label);
+    if (sub) sub = i18n::tr(sub);
     const float s = g_scale;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = ImGui::GetContentRegionAvail().x;
@@ -1028,7 +1033,7 @@ bool toggle_row(const char* label, const char* sub, bool* v, const char* tip) {
     const float lh = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, label).y;
     const float sub_h = sub ? f->CalcTextSizeA(sub_fs, FLT_MAX, text_w, sub).y + 2 * s : 0.0f;
     const float h = std::max(ImGui::GetFrameHeight(), lh + sub_h);
-    ImGui::PushID(label);
+    ImGui::PushID(label_id);
     const bool pressed = ImGui::InvisibleButton("##row", ImVec2(w, h));
     if (pressed) *v = !*v;
     const bool hovered = ImGui::IsItemHovered();
@@ -1068,9 +1073,10 @@ bool segmented(const char* id, int* v, const char* const* labels, int n, float w
         const bool hov = ImGui::IsItemHovered();
         if (tips && tips[i]) tooltip_for_item(labels[i], tips[i], note ? note : "");
         ImGui::PopID();
-        const ImVec2 ts = ImGui::CalcTextSize(labels[i]);
+        const char* label_t = i18n::tr(labels[i]);
+        const ImVec2 ts = ImGui::CalcTextSize(label_t);
         dl->AddText(ImVec2(p.x + static_cast<float>(i) * seg + (seg - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
-                    c(i == *v || hov ? kText : kTextDim), labels[i]);
+                    c(i == *v || hov ? kText : kTextDim), label_t);
     }
     ImGui::PopID();
     ImGui::SetCursorScreenPos(p);
@@ -1084,11 +1090,11 @@ bool combo(const char* id, int* v, const char* const* items, int n, const char* 
     const float w = ImGui::CalcItemWidth(), h = ImGui::GetFrameHeight();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     bool changed = false;
-    if (ImGui::BeginCombo(id, *v >= 0 && *v < n ? items[*v] : "", ImGuiComboFlags_NoArrowButton | ImGuiComboFlags_HeightLarge)) {
+    if (ImGui::BeginCombo(id, *v >= 0 && *v < n ? i18n::tr(items[*v]) : "", ImGuiComboFlags_NoArrowButton | ImGuiComboFlags_HeightLarge)) {
         for (int i = 0; i < n; ++i) {
             const bool chosen = i == *v;
             const bool off = disabled && disabled[i];
-            if (ImGui::Selectable(items[i], chosen, off ? ImGuiSelectableFlags_Disabled : 0) && !chosen && !off) {
+            if (ImGui::Selectable(i18n::tr(items[i]), chosen, off ? ImGuiSelectableFlags_Disabled : 0) && !chosen && !off) {
                 *v = i;
                 changed = true;
             }
@@ -1114,6 +1120,7 @@ std::string fit_left(const std::string& text, float width) {
 }
 
 bool primary_button(const char* label, ImVec2 size, bool enabled) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     const float s = g_scale;
     const char* end = ImGui::FindRenderedTextEnd(label);
     const ImVec2 ts = ImGui::CalcTextSize(label, end);
@@ -1164,6 +1171,7 @@ bool reset_button(const char* id, bool at_default) {
 }
 
 bool ghost_button(const char* label, ImVec2 size) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 14));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 32));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, alpha(kViolet, 120));
@@ -1173,6 +1181,7 @@ bool ghost_button(const char* label, ImVec2 size) {
 }
 
 bool ghost_button(const char* label, Icon icon, ImVec2 size) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     const ImGuiStyle& st = ImGui::GetStyle();
     const float s = g_scale, fh = ImGui::GetFrameHeight(), is = std::round(fh * 0.52f), gap = std::round(7 * s);
     const char* end = ImGui::FindRenderedTextEnd(label);
@@ -1194,6 +1203,7 @@ bool ghost_button(const char* label, Icon icon, ImVec2 size) {
 }
 
 bool disclosure(const char* label, bool* open) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     const float s = g_scale, fs = ImGui::GetFontSize();
     const char* end = ImGui::FindRenderedTextEnd(label);
     const float cw = std::round(fs * 0.62f), gap = std::round(6 * s);
@@ -1238,6 +1248,7 @@ void avatar(const std::string& name, float size) {
 }
 
 bool nav_item(const char* label, Icon icon, bool selected, ImU32 dot, const char* badge) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     const float s = g_scale;
     const float w = ImGui::GetContentRegionAvail().x, h = 35 * s;  // (40 until Trophies made the sidebar nine pages, 2026-12-18)
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1278,6 +1289,7 @@ bool nav_item(const char* label, Icon icon, bool selected, ImU32 dot, const char
 }
 
 bool play_button(const char* label, ImVec2 size, bool enabled) {
+    label = i18n::tr(label);  // widgets translate their own text, so a caller may pass plain English
     const float s = g_scale;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q = p + size;
     ImGui::BeginDisabled(!enabled);
@@ -1338,6 +1350,7 @@ bool play_button(const char* label, ImVec2 size, bool enabled) {
 }
 
 void pill(const char* text, ImU32 fg, ImU32 bg) {
+    text = i18n::tr(text);
     const float s = g_scale, fs = std::round(ImGui::GetFontSize() * 0.8f);
     ImFont* f = font_strong();
     const ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
@@ -1352,6 +1365,7 @@ void pill(const char* text, ImU32 fg, ImU32 bg) {
 }
 
 void key_hint(const char* key, const char* what) {
+    what = i18n::tr(what);
     const float s = g_scale, fs = std::round(ImGui::GetFontSize() * 0.78f);
     ImFont* f = font_strong();
     const ImVec2 ks = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, key);
@@ -1375,6 +1389,7 @@ void status_icon(bool ok, const char* tip) {
 }
 
 void progress(float frac, const char* overlay, float height) {
+    if (overlay) overlay = i18n::tr(overlay);
     const float w = ImGui::GetContentRegionAvail().x, h = height > 0 ? height : std::round(ImGui::GetFrameHeight() * 0.72f);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::Dummy(ImVec2(w, h));
@@ -1424,7 +1439,8 @@ void tooltip_for_item(const char* title, const std::string& body, const std::str
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) tooltip(title, body, note);
 }
 
-void banner(Icon icon, ImU32 col, const std::string& text) {
+void banner(Icon icon, ImU32 col, const std::string& text_en) {
+    const std::string text = i18n::trs(text_en);
     const float s = g_scale;
     const float w = ImGui::GetContentRegionAvail().x;
     const ImVec2 p = ImGui::GetCursorScreenPos();

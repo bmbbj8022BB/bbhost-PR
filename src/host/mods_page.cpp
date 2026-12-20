@@ -125,7 +125,7 @@ void refresh_list() {
 
 void save_list() {
     std::string why;
-    if (!mods::save_modlist(g.source, g.mods, &why)) say("Could not save the mod list: " + why);
+    if (!mods::save_modlist(g.source, g.mods, &why)) say(std::string(L("Could not save the mod list: ", "모드 목록을 저장하지 못했습니다: ")) + why);
 }
 
 void join_worker() {

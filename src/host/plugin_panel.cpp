@@ -1,4 +1,5 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
+#include "host/i18n.h"
 #include "host/plugin_panel.h"
 
 #include "bbhost_plugin.h"
@@ -1843,7 +1844,7 @@ void plugin_panel_draw(float scale, bool pad) {
             const float top = rows_top + rows_h + 6.0f * s;
             ImGui::SetCursorScreenPos(ImVec2(mid + 14.0f * s, top + (row_h - frame_h) * 0.5f));
             ImGui::BeginDisabled(modal);
-            const bool defaults_pressed = value_button("defaults", "Defaults", ImVec2(x1 - mid - 14.0f * s, frame_h), false);
+            const bool defaults_pressed = value_button("defaults", i18n::tr("Defaults"), ImVec2(x1 - mid - 14.0f * s, frame_h), false);
             ImGui::EndDisabled();
             const bool focused = ImGui::IsItemFocused(), hovered = ImGui::IsItemHovered();
             if (focused) {
@@ -1852,7 +1853,7 @@ void plugin_panel_draw(float scale, bool pad) {
             } else if (hovered) {
                 light(dl, top, false, 0.4f, -1.0f);
             }
-            if (focused || hovered) help = "Every row on this page back to its default.";
+            if (focused || hovered) help = i18n::tr("Every row on this page back to its default.");
             if (art.has(game_menu_art::kValueEnd) && art.has(game_menu_art::kRule)) {
                 const float ly = top + row_h - 4.0f * s, ew = art.w(game_menu_art::kValueEnd), eh = art.h(game_menu_art::kValueEnd);
                 const float vx0 = mid + 16.0f * s, vx1 = x1 - 2.0f * s;

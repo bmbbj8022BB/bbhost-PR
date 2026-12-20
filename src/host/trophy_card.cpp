@@ -1,3 +1,4 @@
+#include "host/i18n.h"
 #include "host/trophy_card.h"
 
 #include "core/trophies.h"
@@ -28,14 +29,14 @@ void trophy_card_draw(float w, bool in_game, bool shot) {
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
-    ImGui::TextUnformatted(c.unlocked == c.total && c.total ? "every trophy unlocked" : "trophies unlocked");
+    ImGui::TextUnformatted(i18n::tr(c.unlocked == c.total && c.total ? "every trophy unlocked" : "trophies unlocked"));
     ImGui::PopStyleColor();
     ui::progress(c.total ? static_cast<float>(c.unlocked) / static_cast<float>(c.total) : 0.0f, nullptr, 6 * scale);
     for (int g = 1; g <= 4; ++g) {
         if (!c.by_grade_total[g]) continue;
         if (g > 1) ImGui::SameLine(0, 18 * scale);
         ImGui::PushStyleColor(ImGuiCol_Text, kGradeCol[g]);
-        ImGui::Text("%s %d/%d", kGradeName[g], c.by_grade_unlocked[g], c.by_grade_total[g]);
+        ImGui::Text("%s %d/%d", i18n::tr(kGradeName[g]), c.by_grade_unlocked[g], c.by_grade_total[g]);
         ImGui::PopStyleColor();
     }
     // The setup window's list folds away (the page has more than this); F10's

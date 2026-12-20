@@ -402,7 +402,7 @@ void controls_page_draw(bool setup_window) {
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("    Dodge only press");
+                ImGui::TextDisabled("    %s", i18n::tr("Dodge only press"));
                 ui::tooltip_for_item("Dodge only press", "How long the Dodge (tap only) key holds the dodge button, 5 to 150 ms. "
                                                          "Raise it if the dodge does not come out, lower it if it turns into a sprint.");
                 ImGui::TableSetColumnIndex(1);

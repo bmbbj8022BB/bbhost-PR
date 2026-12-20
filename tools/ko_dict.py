@@ -1913,3 +1913,45 @@ _new_ingame = {
 }
 for _k, _v in _new_ingame.items():
     KO.setdefault(_k, _v)
+
+# ---- ko_ui_add 2026-12-20: ui_files 번역 (setdefault라 기존 번역이 우선) ----
+_UI_ADD = {
+    'every trophy unlocked': '모든 트로피를 해금했습니다',
+    'trophies unlocked': '트로피 해금',
+    'Platinum': '플래티넘',
+    'Gold': '골드',
+    'Silver': '실버',
+    'Bronze': '브론즈',
+    'TROPHIES': '트로피',
+    'Every trophy': '모든 트로피',
+    'Press again to reset every trophy': '한 번 더 누르면 모든 트로피를 초기화합니다',
+    'Reset trophies': '트로피 초기화',
+    'Dodge only press': '회피 전용 누름',
+    'How long the Dodge (tap only) key holds the dodge button, 5 to 150 ms. Raise it if the dodge does not come out, lower it if it turns into a sprint.':
+        '회피(탭 전용) 키가 회피 버튼을 누르고 있는 시간입니다(5~150ms). 회피가 나가지 않으면 올리고, 달리기로 바뀌면 내립니다.',
+    'MOVEMENT': '이동',
+    'COMBAT': '전투',
+    'ITEMS AND GESTURES': '아이템과 제스처',
+    'CAMERA AND MENUS': '카메라와 메뉴',
+    'MENU PAGES AND OPTIONS': '메뉴 페이지와 옵션',
+    'OTHER': '기타',
+    'Defaults': '기본값',
+    'Every row on this page back to its default.': '이 페이지의 모든 항목을 기본값으로 되돌립니다.',
+    'bbhost %s - could not check for updates': 'bbhost %s - 업데이트를 확인하지 못했습니다',
+    'bbhost %s - up to date': 'bbhost %s - 최신 버전입니다',
+    'Latest release: %s': '최신 릴리스: %s',
+    'bbhost %s is available (this is %s)': 'bbhost %s을(를) 받을 수 있습니다(현재 %s)',
+    'bbhost %s - checking for updates...': 'bbhost %s - 업데이트를 확인하는 중...',
+    'Built from source: checks only when asked (update.check)': '소스로 빌드됨: 요청할 때만 확인합니다(update.check)',
+    'The browser did not open; the page is %s': '브라우저가 열리지 않았습니다. 페이지 주소: %s',
+    'looking for the latest official plugins...': '최신 공식 플러그인을 찾는 중...',
+    'downloading %s...': '%s을(를) 내려받는 중...',
+    'release %s has no official plugins for this platform': '릴리스 %s에는 이 플랫폼용 공식 플러그인이 없습니다',
+    'the answer is not a release': '응답이 릴리스 정보가 아닙니다',
+    'no releases visible (a private repository needs update.token_file)': '보이는 릴리스가 없습니다(비공개 저장소는 update.token_file이 필요합니다)',
+    'no release found': '릴리스를 찾지 못했습니다',
+    'this build has no HTTP client': '이 빌드에는 HTTP 클라이언트가 없습니다',
+    'Could not save the mod list: ': '모드 목록을 저장하지 못했습니다: ',
+}
+for _k, _v in _UI_ADD.items():
+    KO.setdefault(_k, _v)

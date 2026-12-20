@@ -1,3 +1,4 @@
+#include "host/i18n.h"
 #include "host/updater.h"
 
 #include "bbhost_version.h"
@@ -151,13 +152,13 @@ void check_thread(const std::string& source, const std::string& token) {
             why = token.empty() ? "no releases visible (a private repository needs update.token_file)" : "no release found";
         }
         host_log("update: check failed: %s", why.c_str());
-        set_lines(std::string("bbhost ") + BBHOST_VERSION + " - could not check for updates", why);
+        set_lines(i18n::tf("bbhost %s - could not check for updates", BBHOST_VERSION), i18n::trs(why));
         g_busy.store(false);
         return;
     }
     if (!is_newer(tag, BBHOST_VERSION)) {
         host_log("update: %s is current (latest release %s)", BBHOST_VERSION, tag.c_str());
-        set_lines(std::string("bbhost ") + BBHOST_VERSION + " - up to date", "Latest release: " + tag);
+        set_lines(i18n::tf("bbhost %s - up to date", BBHOST_VERSION), i18n::tf("Latest release: %s", tag.c_str()));
         g_available.store(false);
         g_busy.store(false);
         return;
@@ -167,7 +168,7 @@ void check_thread(const std::string& source, const std::string& token) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_tag = tag;
         g_page = page;
-        g_status = "bbhost " + tag + " is available (this is " + BBHOST_VERSION + ")";
+        g_status = i18n::tf("bbhost %s is available (this is %s)", tag.c_str(), BBHOST_VERSION);
         g_detail = page;
     }
     g_available.store(true);
@@ -181,7 +182,7 @@ void check_thread(const std::string& source, const std::string& token) {
 void begin_check(bool delay) {
     if (g_busy.exchange(true)) return;
     g_checked.store(true);
-    set_lines(std::string("bbhost ") + BBHOST_VERSION + " - checking for updates...", "");
+    set_lines(i18n::tf("bbhost %s - checking for updates...", BBHOST_VERSION), "");
     std::string source = config().update_source.empty() ? kDefaultSource : config().update_source;
     std::thread([delay, source = std::move(source), token = read_token()] {
         if (delay) std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -222,7 +223,7 @@ constexpr const char* kPluginExt = ".so";
 // (+ .sig) - or <name><ext>.new when that file is in use (a loaded plugin on
 // Windows), which plugins_load puts in place at the next start.
 void fetch_plugins_thread(std::string dir) {
-    set_plugins_status("looking for the latest official plugins...");
+    set_plugins_status(i18n::tr("looking for the latest official plugins..."));
     const std::string source = config().update_source.empty() ? kDefaultSource : config().update_source;
     const Fetch f = fetch(source, false, 20000);
     json::Value v;
@@ -258,7 +259,7 @@ void fetch_plugins_thread(std::string dir) {
             ++failed;
             continue;
         }
-        set_plugins_status("downloading " + name + "...");
+        set_plugins_status(i18n::tf("downloading %s...", name.c_str()));
         const Fetch bin = fetch(url, true, 300000);
         const Fetch sig = fetch(sig_it->second, true, 30000);
         if (!bin.ok() || !sig.ok() || !signature_ok(bin.body, sig.body, kReleaseKey)) {
@@ -292,7 +293,7 @@ void fetch_plugins_thread(std::string dir) {
         names += (names.empty() ? "" : ", ") + name;
     }
     if (!installed && !failed) {
-        set_plugins_status("release " + tag + " has no official plugins for this platform");
+        set_plugins_status(i18n::tf("release %s has no official plugins for this platform", tag.c_str()));
     } else {
         set_plugins_status("release " + tag + ": " + std::to_string(installed) + " installed" + (names.empty() ? "" : " (" + names + ")") +
                            (failed ? ", " + std::to_string(failed) + " failed (see the log)" : "") + " - active from the next start");
@@ -335,7 +336,7 @@ void start() {
     const int want = test ? 1 : config().update_check;
     set_lines(std::string("bbhost ") + BBHOST_VERSION, "");
     if (want == 0 || (want < 0 && !release)) {
-        if (want < 0) set_lines(std::string("bbhost ") + BBHOST_VERSION, "Built from source: checks only when asked (update.check)");
+        if (want < 0) set_lines(std::string("bbhost ") + BBHOST_VERSION, i18n::tr("Built from source: checks only when asked (update.check)"));
         return;
     }
     begin_check(true);
@@ -385,7 +386,7 @@ bool open_release_page() {
     host_log("update: no browser to open %s in", url.c_str());
 #endif
     std::lock_guard<std::mutex> lk(g_mu);
-    g_detail = "The browser did not open; the page is " + url;
+    g_detail = i18n::tf("The browser did not open; the page is %s", url.c_str());
     return false;
 }
 

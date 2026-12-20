@@ -5251,3 +5251,78 @@ msgstr "마우스 휠: 표시 범위. 더블 클릭: 원래대로."
 msgid "Double-click: back where it was."
 msgstr "더블 클릭: 원래대로."
 
+msgid "every trophy unlocked"
+msgstr "모든 트로피를 해금했습니다"
+
+msgid "trophies unlocked"
+msgstr "트로피 해금"
+
+msgid "Platinum"
+msgstr "플래티넘"
+
+msgid "Gold"
+msgstr "골드"
+
+msgid "Silver"
+msgstr "실버"
+
+msgid "Bronze"
+msgstr "브론즈"
+
+msgid "TROPHIES"
+msgstr "트로피"
+
+msgid "Every trophy"
+msgstr "모든 트로피"
+
+msgid "Press again to reset every trophy"
+msgstr "한 번 더 누르면 모든 트로피를 초기화합니다"
+
+msgid "Reset trophies"
+msgstr "트로피 초기화"
+
+msgid "bbhost %s - could not check for updates"
+msgstr "bbhost %s - 업데이트를 확인하지 못했습니다"
+
+msgid "bbhost %s - up to date"
+msgstr "bbhost %s - 최신 버전입니다"
+
+msgid "Latest release: %s"
+msgstr "최신 릴리스: %s"
+
+msgid "bbhost %s is available (this is %s)"
+msgstr "bbhost %s을(를) 받을 수 있습니다(현재 %s)"
+
+msgid "bbhost %s - checking for updates..."
+msgstr "bbhost %s - 업데이트를 확인하는 중..."
+
+msgid "Built from source: checks only when asked (update.check)"
+msgstr "소스로 빌드됨: 요청할 때만 확인합니다(update.check)"
+
+msgid "The browser did not open; the page is %s"
+msgstr "브라우저가 열리지 않았습니다. 페이지 주소: %s"
+
+msgid "looking for the latest official plugins..."
+msgstr "최신 공식 플러그인을 찾는 중..."
+
+msgid "downloading %s..."
+msgstr "%s을(를) 내려받는 중..."
+
+msgid "release %s has no official plugins for this platform"
+msgstr "릴리스 %s에는 이 플랫폼용 공식 플러그인이 없습니다"
+
+msgid "the answer is not a release"
+msgstr "응답이 릴리스 정보가 아닙니다"
+
+msgid "no releases visible (a private repository needs update.token_file)"
+msgstr "보이는 릴리스가 없습니다(비공개 저장소는 update.token_file이 필요합니다)"
+
+msgid "no release found"
+msgstr "릴리스를 찾지 못했습니다"
+
+msgid "this build has no HTTP client"
+msgstr "이 빌드에는 HTTP 클라이언트가 없습니다"
+
+msgid "Could not save the mod list: "
+msgstr "모드 목록을 저장하지 못했습니다: "
+
