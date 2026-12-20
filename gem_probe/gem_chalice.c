@@ -1,4 +1,4 @@
-/* gem_chalice 0.3.9: after a roll, "[OOS]" is shown in front of the Shape row when the shape drawn is not the design's main shape, and "[OOE]" in front of an effect row (main / other) whose effect comes from outside the chalice's groups, where "[Locked]" is shown. The marks stay while the gem is as the roll left it. */
+/* gem_chalice 0.3.10: the family roll's curse chance now depends on the gem level (17+ 100%, 12-16 50%, below 25%; the player's numbers). 0.3.9: after a roll, "[OOS]" is shown in front of the Shape row when the shape drawn is not the design's main shape, and "[OOE]" in front of an effect row (main / other) whose effect comes from outside the chalice's groups, where "[Locked]" is shown. The marks stay while the gem is as the roll left it. */
 /* gem_chalice 0.3.8 (pre-release review): (1) the 27 fixed-effect designs (7-digit effects = Caryll runes) are no longer in the roll: a roll could turn a blood gem into a rune-effect gem. (2) a gem whose level the chosen chalice cannot make now says so (it said "locked effects"). (3) the cost_on option key exists only in the debug build. */
 /* gem_chalice 0.3.7: boosts reworked. "Boost option change" (odds_up): in a slot that has both inside-group and outside-group effect candidates, the outside share is raised to at least OOE_TARGET_PCT (30) %, not x5 (x5 did almost nothing where all candidates sit on one side). NEW checkbox "Boost shape change" (shape_up): the shapes other than the heaviest are raised to at least OOS_TARGET_PCT (20) % together. Both targets are #defines; a share already above the target is left as it is. */
 /* gem_chalice 0.3.6: language follows the game (Korean game = Korean, any other = English): page titles are English in the table (the host's Korean text covers a Korean game), and the effect family key also strips English "Up / Down". */
@@ -507,8 +507,9 @@ static const GPool k_gpool[] = {
 };
 #define K_GPOOL_N ((int)(sizeof k_gpool / sizeof k_gpool[0]))
 /* 0.3: the menu offers FOUR chalices (the families of GPool.family: 1 Pthumeru incl. the Defiled chalices, 2 Hintertomb, 3 Loran, 4 Isz). Depth, sinister and the offerings are all inside the family:
- * every roll picks one member chalice of the family (its design pool, doping row and groups) and, FAMILY_CURSE_PCT percent of the time, the +1,000,000 curse variant of the designs. */
-#define FAMILY_CURSE_PCT 25 /* ESTIMATE: how often a family roll uses the curse variant of the designs (the Defiled chalice is always cursed) */
+ * every roll picks one member chalice of the family (its design pool, doping row and groups) and, family_curse_pct(level) percent of the time, the +1,000,000 curse variant of the designs. */
+/* 0.3.10: how often a family roll uses the curse variant of the designs, by the gem level T (the player's numbers, not game data): level 17+ always, 12-16 half the time, below that a quarter (the Defiled chalice is always cursed) */
+static int family_curse_pct(int T) { return T >= 17 ? 100 : T >= 12 ? 50 : 25; }
 static int g_force_curse = 0; /* this roll uses the curse variant (family choice) */
 static int g_chal = -1;      /* the chosen chalice: an index of k_gpool, -1 = no choice (the old rule: every chalice, template chance of the drop tables) */
 static int g_chal_prof = -1; /* the k_prof index of its profile (doping row, effect groups, curse); -1 with no choice */
@@ -1291,7 +1292,7 @@ static int natural_roll_one(const int lk[3], const int old[3], int T, int fx0, i
     return 0;
 }
 
-/* 0.3: a family choice rolls inside ONE member chalice of the family, tried in random order until one makes a gem (the curse variant first FAMILY_CURSE_PCT percent of the time, the other kind as the fallback). */
+/* 0.3: a family choice rolls inside ONE member chalice of the family, tried in random order until one makes a gem (the curse variant first family_curse_pct(T) percent of the time, the other kind as the fallback). */
 static int natural_roll(const int lk[3], const int old[3], int T, int fx0, int out[4]) {
     if (g_fam_sel < 0) { g_force_curse = 0; return natural_roll_one(lk, old, T, fx0, out); }
     int mem[K_GPOOL_N], nm = 0;
@@ -1300,7 +1301,7 @@ static int natural_roll(const int lk[3], const int old[3], int T, int fx0, int o
     for (int i = 0; i < nm; ++i) {
         chal_set(mem[i]);
         if (g_chal < 0) continue;
-        const int cf = (int)(rnd() % 100u) < FAMILY_CURSE_PCT;
+        const int cf = (int)(rnd() % 100u) < family_curse_pct(T);
         for (int a = 0; a < 2; ++a) {
             g_force_curse = a == 0 ? cf : !cf;
             if (natural_roll_one(lk, old, T, fx0, out)) {
@@ -1917,7 +1918,7 @@ static void on_act(const char* action, void* user) {
 }
 
 #define GEM_AUTHOR "bmbbj8022BB"
-BB_PLUGIN_EXPORT const BbPluginInfo bb_plugin_info = {BB_PLUGIN_API_VERSION, BB_PLUGIN_GAMEPLAY, "gem_chalice", "Blood Gem Menu (Chalice)", "0.3.9", GEM_AUTHOR,
+BB_PLUGIN_EXPORT const BbPluginInfo bb_plugin_info = {BB_PLUGIN_API_VERSION, BB_PLUGIN_GAMEPLAY, "gem_chalice", "Blood Gem Menu (Chalice)", "0.3.10", GEM_AUTHOR,
     "Blood Gem Menu with a chalice choice: the dice follow the picked chalice (its design pool, level window, shape odds). Based on gem_menu 0.11.21. Do not load together with gem_menu."};
 
 /* 0.11.9: BB_OPT_INFO rows show only on an in-game menu page, never on the launcher's plugin card, so the tables are HEADING rows (label + help text, both shown on the card). */
