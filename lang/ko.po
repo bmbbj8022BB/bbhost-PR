@@ -4786,3 +4786,195 @@ msgstr "기본은 꺼짐입니다. 문제를 제보할 때 켜 주세요."
 msgid "The log and its window, the periodic reports in it, the stall detector, the GPU busy meter (GPU % beside the FPS counter) and the recent-draw history. They cost frame rate, so they are off by default: nothing is logged and no log window opens. Turn it on (or start with run-bbhost.bat) to send a log with a report."
 msgstr "로그와 로그 창, 그 안의 주기적 보고, 멈춤 감지기, GPU 사용량 표시(FPS 카운터 옆의 GPU %), 최근 그리기 기록입니다. 프레임 속도를 떨어뜨리므로 기본은 꺼짐이며, 꺼져 있으면 로그를 남기지 않고 로그 창도 열리지 않습니다. 제보할 때 로그를 보내려면 켜거나 run-bbhost.bat로 시작하세요."
 
+msgid "HDR OUTPUT"
+msgstr "HDR 출력"
+
+msgid "HDR output"
+msgstr "HDR 출력"
+
+msgid "Needs Windows HDR on for the display"
+msgstr "디스플레이의 Windows HDR이 켜져 있어야 합니다"
+
+msgid "Native+ HDR: the game's scene tone mapped to your display's peak (Vanilla+ or PsychoV), a 16-bit chain to the screen. Windows HDR must be on for the display (Settings > Display > Use HDR); the Windows HDR Calibration app, run once, gives its real peak."
+msgstr "Native+ HDR: 게임 장면을 디스플레이의 최대 밝기에 맞춰 톤 매핑하고(Vanilla+ 또는 PsychoV), 화면까지 16비트로 처리합니다. 디스플레이의 Windows HDR이 켜져 있어야 합니다(설정 > 디스플레이 > HDR 사용). Windows HDR 보정 앱을 한 번 실행하면 실제 최대 밝기를 알 수 있습니다."
+
+msgid "Signal"
+msgstr "신호"
+
+msgid "HDR10 (BT.2020, PQ, the default) or scRGB (linear FP16). Applies at the next start."
+msgstr "HDR10(BT.2020, PQ, 기본값) 또는 scRGB(선형 FP16)입니다. 다음 시작 때 적용됩니다."
+
+msgid "HDR output is off: the game runs in SDR."
+msgstr "HDR 출력이 꺼져 있습니다. 게임은 SDR로 실행됩니다."
+
+msgid "Windows HDR is on for this display: Native+ HDR starts with the game."
+msgstr "이 디스플레이는 Windows HDR이 켜져 있습니다. Native+ HDR이 게임과 함께 시작됩니다."
+
+msgid "Windows HDR is off for this display: the game runs in SDR (Settings > Display > Use HDR)."
+msgstr "이 디스플레이는 Windows HDR이 꺼져 있어 게임이 SDR로 실행됩니다(설정 > 디스플레이 > HDR 사용)."
+
+msgid "Native+ HDR starts with the game where Windows HDR is on for its display."
+msgstr "게임이 뜨는 디스플레이에 Windows HDR이 켜져 있으면 Native+ HDR이 게임과 함께 시작됩니다."
+
+msgid "Native+ starts at the next game start."
+msgstr "Native+는 다음 게임 시작 때 켜집니다."
+
+msgid "Native+ stays on until the game restarts."
+msgstr "Native+는 게임을 다시 시작할 때까지 켜져 있습니다."
+
+msgid "HDR output is off."
+msgstr "HDR 출력이 꺼져 있습니다."
+
+msgid "Native+: not active (the display offers no HDR: is Windows HDR on?)"
+msgstr "Native+: 꺼져 있음(디스플레이가 HDR을 제공하지 않습니다. Windows HDR이 켜져 있나요?)"
+
+msgid "Native+: active"
+msgstr "Native+: 작동 중"
+
+msgid "Native+: not active here (shown in SDR)"
+msgstr "Native+: 여기서는 작동하지 않음(SDR로 표시)"
+
+msgid "Preset #1"
+msgstr "프리셋 #1"
+
+msgid "Preset #2"
+msgstr "프리셋 #2"
+
+msgid "Preset #3"
+msgstr "프리셋 #3"
+
+msgid "Preset"
+msgstr "프리셋"
+
+msgid "Off: the game's own SDR look, shown in HDR. Preset #1 to #3: your own settings, each saved on its own; the settings below change the one selected."
+msgstr "끔: 게임 고유의 SDR 화면을 HDR로 보여줍니다. 프리셋 #1~#3: 직접 만든 설정이며 각각 따로 저장됩니다. 아래 설정은 선택한 프리셋에 적용됩니다."
+
+msgid "Simple"
+msgstr "간단"
+
+msgid "Intermediate"
+msgstr "중간"
+
+msgid "Advanced"
+msgstr "고급"
+
+msgid "Settings Mode"
+msgstr "설정 모드"
+
+msgid "How many settings the menu shows. Intermediate adds Exposure, Highlights, Shadows and PsychoV's Vanilla+ Blend; Advanced, Color Grade Strength, Black Floor and Compare. A hidden setting keeps its value."
+msgstr "메뉴에 보이는 설정의 수입니다. 중간은 노출, 하이라이트, 섀도와 PsychoV의 Vanilla+ 혼합을, 고급은 색보정 강도, 블랙 플로어, 비교를 추가로 보여줍니다. 숨겨진 설정도 값은 유지됩니다."
+
+msgid "TONE MAPPING"
+msgstr "톤 매핑"
+
+msgid "Tone Mapper"
+msgstr "톤 매퍼"
+
+msgid "Vanilla+ (by souperman9, from his RenoDX Bloodborne mod): the game's own image up to mid grey, the lights continued above it and rolled off to your display's peak per color channel. PsychoV: RenoDX's PsychoV-30 on the game's scene with Vanilla+'s bloom (deeper blacks, softer highlights that keep the most detail near the peak); the Vanilla+ Blend section (from Intermediate) takes it towards Vanilla+'s brightness, blacks and hues. Live."
+msgstr "Vanilla+(souperman9 제작, 그의 RenoDX Bloodborne 모드에서 가져옴): 중간 회색까지는 게임 고유의 화면을 그대로 쓰고, 그 위의 밝은 부분은 이어서 채널별로 디스플레이의 최대 밝기까지 부드럽게 줄입니다. PsychoV: 게임 장면에 RenoDX의 PsychoV-30을 Vanilla+의 블룸과 함께 적용합니다(더 깊은 검정, 최대 밝기 부근의 디테일을 가장 많이 살리는 부드러운 하이라이트). VANILLA+ 혼합 항목(중간 단계부터)으로 Vanilla+의 밝기, 검정, 색조 쪽으로 옮길 수 있습니다. 즉시 적용됩니다."
+
+msgid "The brightest your display can show. Windows reports %.0f nits."
+msgstr "디스플레이가 표시할 수 있는 가장 밝은 밝기입니다. Windows는 %.0f니트로 보고합니다."
+
+msgid "The brightest your display can show (Windows does not report it: 1000 by default)."
+msgstr "디스플레이가 표시할 수 있는 가장 밝은 밝기입니다(Windows가 보고하지 않음: 기본 1000)."
+
+msgid "Peak Brightness"
+msgstr "최대 밝기"
+
+msgid "Game Brightness"
+msgstr "게임 밝기"
+
+msgid "Brightness of the game's white: 203 nits by default (the HDR reference white)."
+msgstr "게임 흰색의 밝기입니다. 기본은 203니트(HDR 기준 흰색)입니다."
+
+msgid "UI Brightness"
+msgstr "UI 밝기"
+
+msgid "Brightness of the HUD and menus' white, whatever Game Brightness: 203 nits by default (RenoDX's UI Brightness)."
+msgstr "게임 밝기와 관계없는 HUD와 메뉴 흰색의 밝기입니다. 기본은 203니트(RenoDX의 UI Brightness)입니다."
+
+msgid "VANILLA+ BLEND"
+msgstr "VANILLA+ 혼합"
+
+msgid "Vanilla+ Highlights"
+msgstr "Vanilla+ 하이라이트"
+
+msgid "PsychoV's highlights from its own curve (0: the most detail near the peak) to Vanilla+'s (100: Vanilla+'s brightness, the moon and lamps brighter, less detail at the very top), still compressed to your display's peak by PsychoV-30. Shadows and colors do not change."
+msgstr "PsychoV의 하이라이트를 자체 곡선(0: 최대 밝기 부근의 디테일이 가장 많음)에서 Vanilla+의 곡선(100: Vanilla+의 밝기, 더 밝은 달과 등불, 맨 위쪽의 디테일 감소)까지 조절하며, 어느 쪽이든 PsychoV-30이 디스플레이의 최대 밝기에 맞춰 줄입니다. 섀도와 색은 바뀌지 않습니다."
+
+msgid "Vanilla+ Shadows"
+msgstr "Vanilla+ 섀도"
+
+msgid "PsychoV's shadows from its own curve (0) to the game's own, as Vanilla+'s (100). PsychoV's blacks are deeper than the game's in some places and lighter in others. Highlights and colors do not change."
+msgstr "PsychoV의 섀도를 자체 곡선(0)에서 Vanilla+처럼 게임 고유의 곡선(100)까지 조절합니다. PsychoV의 검정은 어떤 곳은 게임보다 깊고 어떤 곳은 더 밝습니다. 하이라이트와 색은 바뀌지 않습니다."
+
+msgid "Keep Deeper Blacks"
+msgstr "더 깊은 검정 유지"
+
+msgid "With Vanilla+ Shadows above 0: it only darkens. Where PsychoV's blacks are already deeper than the game's, they stay (at 100: the deeper of the two everywhere)."
+msgstr "Vanilla+ 섀도가 0보다 클 때: 어둡게만 만듭니다. PsychoV의 검정이 이미 게임보다 깊은 곳은 그대로 둡니다(100에서는 모든 곳에서 둘 중 더 깊은 쪽)."
+
+msgid "Hue Correction"
+msgstr "색조 보정"
+
+msgid "How far the colors take Vanilla+'s hues (RenoDX's hue correction): 0 keeps PsychoV-30's own (bright fires more yellow), 100 Vanilla+'s (fires more orange). Brightness and saturation do not change."
+msgstr "색이 Vanilla+의 색조를 얼마나 따르는지(RenoDX의 색조 보정)입니다. 0은 PsychoV-30 고유의 색조(밝은 불은 더 노랗게), 100은 Vanilla+의 색조(불이 더 주황색)입니다. 밝기와 채도는 바뀌지 않습니다."
+
+msgid "COLOR GRADING"
+msgstr "색보정"
+
+msgid "Neutral at 1.00 and 50. Vanilla+: RenoDX's grading; PsychoV: PsychoV-30's own parameters."
+msgstr "1.00과 50이 중립입니다. Vanilla+: RenoDX의 색보정, PsychoV: PsychoV-30 고유의 매개변수입니다."
+
+msgid "Exposure"
+msgstr "노출"
+
+msgid "Highlights"
+msgstr "하이라이트"
+
+msgid "Shadows"
+msgstr "섀도"
+
+msgid "Contrast"
+msgstr "대비"
+
+msgid "With Native+, the Graphics page's Bloom and Saturation are left as the game sets them: these are used."
+msgstr "Native+를 쓰면 그래픽 페이지의 블룸과 채도는 게임 설정 그대로 두고, 여기 값을 사용합니다."
+
+msgid "Color Grade Strength"
+msgstr "색보정 강도"
+
+msgid "The game's own color grading: 100 is the game's look, 0 the image before it. Some places have none."
+msgstr "게임 고유의 색보정입니다. 100은 게임 그대로의 화면, 0은 색보정 전의 화면입니다. 색보정이 없는 곳도 있습니다."
+
+msgid "Black Floor"
+msgstr "블랙 플로어"
+
+msgid "Takes the game's darkest greys down to true black (OLED). 0 keeps the game's own blacks; keep the game's Brightness option at 5."
+msgstr "게임의 가장 어두운 회색을 완전한 검정으로 내립니다(OLED). 0은 게임 고유의 검정을 유지합니다. 게임의 밝기 옵션은 5로 두세요."
+
+msgid "EFFECTS"
+msgstr "효과"
+
+msgid "The glow around lights: 50 is the game's, 0 removes it."
+msgstr "조명 주변의 번짐입니다. 50이 게임 기본값이고, 0이면 없앱니다."
+
+msgid "Puts the selected preset's settings back to their defaults."
+msgstr "선택한 프리셋의 설정을 기본값으로 되돌립니다."
+
+msgid "DEBUG"
+msgstr "디버그"
+
+msgid "SDR (the game's image)"
+msgstr "SDR(게임 화면)"
+
+msgid "Compare"
+msgstr "비교"
+
+msgid "F8 switches it with the menu closed. SDR draws the game's own picture (its own tone curve, at Game Brightness). Not saved."
+msgstr "메뉴를 닫은 상태에서 F8로 전환합니다. SDR은 게임 고유의 화면(고유 톤 곡선, 게임 밝기 기준)을 그립니다. 저장되지 않습니다."
+
+msgid "ABOUT"
+msgstr "정보"
+
