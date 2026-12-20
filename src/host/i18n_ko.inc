@@ -1745,3 +1745,7 @@
     {"Files in the mods folder itself", "mods 폴더에 바로 들어 있는 파일"},
     {"%d file, always read, ahead of every mod. Move them into a folder of their own to switch them.", "파일 %d개가 항상 읽히며, 모든 모드보다 먼저 적용됩니다. 켜고 끄려면 각각 별도 폴더로 옮기세요."},
     {"%d files, always read, ahead of every mod. Move them into a folder of their own to switch them.", "파일 %d개가 항상 읽히며, 모든 모드보다 먼저 적용됩니다. 켜고 끄려면 각각 별도 폴더로 옮기세요."},
+    {"Every trophy, how to get it, and the ones you have.", "모든 트로피와 얻는 방법, 그리고 이미 얻은 트로피를 보여 줍니다."},
+    {"Drag to move it, its corner to size it.", "끌어서 옮기고, 모서리를 끌어 크기를 바꿉니다."},
+    {"Mouse wheel: its range. Double-click: back where it was.", "마우스 휠: 표시 범위. 더블 클릭: 원래대로."},
+    {"Double-click: back where it was.", "더블 클릭: 원래대로."},

@@ -1904,3 +1904,12 @@ _new_launcher = {
 }
 for _k, _v in _new_launcher.items():
     KO.setdefault(_k, _v)
+# ingame_menu.cpp 새 문구: 기존 번역이 있으면 그대로 둡니다
+_new_ingame = {
+    'Every trophy, how to get it, and the ones you have.': '모든 트로피와 얻는 방법, 그리고 이미 얻은 트로피를 보여 줍니다.',
+    'Drag to move it, its corner to size it.': '끌어서 옮기고, 모서리를 끌어 크기를 바꿉니다.',
+    'Mouse wheel: its range. Double-click: back where it was.': '마우스 휠: 표시 범위. 더블 클릭: 원래대로.',
+    'Double-click: back where it was.': '더블 클릭: 원래대로.',
+}
+for _k, _v in _new_ingame.items():
+    KO.setdefault(_k, _v)

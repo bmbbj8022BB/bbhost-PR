@@ -1087,8 +1087,9 @@ int graph_windows(const ImDrawList** lists) {
                 perf_graph_reset(g);
                 changed = true;
             }
-            ImGui::SetTooltip(g == kGraphFrame ? "Drag to move it, its corner to size it.\nMouse wheel: its range. Double-click: back where it was."
-                                               : "Drag to move it, its corner to size it.\nDouble-click: back where it was.");
+            ImGui::SetTooltip("%s\n%s", i18n::tr("Drag to move it, its corner to size it."),
+                              g == kGraphFrame ? i18n::tr("Mouse wheel: its range. Double-click: back where it was.")
+                                               : i18n::tr("Double-click: back where it was."));
         }
         lists[n++] = dl;
         ImGui::End();
