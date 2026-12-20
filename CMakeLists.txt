@@ -1553,7 +1553,7 @@ if(UNIX)
   add_test(NAME anibnd_merge_test COMMAND anibnd_merge_test)
 
   # Merging mods' gameparam.parambnd.dcx (src/mods); archives built in the test, no game files.
-  add_executable(param_merge_test tests/param_merge_test.cpp src/mods/param_merge.cpp
+  add_executable(param_merge_test tests/param_merge_test.cpp src/mods/param_merge.cpp)
   target_include_directories(param_merge_test PRIVATE src)
   target_compile_features(param_merge_test PRIVATE cxx_std_17)
   target_link_libraries(param_merge_test PRIVATE gcn)
@@ -1562,7 +1562,7 @@ if(UNIX)
   # The mod loader's engine (src/mods/mod_loader.cpp): matching, zip mods, apply, revert, merging through it;
   # a game folder, mods and an overlay built in a temporary folder, no game files.
   add_executable(mod_loader_test tests/mod_loader_test.cpp src/mods/mod_loader.cpp src/mods/zip_reader.cpp
-                 src/mods/anibnd_merge.cpp src/mods/param_merge.cpp
+                 src/mods/anibnd_merge.cpp src/mods/param_merge.cpp)
   target_include_directories(mod_loader_test PRIVATE src)
   target_compile_features(mod_loader_test PRIVATE cxx_std_17)
   target_link_libraries(mod_loader_test PRIVATE gcn)
