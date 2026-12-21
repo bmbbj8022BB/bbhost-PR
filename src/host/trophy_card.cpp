@@ -59,7 +59,7 @@ void trophy_card_draw(float w, bool in_game, bool shot) {
             ImGui::Dummy(ImVec2(2 * r + 6 * scale, lh));
             ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Text, t.unlocked ? ui::kText : ui::kTextFaint);
-            ImGui::TextUnformatted(t.def->name);
+            ImGui::TextUnformatted(i18n::tr(t.def->name));
             ImGui::PopStyleColor();
             if (t.unlocked && t.when > 0) {
                 char date[32];
@@ -79,7 +79,7 @@ void trophy_card_draw(float w, bool in_game, bool shot) {
             ImGui::Indent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
             ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextUnformatted(t.def->description);
+            ImGui::TextUnformatted(i18n::tr(t.def->description));
             ImGui::PopTextWrapPos();
             ImGui::PopStyleColor();
             ImGui::Unindent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
