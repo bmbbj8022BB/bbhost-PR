@@ -305,10 +305,10 @@ void draw(bool setup, int windows_hdr) {
     }
 
     ui::card_begin("##hdr_about", ImVec2(full, 0), i18n::tr("ABOUT"));
-    ImGui::TextDisabled("Native+ HDR by LRF17.");
-    ImGui::TextDisabled("PsychoV-30, hue correction and this menu's layout from RenoDX");
-    ImGui::TextDisabled("(github.com/clshortfuse/renodx, Carlos Lopez and contributors, MIT).");
-    ImGui::TextDisabled("Tone mapper Vanilla+ by souperman9 (from his RenoDX Bloodborne mod).");
+    ImGui::TextDisabled("%s", i18n::tr("Native+ HDR by LRF17."));
+    ImGui::TextDisabled("%s", i18n::tr("PsychoV-30, hue correction and this menu's layout from RenoDX"));
+    ImGui::TextDisabled("%s", i18n::tr("(github.com/clshortfuse/renodx, Carlos Lopez and contributors, MIT)."));
+    ImGui::TextDisabled("%s", i18n::tr("Tone mapper Vanilla+ by souperman9 (from his RenoDX Bloodborne mod)."));
     ui::card_end();
 }
 
