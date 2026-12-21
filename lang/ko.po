@@ -5545,6 +5545,78 @@ msgstr "안티앨리어싱을 직접 처리합니다. 켜져 있는 동안 bbhos
 msgid "Does the anti-aliasing itself: while it is on, bbhost's TAA and DLSS and the game's own anti-aliasing are off, and Graphics > Upscaling says so."
 msgstr "안티앨리어싱을 직접 처리합니다. 켜져 있는 동안 bbhost의 TAA, DLSS와 게임 자체 안티앨리어싱은 꺼지며, 그래픽 > 업스케일링에도 그렇게 표시됩니다."
 
+msgid "Bindless descriptors"
+msgstr "바인드리스 디스크립터"
+
+msgid "Upload heap in place"
+msgstr "업로드 힙 직접 사용"
+
+msgid "Requires a restart. How each draw gives the GPU its textures and samplers. Off (the default): a table made for each draw. On: one shared table every draw names its slots in - less CPU work a draw, which helps an integrated GPU where the CPU is the limit (a Radeon 8060S uncapped). On a graphics card On stops the parallel draw commit (draws recorded on several threads), so it runs slower there. On also leaves Native+ HDR's own passes out. The picture is the same."
+msgstr "재시작이 필요합니다. 각 드로우가 GPU에 텍스처와 샘플러를 넘기는 방식입니다. 끔(기본값): 드로우마다 테이블을 만듭니다. 켬: 모든 드로우가 슬롯 이름을 적는 공유 테이블 하나를 씁니다. 드로우당 CPU 작업이 줄어 CPU가 한계인 내장 GPU(제한 없이 돌리는 Radeon 8060S)에 도움이 됩니다. 그래픽 카드에서는 켜면 병렬 드로우 커밋(여러 스레드에서 드로우 기록)이 멈춰 오히려 느려집니다. 켜면 Native+ HDR 자체 패스도 빠집니다. 화면은 같습니다."
+
+msgid "Requires a restart. How each draw gives the GPU its textures and samplers. Off (the default): a table made for each "
+msgstr "재시작이 필요합니다. 각 드로우가 GPU에 텍스처와 샘플러를 넘기는 방식입니다. 끔(기본값): 드로우마다 테이블을 만듭니다. 켬: 모든 드로우가 슬롯 이름을 적는 공유 테이블 하나를 씁니다. 드로우당 CPU 작업이 줄어 CPU가 한계인 내장 GPU(제한 없이 돌리는 Radeon 8060S)에 도움이 됩니다. 그래픽 카드에서는 켜면 병렬 드로우 커밋(여러 스레드에서 드로우 기록)이 멈춰 오히려 느려집니다. 켜면 Native+ HDR 자체 패스도 빠집니다. 화면은 같습니다."
+
+msgid "Requires a restart. Where the GPU reads the constants and vertex data the game writes for each draw. Off (the default): copies made in the GPU's memory. On: straight from the game's memory - less CPU work a draw, which helps an integrated GPU where the CPU is the limit (a Radeon 8060S uncapped). On a graphics card the GPU then reads it over PCIe, and On stops the parallel draw commit (draws recorded on several threads), so it runs slower there. The picture is the same."
+msgstr "재시작이 필요합니다. GPU가 게임이 드로우마다 쓰는 상수와 정점 데이터를 읽는 위치입니다. 끔(기본값): GPU 메모리에 복사본을 만듭니다. 켬: 게임 메모리에서 바로 읽습니다. 드로우당 CPU 작업이 줄어 CPU가 한계인 내장 GPU(제한 없이 돌리는 Radeon 8060S)에 도움이 됩니다. 그래픽 카드에서는 GPU가 PCIe로 읽게 되고, 켜면 병렬 드로우 커밋(여러 스레드에서 드로우 기록)이 멈춰 오히려 느려집니다. 화면은 같습니다."
+
+msgid "Requires a restart. Where the GPU reads the constants and vertex data the game writes for each draw. Off (the "
+msgstr "재시작이 필요합니다. GPU가 게임이 드로우마다 쓰는 상수와 정점 데이터를 읽는 위치입니다. 끔(기본값): GPU 메모리에 복사본을 만듭니다. 켬: 게임 메모리에서 바로 읽습니다. 드로우당 CPU 작업이 줄어 CPU가 한계인 내장 GPU(제한 없이 돌리는 Radeon 8060S)에 도움이 됩니다. 그래픽 카드에서는 GPU가 PCIe로 읽게 되고, 켜면 병렬 드로우 커밋(여러 스레드에서 드로우 기록)이 멈춰 오히려 느려집니다. 화면은 같습니다."
+
+msgid "Off (the default): a table of textures and samplers made for each draw - lets bbhost record draws on several threads on a graphics card."
+msgstr "끔(기본값): 드로우마다 텍스처와 샘플러 테이블을 만듭니다. 그래픽 카드에서 bbhost가 여러 스레드로 드로우를 기록할 수 있습니다."
+
+msgid "Off (the default): a table of textures and samplers made for each draw - lets bbhost record draws on several "
+msgstr "끔(기본값): 드로우마다 텍스처와 샘플러 테이블을 만듭니다. 그래픽 카드에서 bbhost가 여러 스레드로 드로우를 기록할 수 있습니다."
+
+msgid "On: one shared table every draw names its slots in - less CPU work a draw on an integrated GPU, but on a graphics card it stops the parallel draw commit."
+msgstr "켬: 모든 드로우가 슬롯 이름을 적는 공유 테이블 하나를 씁니다. 내장 GPU에서는 드로우당 CPU 작업이 줄지만, 그래픽 카드에서는 병렬 드로우 커밋이 멈춥니다."
+
+msgid "On: one shared table every draw names its slots in - less CPU work a draw on an integrated GPU, but on a graphics "
+msgstr "켬: 모든 드로우가 슬롯 이름을 적는 공유 테이블 하나를 씁니다. 내장 GPU에서는 드로우당 CPU 작업이 줄지만, 그래픽 카드에서는 병렬 드로우 커밋이 멈춥니다."
+
+msgid "Off (the default): each draw's data copied into the GPU's memory - lets bbhost record draws on several threads on a graphics card."
+msgstr "끔(기본값): 드로우마다 데이터를 GPU 메모리로 복사합니다. 그래픽 카드에서 bbhost가 여러 스레드로 드로우를 기록할 수 있습니다."
+
+msgid "Off (the default): each draw's data copied into the GPU's memory - lets bbhost record draws on several threads on "
+msgstr "끔(기본값): 드로우마다 데이터를 GPU 메모리로 복사합니다. 그래픽 카드에서 bbhost가 여러 스레드로 드로우를 기록할 수 있습니다."
+
+msgid "On: the GPU reads each draw's data where the game wrote it - less CPU work a draw on an integrated GPU, but on a graphics card it is read over PCIe and stops the parallel draw commit."
+msgstr "켬: GPU가 게임이 쓴 위치에서 드로우 데이터를 읽습니다. 내장 GPU에서는 드로우당 CPU 작업이 줄지만, 그래픽 카드에서는 PCIe로 읽게 되어 병렬 드로우 커밋이 멈춥니다."
+
+msgid "On: the GPU reads each draw's data where the game wrote it - less CPU work a draw on an integrated GPU, but on a "
+msgstr "켬: GPU가 게임이 쓴 위치에서 드로우 데이터를 읽습니다. 내장 GPU에서는 드로우당 CPU 작업이 줄지만, 그래픽 카드에서는 PCIe로 읽게 되어 병렬 드로우 커밋이 멈춥니다."
+
+msgid "HUD Brightness"
+msgstr "HUD 밝기"
+
+msgid "Highlight Boost"
+msgstr "하이라이트 부스트"
+
+msgid "Brightness of the game's HUD and menus' white, whatever Game Brightness: 203 nits by default (RenoDX's UI Brightness). It dims the HUD's own light evenly; the scene behind see-through panels keeps its brightness."
+msgstr "게임 HUD와 메뉴 흰색의 밝기입니다. 게임 밝기와 상관없이 기본 203니트입니다(RenoDX의 UI Brightness). HUD 자체의 빛을 고르게 낮추며, 반투명 패널 뒤의 장면 밝기는 그대로입니다."
+
+msgid "Brightness of the game's HUD and menus' white, whatever Game Brightness: 203 nits by default (RenoDX's UI "
+msgstr "게임 HUD와 메뉴 흰색의 밝기입니다. 게임 밝기와 상관없이 기본 203니트입니다(RenoDX의 UI Brightness). HUD 자체의 빛을 고르게 낮추며, 반투명 패널 뒤의 장면 밝기는 그대로입니다."
+
+msgid "Vanilla+: how fast the lights climb towards the peak. 1.00 is the scene's own light; higher brings lamps, fire and the moon nearer your display's peak. Darks and mid tones do not change."
+msgstr "Vanilla+: 빛이 최대 밝기를 향해 얼마나 빨리 올라가는지입니다. 1.00은 장면 원래의 빛이며, 높일수록 등불, 불, 달이 디스플레이 최대 밝기에 가까워집니다. 어두운 곳과 중간 톤은 변하지 않습니다."
+
+msgid "Vanilla+: how fast the lights climb towards the peak. 1.00 is the scene's own light; higher brings lamps, fire "
+msgstr "Vanilla+: 빛이 최대 밝기를 향해 얼마나 빨리 올라가는지입니다. 1.00은 장면 원래의 빛이며, 높일수록 등불, 불, 달이 디스플레이 최대 밝기에 가까워집니다. 어두운 곳과 중간 톤은 변하지 않습니다."
+
+msgid "The brightest your display can show. Windows reports %.0f nits. Above its real peak nothing more shows: Highlight Boost is what brings more of the lights up to it."
+msgstr "디스플레이가 낼 수 있는 가장 높은 밝기입니다. Windows는 %.0f니트로 보고합니다. 실제 최대치를 넘으면 더 보이지 않으며, 더 많은 빛을 최대치까지 끌어올리는 것은 하이라이트 부스트입니다."
+
+msgid "The brightest your display can show. Windows reports %.0f nits. Above its real peak nothing more "
+msgstr "디스플레이가 낼 수 있는 가장 높은 밝기입니다. Windows는 %.0f니트로 보고합니다. 실제 최대치를 넘으면 더 보이지 않으며, 더 많은 빛을 최대치까지 끌어올리는 것은 하이라이트 부스트입니다."
+
+msgid "The brightest your display can show (Windows does not report it: 1000 by default). Above its real peak nothing more shows."
+msgstr "디스플레이가 낼 수 있는 가장 높은 밝기입니다(Windows가 알려주지 않으면 기본 1000). 실제 최대치를 넘으면 더 보이지 않습니다."
+
+msgid "The brightest your display can show (Windows does not report it: 1000 by default). Above its real "
+msgstr "디스플레이가 낼 수 있는 가장 높은 밝기입니다(Windows가 알려주지 않으면 기본 1000). 실제 최대치를 넘으면 더 보이지 않습니다."
+
 msgid "Requires a restart. Overlay and capture tools (OBS, RivaTuner, CapFrameX, the Discord and Steam overlays, ReShade) hook into games, and their hooks can freeze or crash this one. None (the default) keeps them all out: no overlay layer, and a hook another program puts into bbhost does nothing - use OBS's Window or Display Capture. Auto lets a tool's layer in only while the tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: started from Steam). All lets every layer in."
 msgstr "다시 시작해야 적용됩니다. 오버레이·캡처 도구(OBS, RivaTuner, CapFrameX, Discord·Steam 오버레이, ReShade)는 게임에 후크를 걸며, 그 후크 때문에 이 게임이 멈추거나 꺼질 수 있습니다. 없음(기본값)은 모두 차단합니다. 오버레이 계층이 없고 다른 프로그램이 bbhost에 넣는 후크도 아무 일을 하지 않으니, OBS는 창 캡처나 디스플레이 캡처를 쓰세요. 자동은 도구가 실행 중일 때만 그 도구의 계층을 들입니다(ReShade: bbhost.exe 옆에 ReShade.ini가 있을 때, Steam 오버레이: Steam에서 시작했을 때). 모두는 모든 계층을 들입니다."
 
