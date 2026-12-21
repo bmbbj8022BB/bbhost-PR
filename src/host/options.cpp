@@ -1628,7 +1628,6 @@ void save() {
         std::fprintf(f, "%s = \"%s\"\n", s.key, s.values[static_cast<std::size_t>(index)]);
     }
     host_bindings_save(f);
-    host_pad_long_save(f);
     // [input]: exchange Cross and Circle (the pad's A and B, and the keyboard's and mouse's
     // buttons with them). Not in any menu: it is set here, and a bbhost.toml [input] has the same key.
     std::fprintf(f, "\n[input]\n");
@@ -1968,10 +1967,7 @@ void host_options_load() {
                 host_pad_parse(key.c_str(), val.c_str());
                 continue;
             }
-            if (in_pl) {
-                host_pad_long_parse(key.c_str(), val.c_str());
-                continue;
-            }
+            if (in_pl) continue;  // [pad_long]: the short / long press is gone; an old file keeps its lines until the next save
             if (graphs) {
                 perf_graphs_parse(key.c_str(), val.c_str());
                 continue;

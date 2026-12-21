@@ -109,134 +109,15 @@ void save_if_changed() {
     }
 }
 
-// The controller's short / long press: four sets, each a short action and the action
-// it gives held past a time, and one time for all. Chosen by what they do (as the rows
-// above are), not by the buttons' names; each choice shows the button it is on now
-// (PlayStation / Xbox names). Read on every frame, so a change applies at once; the
-// bindings' serial makes the page save it with the rest.
-const char* pad_input_hint(int in) {
+// A controller button's names, PlayStation / Xbox (the face buttons by where they sit).
+[[maybe_unused]] const char* pad_input_hint(int in) {
     // The face buttons by where they sit (input.swap_ab exchanges two of them).
     static const char* const kFace[4] = {"Cross / A", "Circle / B", "Square / X", "Triangle / Y"};
     if (const int pos = host_pad_face_pos(in); pos >= 0) return kFace[pos];
     static const char* const kHint[kPadInputs] = {
         "Cross / A", "Circle / B", "Square / X", "Triangle / Y", "L1 / LB", "R1 / RB", "L2 / LT", "R2 / RT",
-        "L3 / LS", "R3 / RS", "Options / Menu", "Touchpad", "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right",
-        "View"};
+        "L3 / LS", "R3 / RS", "Options / Menu", "Touchpad", "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right"};
     return in >= 0 && in < kPadInputs ? kHint[in] : nullptr;
-}
-
-const char* pad_long_status_text(int status) {
-    switch (status) {
-        case kPadLongSameAction: return i18n::tr("Short and long are the same action.");
-        case kPadLongUnbound: return i18n::tr("An action here is not on a controller button.");
-        case kPadLongTrigger: return i18n::tr("An action on L2 or R2 is not taken.");
-        case kPadLongSameButton: return i18n::tr("Short and long are on the same button.");
-        case kPadLongTaken: return i18n::tr("An earlier set already uses one of these buttons.");
-        default: return nullptr;
-    }
-}
-
-void pad_short_long_card() {
-    const float sc = ui::scale();
-    int src_c[kBindCount + 1], long_c[kBindCount + 1];
-    bool src_off[kBindCount + 2] = {}, long_off[kBindCount + 2] = {};
-    const char* src_items[kBindCount + 2];
-    const char* long_items[kBindCount + 2];
-    std::string src_text[kBindCount + 2], long_text[kBindCount + 2];
-    int ns = 0, nl = 0;
-    src_items[0] = long_items[0] = i18n::tr("None");
-    for (int c = 0; c <= kPadLongBack; ++c) {
-        // An action on a trigger is shown greyed: the triggers are not taken.
-        const int in = c == kPadLongBack ? -1 : host_pad_input_of(c);
-        const bool trigger = in == kPadL2 || in == kPadR2;
-        const bool as_src = host_pad_long_src_allowed(c), as_long = host_pad_long_target_allowed(c);
-        std::string text;
-        if (as_src || as_long) {
-            text = host_pad_long_name(c);
-            const char* hint = c == kPadLongBack ? "View" : pad_input_hint(in);
-            if (hint) {
-                text += " (";
-                text += hint;
-                text += ")";
-            }
-        }
-        if (as_src) {
-            src_c[ns] = c;
-            src_off[ns + 1] = trigger;
-            ++ns;
-            src_text[ns] = text;
-            src_items[ns] = src_text[ns].c_str();
-        }
-        if (as_long) {
-            long_c[nl] = c;
-            long_off[nl + 1] = trigger;
-            ++nl;
-            long_text[nl] = text;
-            long_items[nl] = long_text[nl].c_str();
-        }
-    }
-    const auto index_of = [](const int* choices, int n, int choice) {
-        for (int i = 0; i < n; ++i) {
-            if (choices[i] == choice) return i + 1;
-        }
-        return 0;
-    };
-    ImGui::Spacing();
-    ui::card_begin("##padlong", ImVec2(ImGui::GetContentRegionAvail().x, 0.0f), i18n::tr("SHORT / LONG PRESS (CONTROLLER)"));
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("%s", i18n::tr("The button of the short action gives that action when pressed briefly; held longer than the "
-                        "time, it gives the long action instead. Actions on L2 and R2 are not taken. If two sets "
-                        "use the same button, the earlier set wins."));
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
-    const ImGuiStyle& st = ImGui::GetStyle();
-    const float gap = st.ItemSpacing.x;
-    const float t_num = ImGui::CalcTextSize("4").x;
-    const float t_short = ImGui::CalcTextSize(i18n::tr("Short")).x, t_long = ImGui::CalcTextSize(i18n::tr("Long")).x;
-    const float row_spare = ImGui::GetContentRegionAvail().x - t_num - t_short - t_long - gap * 5.0f;
-    const float cw = std::max(row_spare * 0.5f, 90.0f * sc);
-    for (int set = 0; set < kPadLongSets; ++set) {
-        ImGui::PushID(set);
-        int src = -1, lng = -1;
-        host_pad_long_get(set, &src, &lng);
-        int want_src = index_of(src_c, ns, src), want_lng = index_of(long_c, nl, lng);
-        const int had_src = want_src, had_lng = want_lng;
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("%d", set + 1);
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(i18n::tr("Short"));
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(cw);
-        ui::combo("##plsrc", &want_src, src_items, ns + 1, nullptr, src_off);
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(i18n::tr("Long"));
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(cw);
-        ui::combo("##pllong", &want_lng, long_items, nl + 1, nullptr, long_off);
-        if (want_src != had_src || want_lng != had_lng)
-            host_pad_long_set(set, want_src > 0 ? src_c[want_src - 1] : -1, want_lng > 0 ? long_c[want_lng - 1] : -1);
-        if (const char* why = pad_long_status_text(host_pad_long_status(set))) {
-            ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextDisabled("    %s", why);
-            ImGui::PopTextWrapPos();
-        }
-        ImGui::PopID();
-    }
-    ImGui::Spacing();
-    const float t_held = ImGui::CalcTextSize(i18n::tr("Held longer than")).x;
-    const float sw = std::max(ImGui::GetContentRegionAvail().x - t_held - ui::reset_width() - gap * 3.0f, 80.0f * sc);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(i18n::tr("Held longer than"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(sw);
-    int ms = host_pad_long_ms();
-    if (ImGui::SliderInt("##plms", &ms, 100, 1000, "%d ms", ImGuiSliderFlags_AlwaysClamp) && ms != host_pad_long_ms())
-        host_pad_long_set_ms(ms);
-    ImGui::SameLine();
-    if (ui::reset_button("##plreset", host_pad_long_at_default())) host_pad_long_reset();
-    ui::card_end();
 }
 
 }  // namespace
@@ -414,7 +295,6 @@ void controls_page_draw(bool setup_window) {
     }
     ImGui::EndTable();
     ui::card_end();
-    pad_short_long_card();
 }
 
 bool controls_capture_event(const SDL_Event& e) {

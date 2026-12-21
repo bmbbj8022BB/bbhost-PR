@@ -2506,8 +2506,7 @@ SDL_GamepadButton pad_sdl_button(int input) {
         SDL_GAMEPAD_BUTTON_SOUTH,       SDL_GAMEPAD_BUTTON_EAST,        SDL_GAMEPAD_BUTTON_WEST,       SDL_GAMEPAD_BUTTON_NORTH,
         SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_INVALID,
         SDL_GAMEPAD_BUTTON_LEFT_STICK,  SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_START,       SDL_GAMEPAD_BUTTON_TOUCHPAD,
-        SDL_GAMEPAD_BUTTON_DPAD_UP,     SDL_GAMEPAD_BUTTON_DPAD_DOWN,   SDL_GAMEPAD_BUTTON_DPAD_LEFT,  SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
-        SDL_GAMEPAD_BUTTON_BACK};
+        SDL_GAMEPAD_BUTTON_DPAD_UP,     SDL_GAMEPAD_BUTTON_DPAD_DOWN,   SDL_GAMEPAD_BUTTON_DPAD_LEFT,  SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
     return input >= 0 && input < kPadInputs ? kButtons[input] : SDL_GAMEPAD_BUTTON_INVALID;
 }
 // Personal Effects' own buttons past the sixteen (host/bindings.h PadExtra):
@@ -2639,8 +2638,7 @@ void update_pad() {
     }
     // Each pad's buttons are or-ed together, and each stick axis and trigger
     // is whichever pad pushes it furthest, so two pads never fight.
-    bool touch_done = false, back_held = false, gestures_held = false, effects_held = false;
-    int pad_index = 0;
+    bool touch_done = false, back_held = false, effects_held = false;
     // A plugin's view of the controller, before what it takes from the game
     // (plugin API 29: host_plugin_pad, host_plugin_pad_take).
     PluginPad ctl;
@@ -2672,7 +2670,7 @@ void update_pad() {
     for (SDL_Gamepad* g_gamepad : g_pads) {
         p.connected = true;
         ctl.connected = true;
-        // The seventeen buttons, the triggers past a quarter of their travel, each
+        // The sixteen buttons, the triggers past a quarter of their travel, each
         // giving in play the press it is bound to (host/bindings.h host_pad_*):
         // a rebound one's play press goes to play_buttons, which a menu takes
         // out again, and its menu press to menu_buttons, which a menu puts in,
@@ -2683,6 +2681,7 @@ void update_pad() {
             const SDL_GamepadButton b = pad_sdl_button(i);
             held[i] = b != SDL_GAMEPAD_BUTTON_INVALID && static_cast<int>(b) != end_button && SDL_GetGamepadButton(g_gamepad, b);
         }
+        back_held |= SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_BACK);  // below, after the touchpad's own fingers
         if (const SDL_GamepadButton xb = pad_extra_sdl_button(host_pad_effects_extra()); xb != SDL_GAMEPAD_BUTTON_INVALID)
             effects_held |= SDL_GetGamepadButton(g_gamepad, xb);
         const auto further = [](std::uint8_t have, std::uint8_t v) {
@@ -2729,20 +2728,12 @@ void update_pad() {
             }
             if ((take_buttons | taken_held_pad) & ~dialog_buttons & bit) held[i] = false;
         }
-        {
-            // The short / long button (Controls page). Back and what the long press gives on the
-            // touchpad's sides (Gestures left, Personal Effects right) come out beside the buttons.
-            bool gestures_pad = false, effects_pad = false;
-            host_pad_long_filter(pad_index++, held, &gestures_pad, &effects_pad);
-            gestures_held = gestures_held || gestures_pad;
-            effects_held = effects_held || effects_pad;
-        }
         for (int i = 0; i < kPadInputs; ++i) {
             if (!held[i]) continue;
             const std::uint32_t play = host_pad_play_bit(i), menu = host_pad_menu_bit(i);
             p.buttons |= play;
-            // The touchpad's press from a button that is not the touchpad (Back / Select / Share, or
-            // Options and the rest once Gestures is on them) has no finger of its own: it holds the
+            // The touchpad's press from a button that is not the touchpad (Options and the rest once
+            // Gestures is on them) has no finger of its own: it holds the
             // left side, as the Gestures key does, since the game reads the side from the finger.
             if (play == kTouchPad && i != kPadTouchpad) back_held = true;
             if (play != menu) {
@@ -2816,9 +2807,7 @@ void update_pad() {
             t.down = true;
         }
     };
-    // Gestures, the touchpad's left side: Select (the Input page's Select settings) or the short / long choice.
-    // Personal Effects, its right side: its own button or the short / long choice.
-    press_side(select ? select : (gestures_held ? 1 : 0), 201);
+    press_side(select, 201);
     press_side(effects_held ? 2 : 0, 202);
     panel_held_pad = ((panel ? kPanelPadButtons : 0u) | panel_held_pad) & held_now;
     plugin_held_pad = ((panel_plugins ? kPanelPadButtons : 0u) | plugin_held_pad) & held_now;
@@ -3884,7 +3873,24 @@ bool host_window_pump() {
         if (showing && t > kIn + kHold + kOut) showing = false;
         if (!showing) {
             std::int64_t when = 0;
-            if (trophy_take_popup(shown, when) && !plugins_active("trophies")) {
+            // BBHOST_TROPHY_POPUP_TEST=1: made-up trophies to look at this card (shown even with the trophies
+            // plugin on): from 10 s after the start, one every 8 s - Bronze, Silver, Gold, Platinum, again.
+            static const bool popup_test = std::getenv("BBHOST_TROPHY_POPUP_TEST") != nullptr;
+            static std::chrono::steady_clock::time_point next_test = now + std::chrono::seconds(10);
+            static int test_step = 0;
+            if (popup_test && now >= next_test) {
+                static const TrophyDef kFake[4] = {
+                    {0, TrophyGrade::Bronze, false, false, "Test Bronze trophy", "A made-up Bronze trophy."},
+                    {0, TrophyGrade::Silver, false, false, "Test Silver trophy", "A made-up Silver trophy."},
+                    {0, TrophyGrade::Gold, false, false, "Test Gold trophy", "A made-up Gold trophy."},
+                    {0, TrophyGrade::Platinum, false, false, "Test Platinum trophy", "A made-up Platinum trophy."},
+                };
+                shown = kFake[test_step++ % 4];
+                showing = true;
+                since = now;
+                t = 0.0f;
+                next_test = now + std::chrono::seconds(8);
+            } else if (trophy_take_popup(shown, when) && !plugins_active("trophies")) {
                 showing = true;
                 since = now;
                 t = 0.0f;

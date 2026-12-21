@@ -2057,6 +2057,7 @@ _ABOUT_ADD = {
 for _k, _v in _ABOUT_ADD.items():
     KO.setdefault(_k, _v)
 
+
 # ---- ko_joined BEGIN (fix_joined_keys.py가 만듦, 손대지 마) ----
 _JOINED = {
     "Requires a restart. Overlay and capture tools (OBS, RivaTuner, CapFrameX, the Discord and Steam overlays, ReShade) hook into games, and their hooks can freeze or crash this one. None (the default) keeps them all out: no overlay layer, and a hook another program puts into bbhost does nothing - use OBS's Window or Display Capture. Auto lets a tool's layer in only while the tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: started from Steam). All lets every layer in.": '다시 시작해야 적용됩니다. 오버레이·캡처 도구(OBS, RivaTuner, CapFrameX, Discord·Steam 오버레이, ReShade)는 게임에 후크를 걸며, 그 후크 때문에 이 게임이 멈추거나 꺼질 수 있습니다. 없음(기본값)은 모두 차단합니다. 오버레이 계층이 없고 다른 프로그램이 bbhost에 넣는 후크도 아무 일을 하지 않으니, OBS는 창 캡처나 디스플레이 캡처를 쓰세요. 자동은 도구가 실행 중일 때만 그 도구의 계층을 들입니다(ReShade: bbhost.exe 옆에 ReShade.ini가 있을 때, Steam 오버레이: Steam에서 시작했을 때). 모두는 모든 계층을 들입니다.',
