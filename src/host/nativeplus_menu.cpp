@@ -3,7 +3,8 @@
 //
 // Native+ HDR's page of the F10 menu (host/options.cpp) and of the setup window
 // (host/launcher.cpp), laid out as Lantern Native+'s in-game menu, itself a RenoDX mod's: HDR
-// output (next start), then Preset (Off and three of the player's), Settings Mode, Tone Mapping,
+// output (next start), then Preset (Off and three of the player's), Settings Mode, Tone Mapping
+// (with Peak, Game and HUD Brightness and Vanilla+'s Highlight Boost),
 // Vanilla+ Blend (PsychoV), Color Grading, Effects and, in Advanced, Debug (F10 only). Every
 // setting but HDR output applies at once; nativeplus.ini is written when the menu closes, or at
 // the setup window's Save or Play (where HDR output applies from Play).
@@ -177,12 +178,18 @@ void draw(bool setup, int windows_hdr) {
     {
         // The peak in use (the display's while hdr_peak_auto and it reports one); moving the slider
         // sets it by hand, the reset button goes back to the display's.
-        char tip[400];
+        char tip[480];
         const float display_peak = s.hdr_display_peak.load();
         if (display_peak > 0.0f) {
-            std::snprintf(tip, sizeof(tip), i18n::tr("The brightest your display can show. Windows reports %.0f nits."), display_peak);
+            std::snprintf(tip, sizeof(tip),
+                          i18n::tr("The brightest your display can show. Windows reports %.0f nits. Above its real peak nothing more "
+                                   "shows: Highlight Boost is what brings more of the lights up to it."),
+                          display_peak);
         } else {
-            std::snprintf(tip, sizeof(tip), i18n::tr("The brightest your display can show (Windows does not report it: 1000 by default)."));
+            std::snprintf(tip, sizeof(tip),
+                          "%s",
+                          i18n::tr("The brightest your display can show (Windows does not report it: 1000 by default). Above its real "
+                                   "peak nothing more shows."));
         }
         ImGui::PushID("Peak Brightness");
         row_begin(i18n::tr("Peak Brightness"), tip);
@@ -190,7 +197,7 @@ void draw(bool setup, int windows_hdr) {
         const float bw = std::round(64 * ui::scale());
         float v = peak_nits();
         ImGui::SetNextItemWidth(cw - bw - ImGui::GetStyle().ItemSpacing.x);
-        if (ImGui::SliderFloat("##v", &v, 400.0f, 4000.0f, "%.0f nits", ImGuiSliderFlags_AlwaysClamp)) {
+        if (ImGui::SliderFloat("##v", &v, kPeakSliderMin, kPeakMax, "%.0f nits", ImGuiSliderFlags_AlwaysClamp)) {
             s.hdr_peak.store(v);
             s.hdr_peak_auto.store(false);
             g_dirty = true;
@@ -208,8 +215,14 @@ void draw(bool setup, int windows_hdr) {
     }
     slider(i18n::tr("Game Brightness"), s.hdr_paper_white, 80.0f, 500.0f, kPaperWhiteDefault, "%.0f nits",
            i18n::tr("Brightness of the game's white: 203 nits by default (the HDR reference white)."));
-    slider(i18n::tr("UI Brightness"), s.hdr_ui_nits, kUiNitsMin, kUiNitsMax, kUiNitsDefault, "%.0f nits",
-           i18n::tr("Brightness of the HUD and menus' white, whatever Game Brightness: 203 nits by default (RenoDX's UI Brightness)."));
+    slider(i18n::tr("HUD Brightness"), s.hdr_ui_nits, kUiNitsMin, kUiNitsMax, kUiNitsDefault, "%.0f nits",
+           i18n::tr("Brightness of the game's HUD and menus' white, whatever Game Brightness: 203 nits by default (RenoDX's UI "
+                    "Brightness). It dims the HUD's own light evenly; the scene behind see-through panels keeps its brightness."));
+    if (tone == 0) {
+        slider(i18n::tr("Highlight Boost"), s.hdr_highlight_boost, kHighlightBoostMin, kHighlightBoostMax, kHighlightBoostMin, "%.2f",
+               i18n::tr("Vanilla+: how fast the lights climb towards the peak. 1.00 is the scene's own light; higher brings lamps, fire "
+                        "and the moon nearer your display's peak. Darks and mid tones do not change."));
+    }
     ui::card_end();
     ImGui::Spacing();
 
