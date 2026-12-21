@@ -514,7 +514,7 @@ static int g_force_curse = 0; /* this roll uses the curse variant (family choice
 static int g_chal = -1;      /* the chosen chalice: an index of k_gpool, -1 = no choice (the old rule: every chalice, template chance of the drop tables) */
 static int g_chal_prof = -1; /* the k_prof index of its profile (doping row, effect groups, curse); -1 with no choice */
 static void fill_gem_page(void) {
-    static char shp[48], lvs[16], nm[6][170], lb[6][40], ch[6][340], lch[40], sch[100], ky[6][8], hp[6][200], llab[40], slab[64], lhelp[64], shelp[64];
+    static char shp[48], lvs[16], nm[6][170], lb[6][40], ch[6][340], lch[40], sch[100], ky[6][8], hp[6][200], llab[40], slab[64], lhelp[160], shelp[160];
     static BbOption r[32];
     uint64_t oa;
     int32_t mask, ef[6];
