@@ -350,6 +350,14 @@ void mods_page_draw(SDL_Window* win, const std::string& app0_in, const std::stri
         if (!drops.empty()) import_paths(drops);
     }
 
+    // The switch (launcher): off, the page is greyed out except Revert all, which must stay usable for files Apply already wrote.
+    const bool fork_on = config_value("mods.fork_loader") == "true";
+    if (!fork_on && !g.applied.empty()) {
+        ui::banner(ui::Icon::Warning, ui::kWarn,
+                   L("The fork mod loader is off, but mods it applied are still in the overlay folder and still apply in the game. Press Revert all to remove them.",
+                     "포크 모드로더는 꺼져 있지만, 적용해 둔 모드가 오버레이 폴더에 남아 게임에 계속 적용됩니다. 없애려면 모두 원래대로 버튼을 누르세요."));
+        ImGui::Dummy(ImVec2(0, 6 * scale));
+    }
     std::string bb_msg;
     const bool game_ok = mods::check_bloodborne(app0, &bb_msg);
     const mods::FolderProblem problem = mods::check_folders(app0, g.overlay, g.source);
@@ -369,22 +377,67 @@ void mods_page_draw(SDL_Window* win, const std::string& app0_in, const std::stri
         }
         ImGui::SameLine();
         if (ui::icon_button("##pick", ui::Icon::Folder, ImGui::GetFrameHeight(), L("Choose a folder", "폴더 선택"))) {
-            const std::string at = buf;
-            SDL_ShowOpenFolderDialog(on_pick, reinterpret_cast<void*>(static_cast<std::intptr_t>(pick_id)), win, at.empty() ? nullptr : at.c_str(), false);
+            // Opens in the folder of the field (its nearest folder that exists when it is not made yet), the path as Windows writes it.
+            static std::string s_at;
+            {
+                fs::path p = mods::path_from_utf8(buf);
+                std::error_code pec;
+                while (!p.empty() && !fs::exists(p, pec)) {
+                    const fs::path par = p.parent_path();
+                    if (par == p) break;
+                    p = par;
+                }
+                p.make_preferred();
+                s_at = p.empty() ? std::string() : u8(p);
+                if (!s_at.empty() && s_at.back() != '\\') s_at += '\\';
+            }
+            SDL_ShowOpenFolderDialog(on_pick, reinterpret_cast<void*>(static_cast<std::intptr_t>(pick_id)), win, s_at.empty() ? nullptr : s_at.c_str(), false);
         }
         ImGui::EndDisabled();
         ImGui::PopID();
     };
+    ImGui::BeginDisabled(!fork_on);
     folder_row(L("Mods folder", "모드 폴더"), g.source, sizeof(g.source), 1, "", 
                L("Each sub-folder or .zip in here is one mod.", "이 안의 하위 폴더 또는 .zip 하나가 모드 하나입니다."), "mods", "source");
     folder_row(L("Overlay folder", "오버레이 폴더"), g.overlay, sizeof(g.overlay), 2, "",
                L("Where the mods' files are written: bbhost's paths.mods. The game folder is never touched.",
                  "모드 파일이 복사되는 곳(bbhost의 paths.mods)입니다. 게임 폴더는 건드리지 않습니다."), "paths", "mods");
+    ImGui::EndDisabled();  // fork_on: the folder rows
+    // buttons under the folders: Apply, Revert all, the merge log, then what a run says
+    ImGui::Dummy(ImVec2(0, 6 * scale));
+    const bool can = game_ok && problem == mods::FolderProblem::None && !busy && fork_on;
+    if (ui::primary_button(L("Apply", "적용"), ImVec2(130 * scale, 0), can)) start_apply(app0, data);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!(game_ok && !busy && g.source[0]));
+    if (ui::ghost_button(L("Revert all", "모두 원래대로"))) g.confirm_revert = true;
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ui::ghost_button(L("View merge log", "병합 로그 보기"))) g.show_log = true;
+    ImGui::Dummy(ImVec2(0, 4 * scale));
+    {
+        std::string status, summary;
+        {
+            std::lock_guard<std::mutex> lk(g.mu);
+            status = g.status;
+            summary = g.summary;
+        }
+        if (g.running) {
+            const int t = g.total, d = g.done;
+            char b[64];
+            std::snprintf(b, sizeof(b), "%d / %d", d, t);
+            ui::progress(t > 0 ? static_cast<float>(d) / static_cast<float>(t) : 0.0f, t > 0 ? b : status.c_str());
+            if (t > 0) ImGui::TextUnformatted(status.c_str());
+        } else if (!summary.empty()) {
+            ui::banner(ui::Icon::Check, ui::kGood, summary);
+        }
+    }
+
     if (!game_ok) ui::banner(ui::Icon::Warning, ui::kWarn, L("Set the game folder on the Game page first.", "먼저 Game 페이지에서 게임 폴더를 지정하세요."));
     else if (problem != mods::FolderProblem::None) ui::banner(ui::Icon::Warning, ui::kWarn, folder_problem_text(problem));
     ui::card_end();
     ImGui::Dummy(ImVec2(0, 8 * scale));
 
+    ImGui::BeginDisabled(!fork_on);
     // ---- the mods
     ui::card_begin("##mods_list", ImVec2(w, 0), L("MODS", "모드"));
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(ui::kTextDim));
@@ -461,44 +514,24 @@ void mods_page_draw(SDL_Window* win, const std::string& app0_in, const std::stri
     ImGui::EndDisabled();
     ui::card_end();
     ImGui::Dummy(ImVec2(0, 8 * scale));
+    ImGui::EndDisabled();  // fork_on
 
-    // ---- actions
-    ui::card_begin("##mods_actions", ImVec2(w, 0), L("APPLY", "적용"));
-    const bool can = game_ok && problem == mods::FolderProblem::None && !busy;
-    if (ui::primary_button(L("Apply", "적용"), ImVec2(130 * scale, 0), can)) start_apply(app0, data);
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!(game_ok && !busy && g.source[0]));
-    if (ui::ghost_button(L("Revert all", "모두 원래대로"))) g.confirm_revert = true;
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ui::ghost_button(L("View merge log", "병합 로그 보기"))) g.show_log = true;
-    ImGui::Dummy(ImVec2(0, 4 * scale));
+    // ---- the log, in a section of its own at the bottom
     {
-        std::string status, summary;
-        std::vector<std::string> lines;
+        std::vector<std::string> log_lines;
         {
             std::lock_guard<std::mutex> lk(g.mu);
-            status = g.status;
-            summary = g.summary;
-            lines = g.log;
+            log_lines = g.log;
         }
-        if (g.running) {
-            const int t = g.total, d = g.done;
-            char b[64];
-            std::snprintf(b, sizeof(b), "%d / %d", d, t);
-            ui::progress(t > 0 ? static_cast<float>(d) / static_cast<float>(t) : 0.0f, t > 0 ? b : status.c_str());
-            if (t > 0) ImGui::TextUnformatted(status.c_str());
-        } else if (!summary.empty()) {
-            ui::banner(ui::Icon::Check, ui::kGood, summary);
-        }
-        if (!lines.empty()) {
+        if (!log_lines.empty()) {
+            ui::card_begin("##mods_log", ImVec2(w, 0), L("LOG", "로그"));
             ImGui::BeginChild("##modlog", ImVec2(0, 150 * scale), ImGuiChildFlags_Borders);
-            for (const std::string& l : lines) ImGui::TextWrapped("%s", l.c_str());
+            for (const std::string& l : log_lines) ImGui::TextWrapped("%s", l.c_str());
             if (g.running) ImGui::SetScrollHereY(1.0f);
             ImGui::EndChild();
+            ui::card_end();
         }
     }
-    ui::card_end();
 
     // ---- the overlap confirmation (nothing is written until "Apply as is")
     if (g.phase == Page::Confirm && !ImGui::IsPopupOpen("##conflicts")) ImGui::OpenPopup("##conflicts");

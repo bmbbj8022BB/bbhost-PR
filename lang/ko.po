@@ -5629,6 +5629,21 @@ msgstr "(github.com/clshortfuse/renodx, Carlos Lopez와 기여자들, MIT)."
 msgid "Tone mapper Vanilla+ by souperman9 (from his RenoDX Bloodborne mod)."
 msgstr "톤 매퍼 Vanilla+ 제작: souperman9(그의 RenoDX Bloodborne 모드에서)."
 
+msgid "Mods (original)"
+msgstr "모드(순정)"
+
+msgid "Mods (fork)"
+msgstr "모드(포크)"
+
+msgid "Use the fork mod loader"
+msgstr "포크 모드로더 사용"
+
+msgid "The fork's mod loader: merges mods that change the same character or param file. Switch it on at the top right."
+msgstr "포크 모드로더: 같은 캐릭터·파라미터 파일을 바꾸는 모드를 병합합니다. 오른쪽 위 스위치를 켜야 작동합니다."
+
+msgid "On: the fork's mod loader is used and the original one is off from the next game start, and every mod of the original tab is switched off now. Mods are written only when you press Apply. Off: the original Mods tab is used, but files Apply already wrote stay and still apply until you press Revert all."
+msgstr "켜면 순정 탭의 모드가 지금 전부 꺼지고, 다음 게임 시작부터 포크 모드로더만 씁니다. 모드는 적용 버튼을 눌러야 기록됩니다. 끄면 순정 모드 탭을 쓰지만, 이미 적용한 파일은 모두 원래대로 버튼을 누르기 전까지 계속 적용됩니다."
+
 msgid "Requires a restart. Overlay and capture tools (OBS, RivaTuner, CapFrameX, the Discord and Steam overlays, ReShade) hook into games, and their hooks can freeze or crash this one. None (the default) keeps them all out: no overlay layer, and a hook another program puts into bbhost does nothing - use OBS's Window or Display Capture. Auto lets a tool's layer in only while the tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: started from Steam). All lets every layer in."
 msgstr "다시 시작해야 적용됩니다. 오버레이·캡처 도구(OBS, RivaTuner, CapFrameX, Discord·Steam 오버레이, ReShade)는 게임에 후크를 걸며, 그 후크 때문에 이 게임이 멈추거나 꺼질 수 있습니다. 없음(기본값)은 모두 차단합니다. 오버레이 계층이 없고 다른 프로그램이 bbhost에 넣는 후크도 아무 일을 하지 않으니, OBS는 창 캡처나 디스플레이 캡처를 쓰세요. 자동은 도구가 실행 중일 때만 그 도구의 계층을 들입니다(ReShade: bbhost.exe 옆에 ReShade.ini가 있을 때, Steam 오버레이: Steam에서 시작했을 때). 모두는 모든 계층을 들입니다."
 

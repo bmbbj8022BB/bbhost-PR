@@ -488,6 +488,7 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
   target_compile_options(imgui PRIVATE -w)
   target_sources(bbhost PRIVATE src/host/launcher.cpp src/host/launcher_ui.cpp src/host/plugin_ui.cpp src/host/shader_compile.cpp
+                 src/host/mods_page.cpp src/mods/mod_loader.cpp src/mods/zip_reader.cpp
                  src/mods/anibnd_merge.cpp src/mods/param_merge.cpp
                                 src/host/nativeplus_present.cpp src/host/nativeplus_menu.cpp)
   # The setup window's backgrounds (res/launcher-art/*.png: Kyo's screenshots,

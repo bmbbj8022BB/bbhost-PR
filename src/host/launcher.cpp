@@ -10,6 +10,7 @@
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
 #include "host/controls_page.h"
+#include "host/mods_page.h"
 #include "host/online_servers.h"
 #include "host/launcher_ui.h"
 #include "host/i18n.h"
@@ -82,8 +83,8 @@ const char* const kTextSizeLabels[] = {"100%", "125%", "150%", "175%", "200%", "
 // Shaders page of the setup window's own.
 // Mods and Patches are one section in the sidebar ("Mods"), a tab each, Mods
 // first; Plugins is its own entry, above it.
-enum Page { kPageGame, kPageGraphics, kPageTrophies, kPageControls, kPageEnhancements, kPagePlugins, kPagePatches, kPageShaders, kPageMods, kPageSettings, kPageCount };
-constexpr bool mods_section(int p) { return p == kPagePatches || p == kPageMods; }
+enum Page { kPageGame, kPageGraphics, kPageTrophies, kPageControls, kPageEnhancements, kPagePlugins, kPagePatches, kPageShaders, kPageMods, kPageModsFork, kPageSettings, kPageCount };
+constexpr bool mods_section(int p) { return p == kPagePatches || p == kPageMods || p == kPageModsFork; }
 struct PageInfo {
     const char* name;
     const char* slug;  // its picture's name (BBHOST_SETUP_TEST=shot)
@@ -99,6 +100,7 @@ constexpr PageInfo kPages[kPageCount] = {
     {"Patches", "patches", launcher_ui::Icon::Patches},
     {"Shaders", "shaders", launcher_ui::Icon::Shaders},
     {"Mods", "mods", launcher_ui::Icon::Folder},
+    {"Mods (fork)", "mods-fork", launcher_ui::Icon::Folder},
     {"Settings", "settings", launcher_ui::Icon::Settings},
 };
 
@@ -498,6 +500,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     };
     scan_mods();
     int mods_tab = kPageMods;  // the section's tab last shown (Mods, its first)
+    bool fork_loader = config_value("mods.fork_loader") == "true";  // the fork's mod loader (host/mods_page.h) is on: the original one is off
     auto patch_switch = [&](PatchRow& r) -> bool* {
         const std::string& o = r.p.option;
         if (o == "startup.skip_intro") return &skip_logos;
@@ -822,6 +825,8 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             if (controls_capture_event(ev)) continue;
             ImGui_ImplSDL3_ProcessEvent(&ev);
             if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) done = true;
+            // A mod's zip or folder dropped on the fork's mod loader tab.
+            if (ev.type == SDL_EVENT_DROP_FILE && page == kPageModsFork && fork_loader && ev.drop.data) mods_page_drop_file(ev.drop.data);
         }
         // The Graphics page's rows hand their changes to the window's pump, as
         // F10's do in the game (host/options.h).
@@ -1031,7 +1036,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             nat_tested_v = nat_rec.verdict;
             nat_tested_in = nat_rec.inbound;
         }
-        const bool can_play = app0_ok && eboot.ok && !compiling && !game && !nat_view.running;
+        const bool can_play = app0_ok && eboot.ok && !compiling && !game && !nat_view.running && !mods_page_busy();
         bool play = false;
         const SignIn si = sign_in_state();
 
@@ -1083,7 +1088,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     else if (recommend_compile) dot = ui::kWarn;
                 }
                 // Mods and Patches: one entry, the tab last shown.
-                if (i == kPageMods) continue;
+                if (i == kPageMods || i == kPageModsFork) continue;
                 if (i == kPagePatches) {
                     if (ui::nav_item(tr("Mods"), kPages[kPageMods].icon, mods_section(page), dot, nullptr)) go(mods_tab);
                     continue;
@@ -1411,12 +1416,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         if (mods_section(page)) {
             // The section's tabs: the file mods first, then the game's code
             // (patches). The plugins are their own page.
-            const char* const kTabs[] = {tr("Mods"), tr("Patches")};
+            const char* const kTabs[] = {tr("Mods (original)"), tr("Mods (fork)"), tr("Patches")};
             const char* const kTabTips[] = {tr("Files that replace the game's own: textures, models, text, sounds."),
+                                            tr("The fork's mod loader: merges mods that change the same character or param file. Switch it on at the top right."),
                                             tr("Changes to the game's code, each a switch.")};
-            static constexpr int kTabPages[] = {kPageMods, kPagePatches};
-            int tab = page == kPagePatches ? 1 : 0;
-            if (ui::segmented("##modtabs", &tab, kTabs, 2, std::min(ImGui::GetContentRegionAvail().x, 300 * scale), kTabTips)) go(kTabPages[tab]);
+            static constexpr int kTabPages[] = {kPageMods, kPageModsFork, kPagePatches};
+            int tab = page == kPagePatches ? 2 : page == kPageModsFork ? 1 : 0;
+            if (ui::segmented("##modtabs", &tab, kTabs, 3, std::min(ImGui::GetContentRegionAvail().x, 460 * scale), kTabTips)) go(kTabPages[tab]);
             ImGui::Dummy(ImVec2(0, 8 * scale));
         }
         // Buttons at the heading's right, `w` wide in all: the cursor goes
@@ -2372,6 +2378,37 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ImGui::PopStyleColor();
             ui::child_cards();
             plugin_seen = true;
+        } else if (page == kPageModsFork) {
+            // The fork's mod loader (host/mods_page.h), its switch at the heading's right: off, the page is greyed out and does nothing.
+            {
+                const char* sw_label = tr("Use the fork mod loader");
+                const float sw_w = ImGui::GetFrameHeight() * 2.2f + st.ItemSpacing.x + ImGui::CalcTextSize(sw_label).x;
+                const ImVec2 back = head_actions(sw_w);
+                bool fl = fork_loader;
+                if (ui::toggle("##forkloader", &fl)) {
+                    fork_loader = fl;
+                    const char* v = fl ? "true" : "false";
+                    config_set_values(config_user_file(), {{"mods", "fork_loader", v}});
+                    config_value_set("mods.fork_loader", v);
+                    if (fl) {  // on: every mod of the original tab goes off now, saved, so what the tab shows is what applies
+                        std::vector<ConfigEdit> off;
+                        for (ModRow& r : mod_rows) {
+                            if (!r.m.switchable) continue;
+                            r.m.enabled = false;
+                            r.was = false;
+                            off.push_back({"mods", mods_key(r.m.folder), "false"});
+                            config_value_set("mods." + mods_key(r.m.folder), "false");
+                        }
+                        if (!off.empty()) config_set_values(config_user_file(), off);
+                    }
+                }
+                ui::tooltip_for_item(nullptr, tr("On: the fork's mod loader is used and the original one is off from the next game start, and every mod of the original tab is switched off now. Mods are written only when you press Apply. Off: the original Mods tab is used, but files Apply already wrote stay and still apply until you press Revert all."));
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(sw_label);
+                ImGui::SetCursorScreenPos(back);
+            }
+            mods_page_draw(win, app0, f[kData].str(), scale, label_w);
         } else if (page == kPageMods) {
             {
                 const float b1 = ImGui::CalcTextSize(tr("Open the folder")).x + st.FramePadding.x * 2,

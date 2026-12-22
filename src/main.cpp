@@ -1431,7 +1431,9 @@ int main(int argc, char** argv) {
                      cfg.mods.empty() ? nullptr : cfg.mods.c_str());
     {
         std::vector<bool> bare;
-        const std::vector<std::string> dirs = mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data")), &bare);
+        // The fork's mod loader on (the launcher's Mods (fork) tab): its overlay is the mods; the original loader's layers are off.
+        const bool fork_loader = config_value("mods.fork_loader") == "true";
+        const std::vector<std::string> dirs = fork_loader ? std::vector<std::string>() : mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data")), &bare);
         hle_fs_set_mod_layers(dirs, bare);
     }
 #if defined(BBHOST_HAVE_SDL3)
