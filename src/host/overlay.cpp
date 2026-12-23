@@ -585,7 +585,9 @@ bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
     const VkResult r = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp, nullptr, &g_pipeline);
     // The plugin image's pipeline: the same state and layout, its own fragment stage. If it cannot be made, images
     // are off and the rest of the overlay works as before.
-    VkShaderModule fs_img = make_module(device, overlay_spv::kImageFrag, sizeof(overlay_spv::kImageFrag) / 4);
+    // In HDR the image is encoded as the overlay's own colours are (overlay_image_hdr.frag).
+    VkShaderModule fs_img = hdr ? make_module(device, overlay_spv::kImageFragHdr, sizeof(overlay_spv::kImageFragHdr) / 4)
+                                : make_module(device, overlay_spv::kImageFrag, sizeof(overlay_spv::kImageFrag) / 4);
     if (r == VK_SUCCESS && fs_img) {
         stages[1].module = fs_img;
         if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp, nullptr, &g_img_pipeline) != VK_SUCCESS)

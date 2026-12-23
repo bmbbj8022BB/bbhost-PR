@@ -1917,8 +1917,9 @@ bool vk_present() {
         nativeplus::present_layer_end(g_vk.cmd);
         nativeplus::present_frame(g_vk.cmd, g_vk.images[idx], g_vk.views[idx], g_vk.extent, shown, have ? &src : nullptr,
                                   snap ? &share : nullptr, menu);
-        // The overlay over the picture in the same pass, at Game Brightness (as the layer showed it).
-        host_overlay_set_hdr_white(paper);
+        // The overlay over the picture in the same pass (the trophy card, the graphs) at HUD Brightness, so the
+        // Native+ HDR page's HUD Brightness slider sets how bright it is; it was Game Brightness.
+        host_overlay_set_hdr_white(nativeplus::settings().hdr_ui_nits.load());
         const std::uint32_t verts = host_overlay_record(g_vk.cmd, area, overlay_w, overlay_h);
         present_pass_end(g_vk.cmd, g_vk.images[idx]);
         // Frame generation's HUD-less picture of this frame (host/framegen.h), by the same pass:
