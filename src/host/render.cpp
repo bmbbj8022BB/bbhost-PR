@@ -10,18 +10,23 @@
 #include "core/access_watch.h"
 #include "core/tally.h"
 #include "engine/gx_resources.h"
+#include "engine/graphics_patch.h"
 #include "engine/gx_state.h"
 #include "engine/loading.h"
 #include "engine/plugin_dialog.h"
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
+#include "host/clear_colour.h"
 #include "host/clip_control.h"
 #include "host/walk_census.h"
 #include "host/draw_hooks.h"
 #include "host/state_vk.h"
 #include "host/copy_census.h"
+#include "host/copy_pass.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
+#include "host/grading_table.h"
+#include "host/motion_tiles.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -29,27 +34,33 @@
 #include "host/upscaler.h"
 #include "host/pixel_cutaway.h"
 #include "host/recipe_flags.h"
+#include "host/vertex_capture.h"
 #include "host/vertex_cutaway.h"
 #include "host/vertex_snap.h"
 #include "host/gs_emit_gate.h"
-#include "host/fill_pending.h"
 #include "host/frame_offsets.h"
 #include "host/framegen.h"
 #include "host/heap_compact.h"
 #include "host/import_fallback.h"
+#include "host/import_linger.h"
 #include "host/index_max.h"
+#include "host/kept_clears.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
 #include "host/lvp_split.h"
 #include "host/masked_blend.h"
+#include "host/merge_draws.h"
+#include "host/post_tiles.h"
 #include "host/rt_extent.h"
 #include "host/run_lookups.h"
 #include "host/shader_bundles.h"
 #include "host/vertex_clamp.h"
 #include "host/shader_overrides.h"
-#include "host/tess_lds.h"
 #include "host/translation_cache.h"
 #include "host/vertex_plan.h"
+#include "host/home_bytes.h"
+#include "host/mesh_table.h"
+#include "host/recipe_table.h"
 
 #include "host/cb_proof.h"
 #include "host/gxvk.h"
@@ -60,6 +71,7 @@
 #include "host/gxvk_lists_internal.h"
 #include "host/list_cb_memo.h"
 #include "host/list_segments.h"
+#include "host/seen_once.h"
 #include "host/gxvk_table.h"
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
@@ -69,6 +81,7 @@
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
 #include "gcn/gs_vertex.h"
+#include "gcn/half.h"
 #include "gcn/lift.h"
 #include "gcn/spirv.h"
 #include "gcn/names.h"
@@ -96,6 +109,8 @@
 #include <cstdarg>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <optional>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -109,22 +124,20 @@ namespace {
 // A hull shader's constant factors, read out of its program (defined with the
 // tessellated draws below).
 bool hs_constant_factors(const gcn::Program& p, float out[6]);
+// BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
+// the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise; and a pipeline that mixes a
+// stage reading uniform buffers with one that takes the storage layout alone is refused instead of built once more with
+// storage buffers (build_gfx_pipeline).
+const bool g_cb_storage_lean = [] {
+    const char* e = std::getenv("BBHOST_CB_STORAGE_LEAN");
+    return !(e && e[0] == '0');
+}();
 }  // namespace
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
-std::string mw_known_compare_report();  // BBHOST_SF_KNOWN_VERTEX=2's counts (below, beside recorded_compare_locked)
 const char* list_why_name(int why);  // the draw pool's reason `why` by name (below, with them)
 
 namespace gpu {
-// Stage 4's S4 (BBHOST_GXVK_LISTS_TESS): whether the draw pool commits the
-// host tessellator's particle draws (lists_commit, tess_list_prepare) - 0
-// refuses them ('kind') as before, 1 commits them, 2 commits them and draws each
-// one that would be spliced (alone or in its segment) in order too, compared
-// with its commit as segments-compare compares every draw.
-const int g_lists_tess = [] {
-    const char* e = std::getenv("BBHOST_GXVK_LISTS_TESS");
-    return e && *e ? std::clamp(std::atoi(e), 0, 2) : 0;
-}();
 // Stage 4's S5, its first part (BBHOST_GXVK_LISTS_VERTEX): whether the draw
 // pool copies the vertex records its draws read from GX's upload heap into its
 // arena in the constant-buffer copies' ring (list_vertex_snapshot) - the bytes
@@ -148,8 +161,8 @@ struct ListsVertex {
 };
 const ListsVertex g_lists_vertex;
 // What a draw resolved, as its digest (RunDigest) keeps it: the run commit's
-// compare mode, and stage 4b.1b's (BBHOST_GXVK_LISTS=splice-compare).
-inline bool run_digest_on() { return list_resolve::commit_compare() || gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2; }
+// compare mode, and the pool's (BBHOST_GXVK_LISTS=segments-compare).
+inline bool run_digest_on() { return list_resolve::commit_compare() || gxvk_lists::splice_compare() || g_lists_vertex == 2; }
 // Stage 4b.1b: a pool thread's draw in list mode, beside the command processor
 // (render.cpp lists_commit): its lookups take the caches' reader paths
 // (host/cache_rw.h, under the shared lock the commit holds), never the command
@@ -190,7 +203,6 @@ int copy_elide_env() {
 int copy_elide_mode();  // below (g_copy_elide)
 bool dump_rt_locked(RtImage& r, const char* path);
 bool rt_float_max_locked(RtImage& r, float* out3);
-void apply_pending_clear(RtImage& r);
 std::atomic<bool> g_dump_request{false};
 // The folder the pending F12 capture writes into (host_gpu_request_dump).
 std::mutex g_capture_mu;
@@ -290,7 +302,7 @@ bool primitive_topology(std::uint32_t prim, VkPrimitiveTopology& topo, bool& rec
 }
 
 // ---- images -----------------------------------------------------------------
-std::map<std::uint64_t, RtImage> g_rts;   // by base VA
+std::map<std::uint64_t, RtImage> g_rts;   // by base VA: the targets, and the copies' snapshots (RtImage::snapshot)
 // Stage 4b.1b: a target let go stays allocated - its node out of the map, its
 // Vulkan objects destroyed - for kRtGraveFlips flips, so the targets the
 // command processor published for the pool's draws stay readable while a
@@ -414,6 +426,53 @@ const std::map<std::string, std::uint32_t>& stage_walks(const ShaderStage& st) {
     return st.lifted ? none : st.meta().walks;
 }
 
+// The sun shadow's blur, GXScreenSpaceShadow_Blur (host/post_tiles.h), behind the screen-space passes' vertex shader.
+constexpr const char* kShadowBlur = "061fbbf6+11ffdfb5";
+// The passes of the glow (host/glow_regions.h), glow_regions::Pass::Kind and one: the game's anti-aliasing (DLAA, whose
+// picture the glow is added to), its plain copy, Sample13WeightforGlowKernel and Sample13WeightforGlow. The copy's program
+// has other names as well (host/copy_pass.h); each of the others' is the only one of its code.
+constexpr std::uint8_t kGlowOpaque = glow_regions::Pass::kOpaque + 1, kGlowCopy = glow_regions::Pass::kCopy + 1;
+constexpr std::uint8_t kGlowBlur = glow_regions::Pass::kBlur + 1, kGlowAdd = glow_regions::Pass::kAdd + 1;
+std::uint8_t glow_pass_of(const std::string& name, bool point_copy) {
+    if (point_copy) return kGlowCopy;
+    if (name == "dc609f83+da1faca9") return kGlowOpaque;
+    if (name == "0b0acf50+a61e325d") return kGlowBlur;
+    return name == "0b0acf50+8c08444c" ? kGlowAdd : 0;
+}
+constexpr VkFormat kGlowFormat = VK_FORMAT_B8G8R8A8_UNORM;  // each of its images', and the picture's
+// The draws the depth of field makes its pictures in, two each (host/merge_draws.h): the scene's copy, and the one that writes
+// the alpha over it, which has one of two vertex shaders; and the scene mixed with its blurred picture, one vertex shader
+// with a pixel shader for each way of it, and the one that writes the alpha over that.
+constexpr std::uint8_t kMergeCopy = 1, kMergeSecond = 2, kMergeMix = 3, kMergeDepth = 4;
+constexpr VkFormat kMergeFormat = VK_FORMAT_R16G16B16A16_SFLOAT;  // the pictures'
+std::uint8_t merge_draw_named(const std::string& name) {
+    if (name == "0b0acf50+ccbf44a6") return kMergeCopy;
+    if (name == "7d668276+fbe7c4b6" || name == "4c37ae6d+fbe7c4b6") return kMergeSecond;
+    if (name.compare(0, 9, "d3ca03f3+") == 0) return kMergeMix;
+    return name == "4c37ae6d+bf368417" ? kMergeDepth : 0;
+}
+// Where the mix finds what the alpha over it is made of: its second draw's own pixel stage's set, as set 3 - the depth's
+// image, and four numbers in the params block, in a place no pixel stage reads.
+constexpr merge_draws::AlphaFrom kMergeAlpha{3, gcn::kBindingImage0, gcn::kBindingParams, offsetof(gcn::StageParams, vertex_formats)};
+int merge_draws_mode() {  // merge_draws::Mode
+    static const int mode = merge_draws::mode_of(std::getenv("BBHOST_MERGE_DRAWS"));
+    return mode;
+}
+std::uint8_t merge_draw_asked(const std::string& name) {  // merge_draw_named, of the pairs the mode makes one
+    const int mode = merge_draws_mode();
+    const std::uint8_t kind = mode != merge_draws::kApart ? merge_draw_named(name) : 0;
+    return mode == (kind >= kMergeMix ? merge_draws::kCopyAlone : merge_draws::kMixAlone) ? 0 : kind;
+}
+// What a pipeline for a pair is made with beside its variant's stages: its draw's vertex input and depth clamp; and the
+// mix's, its layout, which has the second draw's set behind the variant's own, and that set's.
+struct MergeInput {
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    bool depth_clamp = false;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout second = VK_NULL_HANDLE;
+};
+enum class VariantSlot : std::uint8_t { Lean, Storage, Capture };  // GfxPipeline's lean_variant, lean_storage_variant, capture_variant
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
@@ -425,9 +484,9 @@ struct GfxPipeline {
     // next) of constant buffer `velo_cb`. 0: none, 1: the camera's full-screen
     // pass, 2: a mesh's own, 3: the camera's pass with the camera still (no
     // motion written, no scale), 4: the motion blur's dilation (it reads the
-    // map: the upscaler takes its copy first).
+    // map: the upscaler takes its copy first). Found as the pipeline is named
+    // (velo_classify), before any thread can look it up.
     std::uint8_t velo = 0, velo_cb = 0, velo_dw = 0;
-    bool velo_known = false;  // classified (velo_classify)
     // A mesh velocity pass's vertex stage: the constant buffer holding its two
     // matrices (velo_previous_locked); -1 not found yet (velo_mat_tries so
     // far), -2 none.
@@ -437,13 +496,39 @@ struct GfxPipeline {
     // (velo_classify): its matrices are given the upscaler's jitter
     // (ssr_unjitter_locked).
     bool ssr = false;
-    // A tessellated draw's generated vertex and control stages. The
-    // domain shader stays in `vs` - it binds what a vertex stage binds, so
-    // every descriptor, prefetch and user-data path is the one already there -
-    // and is only given the evaluation stage's bit when the pipeline is built.
-    VkShaderModule tess_vs = VK_NULL_HANDLE, tess_tcs = VK_NULL_HANDLE;
-    // With the control point carried as attributes the LS is the vertex stage
-    // itself, and `tess_vs` above goes unused.
+    // The game's plain copy pass, by its programs (host/copy_pass.h): `name` is that of any of the thirteen that share it.
+    bool point_copy = false;
+    // The sun shadow's blur (GXScreenSpaceShadow_Blur) with BBHOST_POST_TILES on (host/post_tiles.h), set when it is built:
+    // its draws are taken in order, by tiles where they can be. `glow`: the same for the glow with BBHOST_GLOW_REGIONS on
+    // (glow_pass_of; 0: none of its passes), by regions. `tiles_bound`: the variant its last draw bound (under g.mu).
+    // In a variant: whether its pipeline for the tiles, or the regions, was asked for (under g.mu) and, once a worker has
+    // made it, the pipeline (tiles_pipeline_of()); the addition's other one, there before that: the picture's alpha alone,
+    // in the regions left out.
+    // `merge`: with BBHOST_MERGE_DRAWS on, a draw of a pair that may be made one (merge_draw_named; 0: none), in order too;
+    // the variants of the one whose stages draw for both - the one behind the scene's copy, and the mix - have a pipeline for
+    // the pair in `tiles_pipeline`, made with `merge_input` (there once it is asked for), and the first of them the binding
+    // the copy's image goes to in `merge_binding` (there before the pipeline); and all of it once more for a scene the copy
+    // brings to the picture's size through a filter (merge_draws::Filtered), with the binding its sampler goes to.
+    // `grading`: the colour grading's pass with BBHOST_GRADING_TABLE on (host/grading_table.h), in order too.
+    // `motion`: the motion blur's two passes with BBHOST_MOTION_TILES on (host/motion_tiles.h; the texels its shader reads on
+    // either side of a pixel, 0: another pipeline), in order too; its variants' pipeline for the tiles is made with
+    // `merge_input`.
+    bool shadow_blur = false, grading = false;
+    std::uint8_t glow = 0, merge = 0, motion = 0;
+    bool tiles_asked = false;
+    GfxPipeline* tiles_bound = nullptr;
+    VkPipeline tiles_pipeline = VK_NULL_HANDLE, alpha_pipeline = VK_NULL_HANDLE;
+    std::unique_ptr<MergeInput> merge_input;
+    std::uint32_t merge_binding = 0;
+    bool filtered_asked = false;
+    VkPipeline filtered_pipeline = VK_NULL_HANDLE;
+    std::uint32_t filtered_binding = 0, filtered_sampler = 0;
+    // A tessellated draw's control stage (made for the hull's constant factors,
+    // or the game's hull lifted). The domain shader stays in `vs` - it binds
+    // what a vertex stage binds, so every descriptor, prefetch and user-data
+    // path is the one already there - and is only given the evaluation stage's
+    // bit when the pipeline is built; the LS, the vertex stage, is `tess_ls`.
+    VkShaderModule tess_tcs = VK_NULL_HANDLE;
     ShaderStage tess_ls;
     bool tess_hw = false, tess_attrs = false;
     bool tess_hull_lifted = false;  // the control stage is the hull's lift (BBHOST_LIFT_TESS); the LS's is tess_ls.lifted
@@ -504,7 +589,16 @@ struct GfxPipeline {
     // (lean_storage_of()).
     GfxPipeline* lean_storage_variant = nullptr;
     bool lean_storage_building = false;
-    bool cb_storage = false;  // this pipeline is a storage lean variant (set before its build; its recipe keeps it)
+    // Its lifts read every constant buffer as a storage buffer: a storage lean variant (set before its build), or a pipeline
+    // built once more so because a stage beside them takes the storage layout alone (build_gfx_pipeline). Its recipe keeps it.
+    bool cb_storage = false;
+    // Its variant for the draws the characters' capture takes (upscale_pass.cpp): no-fallback too, its vertex stage the one
+    // that stores its clip positions, which the driver is given in no other pipeline (host/vertex_capture.h). A worker
+    // makes it at the first such draw, and some frames after that they draw with it (capture_of()).
+    GfxPipeline* capture_variant = nullptr;
+    bool capture_building = false;
+    std::uint64_t capture_from = 0;  // in that variant: the captured frame it was made in (upscale_capture_frame_locked), under g.mu
+    VariantSlot slot = VariantSlot::Lean;  // which of its base's variants this one was built for (queue_lean_variant)
     // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
     // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
     // (Beside the layouts and the variant: a draw's variant choice reads them all, at every draw.)
@@ -613,6 +707,9 @@ struct GfxPipeline {
     // whether its Vulkan pipeline was the one the manifest built at the start.
     std::shared_ptr<struct PipelineRecipe> recipe;
     bool prebuilt = false;
+    // Where its vertex stage puts a mesh (host/recipe_table.h), by the shape of a draw: made by the first draw that asks
+    // (runs_stage_of), on whichever thread, and never given back.
+    recipe_table::Stage* runs_stage = nullptr;
 };
 std::unordered_map<std::uint64_t, GfxPipeline> g_gfx;  // never erased, so references to pipelines stay valid
 
@@ -631,11 +728,26 @@ inline GfxPipeline* lean_storage_of(GfxPipeline& pl) {
 inline bool lean_storage_building_of(GfxPipeline& pl) {
     return std::atomic_ref<bool>(pl.lean_storage_building).load(std::memory_order_acquire);
 }
+inline GfxPipeline* capture_of(GfxPipeline& pl) { return std::atomic_ref<GfxPipeline*>(pl.capture_variant).load(std::memory_order_acquire); }
+inline bool capture_building_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.capture_building).load(std::memory_order_acquire); }
+// Where a base keeps the variant of a slot, and that a worker builds it.
+inline GfxPipeline*& variant_in(GfxPipeline& base, VariantSlot slot) {
+    return slot == VariantSlot::Storage ? base.lean_storage_variant : slot == VariantSlot::Capture ? base.capture_variant : base.lean_variant;
+}
+inline bool& variant_building_in(GfxPipeline& base, VariantSlot slot) {
+    return slot == VariantSlot::Storage ? base.lean_storage_building : slot == VariantSlot::Capture ? base.capture_building : base.lean_building;
+}
 inline VkPipeline handle_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.pipeline)).load(std::memory_order_acquire);
 }
 inline VkPipeline generic_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.generic)).load(std::memory_order_acquire);
+}
+inline VkPipeline tiles_pipeline_of(const GfxPipeline& pl) {
+    return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.tiles_pipeline)).load(std::memory_order_acquire);
+}
+inline VkPipeline filtered_pipeline_of(const GfxPipeline& pl) {
+    return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.filtered_pipeline)).load(std::memory_order_acquire);
 }
 inline bool relink_pending_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.relink_pending).load(std::memory_order_acquire); }
 std::map<std::uint64_t, std::vector<std::uint32_t>> g_program_cache;  // code va -> words (validated by hash on use)
@@ -644,52 +756,16 @@ struct Pass {
     bool active = false;
     std::uint64_t key = 0;
     VkExtent2D extent{};
-    std::uint64_t targets[9] = {};  // its attachments' bases (lazy pass barriers)
+    std::uint64_t targets[9] = {};  // its attachments' bases (a copy of one of them ends the pass)
     int ntargets = 0;
     bool profiled = false;  // BBHOST_GPU_PROFILE=3: a timestamp pair is open around it
     // Its attachments a draw of it has written so far: bit t colour slot t, bit
     // 8 depth or stencil (the feedback census, note_feedback_loops).
     std::uint32_t written = 0;
-    // Stage 4b.2: what it may hold (VkRenderingInfo::flags: the command
-    // processor's draws, the segments' secondary command buffers, or both with
-    // VK_KHR_maintenance7), and its attachments as begun, so that without
-    // maintenance7 it can be ended and begun again holding the other kind.
-    VkRenderingFlags flags = 0;
-    std::uint32_t ncolor = 0;
-    VkRenderingAttachmentInfo colors[8] = {};
-    VkRenderingAttachmentInfo depth{}, stencil{};
-    bool has_depth = false, has_stencil = false;
 };
 Pass g_pass;
-// Stage 4b.2: how a segment is replayed. By default its packets are replayed by
-// the recorder into the command buffer itself (one op, kListRun), and passes
-// hold inline contents only. BBHOST_GXVK_SEGMENTS_REPLAY=secondary records them
-// into a secondary command buffer on the pool instead, which the recorder
-// executes: a pass then begins with inline and secondary contents both where the
-// device mixes them (VK_KHR_maintenance7, asked only then;
-// BBHOST_GXVK_SEGMENTS_MIXED=0 acts out a device that does not), and is ended
-// and begun again around them where it does not. On an RTX 4070 the two did as
-// well as each other within noise, inline with a little less GPU and pool time.
-const bool g_seg_inline = [] {
-    const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_REPLAY");
-    return !(e && std::strcmp(e, "secondary") == 0);
-}();
-bool segments_mixed() {
-    static const bool off = [] {
-        const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_MIXED");
-        return e && e[0] == '0';
-    }();
-    return gxvk_lists::segments() && g.has_maint7 && !off && !g_seg_inline;
-}
-constexpr VkRenderingFlags kPassMixed = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT | VK_RENDERING_CONTENTS_INLINE_BIT_KHR;
-// Which passes begin able to hold secondaries (BBHOST_GXVK_SEGMENTS_FLAGS): every pass (all), or only one whose first
-// draw a ready segment follows in the stream (needed: the walk says so, t_segment_follows) - another that meets a
-// segment later is begun again for it.
-const bool g_seg_flags_all = [] {
-    const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_FLAGS");
-    return !(e && std::strcmp(e, "needed") == 0);
-}();
-thread_local bool t_segment_follows = false;
+// Stage 4b.2: a segment's packets are replayed by the recorder into the
+// command buffer itself (one op, kListRun); passes hold inline contents only.
 // BBHOST_DRAW_CENSUS=2 (draw_impl): this draw's constant buffers' bytes, hashed - each stage's first eight - for what
 // repeats from frame to frame (a shadow map's casters) and from draw to draw (one mesh drawn many times).
 const int g_draw_census = [] {
@@ -724,91 +800,47 @@ bool run_commit_with_arena() {
     const std::int64_t turn_s = run_commit_arena_turn_s();
     if (turn_s <= 0) return on;
     static const auto t0 = std::chrono::steady_clock::now();
-    static std::int64_t said = -1;  // under g.mu
+    static std::atomic<std::int64_t> said{-1};
     const std::int64_t turn = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() / turn_s;
-    if (turn != said) {
-        said = turn;
+    if (said.exchange(turn, std::memory_order_relaxed) != turn) {
         host_log("render: run commit with the arena: %s (BBHOST_RUN_COMMIT_ARENA_AB, turn %lld)", turn & 1 ? "on" : "off", static_cast<long long>(turn));
     }
     return (turn & 1) != 0;
 }
 thread_local std::uint32_t t_census_cbs[2];
-// Passes ended and begun again for the other kind of contents (no maintenance7): [0] for a segment, [1] for a draw.
-std::atomic<std::uint64_t> g_pass_restarts[2] = {};
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
-
-// ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; off by default) ----
-// Every pass end put a full barrier behind it, attachment writes made visible
-// to everything after: ~45 a frame, ~2.5% of the Steam Deck's GPU frame and up
-// to 7% of the RTX 4070's (priced by leaving them all out). Ended between two
-// draws, a pass now owes its barrier and pays it when something needs it: a
-// draw that samples a target written since the last barrier, or a pass whose
-// targets were written or sampled since then. Everything other than a draw
-// ends passes through render_end_pass_locked, which pays it first, as before.
-// RTX 4070: 5% less GPU at the seed's spawn; the Deck: no change. The
-// validation layer's synchronization checks find the same hazards either way
-// (3000 flips, the world included; none from passes), 59% of the barriers left out.
-// Off by default: with the targets compressed (BBHOST_RT_DCC) the Deck's world
-// went white in blocks within a minute, and with either alone it did not - a
-// read of a target this tracking does not see (a T# whose base is inside the
-// target rather than at it, or an image bound another way), which the
-// validation layer cannot see through the bindless set either.
-struct PassHazards {
-    bool owed = false;
-    std::unordered_set<std::uint64_t> written;  // attachment bases written since the last barrier
-    std::unordered_set<std::uint64_t> sampled;  // texture bases sampled since the last barrier
-};
-PassHazards g_hazards;
-const bool g_lazy_barriers = [] {
-    const char* e = std::getenv("BBHOST_PASS_BARRIERS");
-    return e && std::strcmp(e, "lazy") == 0;
-}();
-std::atomic<std::uint64_t> g_barriers_paid{0}, g_barriers_skipped{0}, g_barriers_mid_pass{0};
 
 std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_rt_copies{0};
 // ---- Copies out of a render target that stay in memory ----
 // A copy whose source is a render target reaches the destination's image only
-// here. One refused here is copied as guest memory (host_gpu_copy_guest, or
-// the copy dispatch's own pass), which the target's draws never wrote, so the
-// destination's image - what samplers read - keeps what it held before, and
-// nothing said so. That was half of the 4K and ultrawide black world: a copy
-// one 3840x2160 surface long out of a 5120x2160 display buffer was refused,
-// and the colour grading drew the stale intermediate over the picture. Each
-// refusal is counted by its reason (the 5-second report's "target copies"
-// line), and each source, destination and reason is logged once.
+// here. One refused here is copied as guest memory (host_gpu_copy_guest),
+// which the target's draws never wrote, so the destination's image - what
+// samplers read - keeps what it held before, and nothing said so. That was half
+// of the 4K and ultrawide black world: a copy one 3840x2160 surface long out of
+// a 5120x2160 display buffer was refused, and the colour grading drew the stale
+// intermediate over the picture. Each refusal is counted by its reason (the
+// 5-second report's "target copies" line), and each source, destination and
+// reason is logged once.
 enum CopyRefusal : int {
     kCopyRefusedSmaller,      // fewer bytes than the source target holds
-    kCopyRefusedSnapshot,     // the source is a copy's snapshot, not a drawn target
     kCopyRefusedUndrawn,      // a target nothing has drawn into yet
     kCopyRefusedDepthFormat,  // a depth format without a copy path
     kCopyRefusedNoImage,      // the destination image (or the depth scratch) could not be made
     kCopyRefusedCount
 };
-const char* const kCopyRefusedNames[kCopyRefusedCount] = {"smaller destination", "snapshot source", "undrawn source",
-                                                          "depth format", "no image"};
+const char* const kCopyRefusedNames[kCopyRefusedCount] = {"smaller destination", "undrawn source", "depth format", "no image"};
 const char* const kCopyRefusedWhy[kCopyRefusedCount] = {
-    "fewer bytes than the source target holds", "the source is a copy's snapshot, not a drawn target",
-    "nothing has drawn into the source yet", "a depth format without a copy path", "the destination image could not be made"};
+    "fewer bytes than the source target holds", "nothing has drawn into the source yet", "a depth format without a copy path",
+    "the destination image could not be made"};
 std::atomic<std::uint64_t> g_copy_refused[kCopyRefusedCount] = {};
 // Copies one destination long out of a larger target, the overlap copied
 // into the destination's image (copy_overlap_locked).
 std::atomic<std::uint64_t> g_rt_copies_overlap{0};
 
 // Targets re-created in another format of the same size and texel size, their
-// pixels carried over (rt_image), and re-created with their pixels lost; of
-// those, the ones whose old image had last taken a fill that covers the new
-// one, which starts with it.
-std::atomic<std::uint64_t> g_rt_carried{0}, g_rt_lost{0}, g_rt_refilled{0}, g_rt_zeroed{0};
-
-// A fill landed on a colour target's image (RtImage::fill_last): until a pass
-// or a copy writes it, a target re-created over that memory starts with it.
-void note_fill_last(RtImage& r, std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    if (r.depth || !std::isfinite(rgba[0])) return;
-    r.fill_last = true;
-    std::memcpy(r.fill_rgba, rgba, sizeof(r.fill_rgba));
-    r.fill_va = va;
-    r.fill_bytes = bytes;
-}
+// pixels carried over (rt_image), and re-created with their pixels lost; new
+// targets nothing initialised, cleared to zero.
+std::atomic<std::uint64_t> g_rt_carried{0}, g_rt_lost{0}, g_rt_zeroed{0};
 // The LS's user data built from its GX records, against the draws
 // that had to keep what the command stream held.
 std::atomic<std::uint64_t> g_tess_ls_user_gx{0}, g_tess_ls_user_fallback{0};
@@ -827,7 +859,7 @@ std::atomic<std::uint64_t> g_mw_draws{0}, g_mw_cb_known{0}, g_mw_index_known{0};
 std::atomic<std::uint64_t> g_mw_vertex_known[3] = {}, g_mw_vertex_known_failed[3] = {}, g_mw_vertex_unknown[3] = {};
 inline int mw_lib_index() { return t_mw_lib == mw_native::kScaleform ? 1 : t_mw_lib == mw_native::kWrapper ? 2 : 0; }
 // A draw whose records may name known memory: a middleware draw from GX records, or the wrapper's own (its vertex
-// table's records, BBHOST_WRAPPER_KNOWN).
+// table's records).
 inline bool known_copies_draw() { return t_mw_draw || t_mw_lib == mw_native::kWrapper; }
 // BBHOST_VPORT_SCISSOR=0 leaves viewport scissor 0 out of the draw scissor
 // (for frame comparisons); g_vport_narrowed counts draws it narrows.
@@ -852,6 +884,9 @@ std::atomic<std::uint64_t> g_vertex_input_draws{0}, g_vertex_input_kept{0}, g_ve
 std::atomic<std::uint64_t> g_vertex_version_records{0};  // records a copy version held, bound there (not the mirrors' stale page)
 std::atomic<std::uint64_t> g_vertex_tables_with_input{0};  // vertex-input draws whose vertex shader still reads the table
 std::atomic<std::uint64_t> g_vertex_staged_records{0};  // plan_vertex_input: records copied into device memory for their draw
+// Draws of the pool whose mesh was cut down to what may be on the screen (cut_draw), spliced; and of them drawn whole after
+// all, a buffer they rested on holding other bytes at the draw's place than at its commit.
+std::atomic<std::uint64_t> g_cut_spliced{0}, g_cut_whole{0};
 // plan_vertex_input: records in host memory whose extent stopped at the end of
 // their GX buffer, and of those the ones the mirrors then kept (BBHOST_VERTEX_CLAMP).
 std::atomic<std::uint64_t> g_vertex_records_clamped{0}, g_vertex_clamped_mirrored{0};
@@ -885,9 +920,6 @@ std::atomic<std::uint64_t> g_prefetch_key_words{0}, g_prefetch_resolved{0};
 // them), in all and for draws from host-draw tokens, the latter by user-data slot.
 std::atomic<std::uint64_t> g_gx_tables_placed{0}, g_token_tables_placed{0};
 std::atomic<std::uint64_t> g_token_tables_by_slot[16] = {};
-// HTILE clears a draw from a token ran (to the values captured at the fill),
-// and those whose depth or stencil clear value was not 0.
-std::atomic<std::uint64_t> g_token_htile_clears{0}, g_token_htile_clear_values{0};
 // BBHOST_VS_DISPATCHER=1 (diagnostics): vertex shaders taking vertex input keep
 // the dispatcher loop they had with the fetch shader inlined, to tell their
 // code shape apart from the vertex fetch when timing.
@@ -921,6 +953,21 @@ thread_local gx_ring::Arena::Cursor t_list_gx;
 bool gx_ring_holds(std::uint64_t base, std::uint64_t bytes) {
     const std::uint64_t lo = g_gx_ring.base;
     return lo && base >= lo && base + bytes <= lo + g_gx_ring.size;
+}
+// Guest memory a draw's resources are found through, as the draw sees it: with the writes still on their way to it
+// (read_guest_locked), which the submitting thread alone keeps. One of the pool's draws reads only the tables placed
+// for it in the ring, and stops at any other: it is made in order.
+bool read_guest_for_draw(std::uint64_t va, std::size_t bytes, void* out) {
+    if (list_draw()) {
+        if (!gx_ring_holds(va, bytes)) {
+            run_part_stop(kRunStopTables);
+            return false;
+        }
+        std::memcpy(out, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
+        return true;
+    }
+    read_guest_locked(va, bytes, out);
+    return true;
 }
 std::atomic<std::uint64_t> g_vertex_tables{0}, g_gx_user_stages{0}, g_gx_user_fallbacks{0};
 // BBHOST_GX_COST=1: the renderer's GX work timed per
@@ -1061,13 +1108,13 @@ struct CachedSet {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::vector<std::uint64_t> material;  // what the key hashes, compared on a hit
     // Its making's number: a set dropped, freed and made again with the same
-    // content can come back with the same handle, and a secondary command
-    // buffer recorded with the old one is not valid with the new (stage 4b.2).
+    // content can come back with the same handle, and a segment built with the
+    // old one is not to bind the new (stage 4b.2).
     std::uint64_t serial = 0;
     // Stage 4b.2: its writes go into the draw packet that made it, applied when
-    // the recorder replays that packet - a secondary binding it before then is
-    // made invalid by the write. The packet's number plus one (0: written in
-    // place already; ~0: not known yet, the packet not started).
+    // the recorder replays that packet - a segment's member binds it only once
+    // they are in (set_cache_ready_locked). The packet's number plus one (0:
+    // written in place already; ~0: not known yet, the packet not started).
     std::uint64_t written_by = 0;
 };
 std::unordered_map<std::uint64_t, CachedSet> g_cached_sets;                     // under g.mu
@@ -1297,35 +1344,30 @@ void stage_set_remember(StageSetCache& c, VkDescriptorSetLayout layout, const gc
 // whether a slot can be deduplicated by content or the binding has to become a
 // dynamic uniform buffer with a per-draw offset.
 std::atomic<std::uint64_t> g_par_stages{0}, g_par_same_as_last{0}, g_par_seen_in_cb{0}, g_par_both{0};
-// Tessellated draws emulated (host_gpu_draw), their patches, and draws refused.
-std::atomic<bool> g_dump_patches{false};
+// Tessellated draws (host_gpu_draw), their patches, and draws refused.
 std::uint64_t g_frames_watched = 0, g_frames_bright = 0;  // BBHOST_DUMP_ON_BRIGHT
 std::atomic<std::uint64_t> g_tess_draws{0}, g_tess_patches{0}, g_tess_refused{0}, g_tess_vertices{0};
-// S4: the particle draws the draw pool committed (lists_commit; BBHOST_GXVK_LISTS_TESS), and their patches.
-std::atomic<std::uint64_t> g_tess_list_commits{0}, g_tess_list_patches{0};
 // BBHOST_GXVK_LISTS_TIMES: the list-mode draws' vertex records the mirrors would answer (a 'mirrors' stop), by what
 // holds the record - no GX object, a GX buffer the host keeps no copy of (dynamic, staging), a kept one whose handle fell
 // (retired by a write, ended, past its range) - each in GX's upload heap (a rename, its bytes final at the call) or not
-// (a buffer's own memory, an engine ring); [1] the tessellated draws' (S4).
+// (a buffer's own memory, an engine ring).
 enum MirrorWhy : int { kMwNoObjectHeap, kMwNoObject, kMwNoHandleHeap, kMwNoHandle, kMwFellHeap, kMwFell, kMirrorWhys };
 const char* const kMirrorWhyName[kMirrorWhys] = {"no GX object, in the upload heap", "no GX object",
                                                  "a GX buffer not kept, in the upload heap", "a GX buffer not kept",
                                                  "a kept buffer's handle fell, in the upload heap", "a kept buffer's handle fell"};
-std::atomic<std::uint64_t> g_mirror_why[2][kMirrorWhys] = {};
-thread_local bool t_list_tess = false;  // a pool thread's commit of a tessellated draw under way (lists_commit)
+std::atomic<std::uint64_t> g_mirror_why[kMirrorWhys] = {};
 void list_mirror_note(int handle_result, std::uint64_t record_va) {
     std::uint64_t lo = 0, hi = 0;
     const bool heap = gxvk::upload_heap(&lo, &hi) && record_va >= lo && record_va < hi;
     const int why = handle_result == gxvk::kFallNoObject ? kMwNoObjectHeap : handle_result == gxvk::kFallNoHandle ? kMwNoHandleHeap : kMwFellHeap;
-    g_mirror_why[t_list_tess ? 1 : 0][why + (heap ? 0 : 1)].fetch_add(1, std::memory_order_relaxed);
+    g_mirror_why[why + (heap ? 0 : 1)].fetch_add(1, std::memory_order_relaxed);
 }
 std::atomic<std::uint32_t> g_tess_max_patches{0}, g_tess_max_level{0};
 // The draws the game's own hull shader ran for (tess_draw_one), and their patches.
 std::atomic<std::uint64_t> g_tess_hull_draws{0}, g_tess_hull_patches{0};
 // Of them, the attempts at a native hull pipeline (TessDraw::native) refused,
-// which went on through the LS pass, and those that went through it while a
-// worker built their native pipeline (queue_native_pipeline).
-std::atomic<std::uint64_t> g_tess_native_refusals{0}, g_tess_native_waits{0};
+// not drawn, and those not drawn while a pipeline worker built theirs.
+std::atomic<std::uint64_t> g_tess_native_refusals{0};
 // Draws that bind a geometry shader (gs_draw): drawn as a pipeline of their
 // own; the attempts refused, by reason (not drawn); and every one drawn as
 // VS/PS - one whose GS GX did not carry - by its GS program and ES, which
@@ -1344,20 +1386,12 @@ std::atomic<std::uint64_t> g_gs_gate_shut{0}, g_gs_gate_open{0}, g_gs_gate_unrea
 std::mutex g_gs_mu;
 std::map<std::string, std::uint64_t> g_gs_refused, g_gs_as_vs;  // under g_gs_mu
 std::set<std::string> g_gs_pipelines;                           // under g_gs_mu: the GS pipelines built, by name
-// TranslateOptions::tess_lds_bound for every stage that reads or writes the
-// buffer standing in for LDS: each access checked against its patch's window
-// or the region the LS pass gave the draw, 0 read and the write dropped past
-// it. An AMD card lost the device on the first hull draw of the Forbidden
-// Woods without it (an RX 7600 XT, AMD's Windows driver: a read 4 GiB-odd
-// past the ring). BBHOST_TESS_LDS_BOUND=0 leaves the accesses unchecked, as
-// before 2026-10-08.
-bool tess_lds_bound() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_TESS_LDS_BOUND");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
+// TranslateOptions::tess_lds_bound stays set for every tessellation stage
+// (the translations' keys and the captures keep it): each access of a buffer
+// standing in for LDS checked against its patch's window. No stage built now
+// reaches LDS through a buffer - the native pipeline's stages pass it as
+// stage I/O - so it changes no module.
+constexpr bool kTessLdsBound = true;
 void note_stage_params(int st, const gcn::StageParams& params, bool set_repeated) {
     const std::uint64_t h = fnv1a(&params, sizeof(params), fnv1a(&st, sizeof(st)));
     static std::uint64_t last[2] = {};
@@ -1616,7 +1650,7 @@ bool vb_race_wide_on() { return g_vb_race_level == 3; }
 void vb_race_note_locked(const char* name, std::uint64_t va, std::uint64_t bytes, bool mirrored, std::uint8_t why, std::uint64_t holder) {
     if (!g_vb_race) return;
     static const bool hooked = [] {
-        if (label_landing::on() && g_vb_race_land) label_landing::set_before_land(&vb_race_before_land);
+        if (g_vb_race_land) label_landing::set_before_land(&vb_race_before_land);
         return true;
     }();
     (void)hooked;
@@ -1630,7 +1664,7 @@ void vb_race_note_locked(const char* name, std::uint64_t va, std::uint64_t bytes
     }
     if (watched) {
         std::uint64_t done = 0;
-        if (g.timeline && vkGetSemaphoreCounterValue(g.device, g.timeline, &done) == VK_SUCCESS && done)
+        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) == VK_SUCCESS && done)
             vb_race_retired_locked(done - 1);
     }
     if (!bytes || bytes > (16u << 20) || watched > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return;
@@ -1759,7 +1793,7 @@ void vb_race_retired_locked(std::uint64_t serial) {
             ++g_vb_why_changed[w.why];
             ++g_vb_hands_changed[w.hands & 31];
             if (w.loading) ++g_vb_loading_changed;
-            const bool late = !w.land_checked && label_landing::on() && label_landing::landed() > w.serial;
+            const bool late = !w.land_checked && label_landing::landed() > w.serial;
             if (late) ++g_vb_changed_late;
             if (g_vb_race_log_all && g_vb_changed <= 20000) {
                 // One line a change: what it was, how far behind the GPU ran,
@@ -1840,13 +1874,15 @@ bool gxvk_plan_buffer_is(VkBuffer b) { return (reinterpret_cast<std::uint64_t>(b
 std::atomic<std::uint64_t> g_sf_cb_snapshots{0};
 thread_local char t_draw_origin[160] = "";             // and where it came from
 void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_layer, std::uint32_t layer_count, bool barrier = true);  // below, outside the unnamed namespace
-// Lazy clears (BBHOST_GX_CLEAR_LAZY, with clear tokens): the images whose
-// clear token's clear is not made yet. The next pass that binds such an image
-// whole takes the clear as its load op (begin_pass); what reads or writes the
-// image first otherwise - a draw that binds it without covering it or samples
-// it, a copy, a texture view, a readback, another clear - makes it before going
-// on, as a transfer clear (view_clear_apply_locked); a dispatch, the
-// submission and a dump make every owed clear (view_clears_flush_locked).
+// Lazy clears: the images whose clear token's clear is not made yet. The next
+// pass that binds such an image whole takes the clear as its load op
+// (begin_pass); what reads or writes the image first otherwise - a draw that
+// binds it without covering it or samples it, a copy, a texture view, a
+// readback, another clear - makes it before going on, as a transfer clear
+// (view_clear_apply_locked); a dispatch, the submission and a dump make every
+// owed clear (view_clears_flush_locked). A depth clear of a part of an image is
+// owed too, until the parts are all of it (clear_part_owed_locked,
+// host/clear_parts.h) or are made a pass each.
 std::vector<std::uint64_t> g_view_clear_list;  // bases with a pending view clear (some may be stale), under g.mu
 std::uint64_t g_view_clear_list_gen = 1;       // bumped when entries leave g_view_clear_list (appends keep it), under g.mu
 bool g_in_view_flush = false;
@@ -2109,22 +2145,18 @@ void image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, 
                          1, &b);
 }
 
-// Copies of render targets made by the engine's buffer-copy shader, keyed
-// by the destination memory; sampled like the targets themselves.
-std::map<std::uint64_t, RtImage> g_snapshots;
-// For fills (find_rt_for_fill, render_htile_fill_locked): the largest target
-// or snapshot made, in bytes, so a fill looks only at targets that start
-// within that distance below it; and every address a depth target's HTILE
-// was ever given, so a fill of other memory skips the walk for one. Both only
-// grow: a stale entry costs a walk, never a missed target.
+// The largest target or snapshot made, in bytes: what asks for the targets
+// over a range (rt_overlapping_locked) looks only at those that start within
+// that distance below it. It only grows, which costs steps of that walk, never
+// a missed target.
 std::uint64_t g_max_rt_bytes = 0;
-std::unordered_set<std::uint64_t> g_htile_bases;
 
 void destroy_rt_image(RtImage& r) {
+    cache_rw::Write cw(cache_rw::kTargets);  // (no draw of the pool's reads it meanwhile; a caller that takes it off its map holds one already)
     if (copy_census::on()) copy_census::retire(r.base);
     // A pending copy out of it is made from this image (destroyed once the work in
     // flight has run); one into it is never made (BBHOST_COPY_ELIDE).
-    if (copy_elide_live() && rt_at_locked(r.base) == &r) copy_elide_touch_locked(r.base, copy_elide::kRetire);
+    if (copy_elide_live() && find_render_target(r.base) == &r) copy_elide_touch_locked(r.base, copy_elide::kRetire);
     if (r.view_clear) {
         r.view_clear = r.view_clear_load = false;
         ++g_vc_dropped;
@@ -2193,80 +2225,43 @@ rt_extent::Table g_rt_extents_by_base{false};         // under g.mu: =2's compar
 // answered another size.
 std::uint64_t g_rt_padded_over[2] = {0, 0}, g_rt_learn_differ = 0;
 
-// Fill shaders run before the first draw that creates the image (and again
-// after a size/format recreate). The translated compute writes guest memory
-// the image never reads, so remember the value and apply it when the image
-// appears - a target's (apply_pending_clear) or a texture's made there
-// afterwards (render_pending_fill_for_locked, host/fill_pending.h).
-struct PendingFill {
-    float rgba[4];
-    std::size_t bytes;
-    std::uint64_t gen = 0;        // the generation of the GX texture whose memory began at the fill when it came (0: none)
-    std::uint64_t write_seq = 0;  // and that resource's write sequence then
-};
-std::map<std::uint64_t, PendingFill> g_pending_clears;  // ordered: rt_image scans only overlapping fills
-// Bumped at every insert and erase of g_pending_clears: a target that scanned
-// them at this value has nothing more to take (RtImage::pending_seen).
-std::uint64_t g_pending_gen = 1;
-std::size_t g_pending_clear_max = 0;                     // largest pending fill, bounds that scan
-std::uint64_t g_pending_scans = 0, g_pending_scan_steps = 0;  // apply_pending_clear's scans and the fills they visited (under g.mu)
-// The word GX's depth-stencil clear pass (0x2ab5f50) fills HTILE with: ZMASK
-// 0 (the tile is cleared) and the tile's z range, zmin at bits 4-17 and zmax
-// at 18-31, both floor(depth * 16383) - so the clear depth is in the fill
-// itself, to 14 bits, which is exact for the 0 and 1 the game clears to.
-// DB_DEPTH_CLEAR, which the hardware expands a cleared tile to, is written by
-// the output-merger commit of a later draw (0x2ad2790, bit 2 of its flags) and
-// so lags the fill.
-float htile_word_depth(std::uint32_t word) { return static_cast<float>(word >> 18) / 16383.0f; }
-std::atomic<std::uint64_t> g_htile_fill_register_lag{0};
-// HTILE fills that met no depth target yet, with the clear values captured at
-// the fill (DB_DEPTH_CLEAR, DB_STENCIL_CLEAR).
-struct PendingHtile {
-    std::uint32_t word, stencil_clear;  // the HTILE word (htile_word_depth) and DB_STENCIL_CLEAR at the fill
-};
-std::unordered_map<std::uint64_t, PendingHtile> g_pending_htile;
-std::uint64_t g_pending_htile_gen = 1;  // bumped at every insert and erase of g_pending_htile (under g.mu)
-// The fill's clear values become the target's pending clear; true when one was waiting.
-bool take_pending_htile(std::uint64_t key, RtImage& r) {
-    // The keys that missed since the map last changed: every bound target of
-    // every draw asks again for the same few (its HTILE, its base, the draw's
-    // HTILE) while a fill that met no target stays waiting - a hash lookup
-    // each, 0.7% of the command processor at Mensis.
-    static std::uint64_t miss_key[4] = {}, miss_gen = 0;
-    static unsigned miss_next = 0;
-    if (miss_gen != g_pending_htile_gen) {
-        miss_gen = g_pending_htile_gen;
-        for (std::uint64_t& k : miss_key) k = ~0ull;
-    } else {
-        for (const std::uint64_t k : miss_key) {
-            if (k == key) return false;
-        }
-    }
-    const auto it = g_pending_htile.find(key);
-    if (it == g_pending_htile.end()) {
-        miss_key[miss_next++ & 3] = key;
-        return false;
-    }
-    r.htile_clear_pending = true;
-    if (copy_census::on()) copy_census::touch(r.base, copy_census::kTouchClear, "HTILE fill");
-    const float depth = htile_word_depth(it->second.word);
-    std::memcpy(&r.htile_clear_depth, &depth, 4);
-    r.htile_clear_stencil = it->second.stencil_clear;
-    g_pending_htile.erase(it);
-    ++g_pending_htile_gen;
-    return true;
-}
-std::atomic<std::uint64_t> g_fill_pending{0}, g_fill_applied{0};
+// Clear tokens whose view has no image yet, kept with the resource they clear
+// (host/kept_clears.h) until something uses it (kept_clears_make_locked).
+kept_clears::Table<GpuClearView> g_kept;  // under g.mu
+struct KeptCounts {
+    std::uint64_t kept = 0, resources = 0;          // clears kept; the first ones a resource had at a place
+    std::uint64_t covered = 0;                      // by a later clear
+    std::uint64_t ran[kKeptUses] = {};              // at the resource's first use, by what it was
+    std::uint64_t images[kKeptUses] = {};           // and the images that made
+    std::uint64_t copied_over = 0, gone = 0;        // by a copy over the whole image; with their resource
+    std::uint64_t own_image = 0;                    // handed to the texture's own image (kept_clears_for_own_image_locked)
+    std::uint64_t no_image = 0;                     // no image could be made for them, or of a depth view and stored over
+} g_kept_n;  // under g.mu
 
 // Bumped whenever what rt_image() would answer for the same registers can
 // change: a target or snapshot made, dropped or replaced, or an unpadded
 // extent learned. target_image() reuses its last answer until then.
 std::atomic<std::uint64_t> g_rt_gen{1};  // (atomic: stage 4b.1b's pool reads it)
-// Stage 4b.1b: moved only where a target is let go or overwritten (g_rts'
-// erases, under cache_rw's exclusive lock) - a pool thread's published target
-// pointers stand while it has not moved, as the same objects (a target's
-// format and size are its object's for life).
+// Stage 4b.1b: moved where a target is let go, made or overwritten: the next
+// run publishes its targets for the pool anew (publish_run_targets_locked). A
+// commit made by an older publication needs no word of it: the targets it
+// names lie in the graveyard for longer than a publication may be used
+// (rt_bury_locked), and its splice asks that the run's targets are these very
+// objects (a target's format and size are its object's for life).
 std::atomic<std::uint64_t> g_rt_erase_gen{1};
+
+// A target or snapshot out of the map, the next one's place returned, its
+// object to the graveyard. Its images are let go before, while it is the
+// map's still (destroy_rt_image makes a copy pending out of it), and both
+// under one cache_rw::Write(kTargets): the pool's draws look the map up.
+std::map<std::uint64_t, RtImage>::iterator rt_unlink_locked(std::map<std::uint64_t, RtImage>::iterator it) {
+    const auto next = std::next(it);
+    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);
+    rt_bury_locked(it);
+    return next;
+}
+// What an image of the map is, for the log.
+const char* rt_kind(const RtImage& r) { return r.snapshot ? "snapshot" : r.depth ? "depth target" : "colour target"; }
 
 // Milliseconds of a monotonic clock, for ages of a second and more (the
 // reuse retire's idle times, the once-a-second sweeps). On Linux the kernel's
@@ -2285,7 +2280,7 @@ std::uint64_t steady_ms() {
 }
 std::uint64_t g_rt_writes = 0;  // under g.mu: RtImage::last_write
 std::uint64_t g_rt_writes_before_draw = 0;  // under g.mu: g_rt_writes as the last in-order draw began its target lookups
-// A draw, a fill or a copy wrote the target (the reuse retire's age and order).
+// A draw, a clear or a copy wrote the target (the reuse retire's age and order).
 // The time is read again once a flip and every 64 writes: every target of
 // every draw comes here, and the clock was 2.3% of the command processor in
 // Kyo's hall at 360p, for a retire that counts idle time in seconds.
@@ -2438,26 +2433,45 @@ const bool g_rt_draw_gen = [] {
     return !(e && e[0] == '0');
 }();
 // Under g.mu: targets found already that generation's; taken from no
-// generation, a dead resource's, another live resource's; images made for a
-// generation, of them ones the registry would have given another; target
-// lookups with no generation, by what asked: [0] a native draw whose view
-// was not seen made, [1] YEBIS's draws, [2] Scaleform's, [3] packet draws,
-// [4] a clear token whose view was not seen made.
-std::uint64_t g_draw_gen_same = 0, g_draw_gen_taken[3] = {}, g_draw_gen_made = 0, g_draw_gen_made_other = 0, g_draw_gen_none[5] = {};
+// generation, a dead resource's, one's whose end is still on its way here (the
+// registry has the new resource at the memory already; the renderer walks the
+// old one's end with the submission that carries it), another live resource's;
+// images made for a generation, of them ones the registry would have given
+// another; target lookups with no generation, by what asked: [0] a native draw
+// whose view was not seen made, [1] YEBIS's draws, [2] Scaleform's and the
+// wrapper's own, [3] packet draws, [4] a clear token whose view was not seen
+// made; and the display's own buffers, which are no resource of the game's and
+// have none.
+std::uint64_t g_draw_gen_same = 0, g_draw_gen_taken[4] = {}, g_draw_gen_made = 0, g_draw_gen_made_other = 0, g_draw_gen_none[5] = {};
+std::uint64_t g_draw_gen_display = 0;
+void count_no_generation(int asker, std::uint64_t base) {
+    if (hle_video_is_display_buffer(base)) {
+        ++g_draw_gen_display;
+        return;
+    }
+    ++g_draw_gen_none[asker];
+    static const char* const kAsker[kAskers] = {"a native draw", "a draw of YEBIS's", "a draw of Scaleform's or the wrapper's", "a packet draw", "a clear"};
+    static int logs = 0;  // under g.mu
+    if (logs++ < 12) {
+        host_log("render: %s names no resource for its target 0x%llx: found by its address (flip %llu)", kAsker[asker],
+                 static_cast<unsigned long long>(base), static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+}
 void rt_take_generation(RtImage& r, std::uint32_t gen) {
     if (!gen) return;
     if (static_cast<std::uint32_t>(r.gx_gen) == gen) {
         ++g_draw_gen_same;
         return;
     }
-    const int why = !r.gx_gen ? 0 : r.dead_ms ? 1 : 2;
+    const int why = !r.gx_gen ? 0 : r.dead_ms ? 1 : static_cast<std::uint32_t>(rt_resource_gen(r.base, 1)) == gen ? 2 : 3;
     ++g_draw_gen_taken[why];
-    static int logs = 0;
-    if (logs++ < 12) {
-        host_log("render: %s target 0x%llx %ux%u format %d drawn as generation %u's, %s%llu", r.depth ? "depth" : "colour",
-                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), gen,
-                 why == 0 ? "no resource's before" : why == 1 ? "a dead resource's before: generation " : "another live resource's before: generation ",
-                 static_cast<unsigned long long>(why ? r.gx_gen : 0));
+    static int logs[4] = {};
+    static const char* const kBefore[4] = {"no resource's before", "a dead resource's before", "before one's whose end is on its way",
+                                           "another live resource's before"};
+    if (logs[why]++ < 8) {
+        host_log("render: %s target 0x%llx %ux%u format %d drawn as generation %u's, %s: generation %llu (flip %llu)", r.depth ? "depth" : "colour",
+                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), gen, kBefore[why],
+                 static_cast<unsigned long long>(r.gx_gen), static_cast<unsigned long long>(hle_video_flip_count()));
     }
     if (!g_rt_draw_gen) return;
     r.gx_gen = gen;
@@ -2475,18 +2489,18 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     if (copy_elide_live()) {
         if (t_elide_lookup) {
             // An attachment of an in-order draw: noted for its decision (copy_elide_bound_locked) while the lookup keeps
-            // the target; one it replaces (another shape) or makes over a snapshot has the copy made first, as below.
+            // the target; one it replaces (another shape) or makes of a copy's snapshot has the copy made first, as below.
             if (g_elide_mutant != 1) {
-                const auto it = g_rts.find(base);
-                const RtImage* r = it != g_rts.end() ? &it->second : nullptr;
-                if (r && r->format == format && r->width == width && r->height == height && r->layers >= layers && r->depth == depth) {
+                const RtImage* r = find_render_target(base);
+                if (r && !r->snapshot && r->format == format && r->width == width && r->height == height && r->layers >= layers &&
+                    r->depth == depth) {
                     copy_elide_bound_locked(base);
                 } else {
                     copy_elide_touch_locked(base, copy_elide::kWrite);
                 }
             }
         } else if (copy_elide_hides(base) || g_elide.is_src(base)) {
-            const RtImage* r = rt_at_locked(base);
+            const RtImage* r = find_render_target(base);
             if (!r || r->format != format || r->width != width || r->height != height || r->layers < layers || r->depth != depth) {
                 static int logs = 0;  // under g.mu
                 if (logs < 16) {
@@ -2501,72 +2515,10 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
             }
         }
     }
-    // An image this one replaces whose last write was a fill (RtImage::
-    // fill_last): the new image starts with that fill if it covers it. The
-    // blood layers' small targets move between sizes as well as between sRGB
-    // and UNORM; the game clears one and draws it in its new shape, and the
-    // clear went to the old image - a huntsman came out metallic again
-    // (2026-09-29, flip 2497) after the same-shape case was fixed.
-    // BBHOST_RT_REFILL=0: as before, the new image starts as the image heap left it.
-    static const bool refill_on = [] {
-        const char* e = std::getenv("BBHOST_RT_REFILL");
-        return !(e && e[0] == '0');
-    }();
-    RtImage refill;  // only its fill_* fields
-    auto take_fill = [&](const RtImage& old) {
-        if (!refill_on || depth || old.depth || !old.fill_last) return;
-        refill.fill_last = true;
-        std::memcpy(refill.fill_rgba, old.fill_rgba, sizeof(refill.fill_rgba));
-        refill.fill_va = old.fill_va;
-        refill.fill_bytes = old.fill_bytes;
-    };
-    if (auto st = g_snapshots.find(base); st != g_snapshots.end()) {
-        RtImage& snap = st->second;
-        if (!depth && layers == 1 && snap.initialised && snap.format == format && snap.width == width && snap.height == height) {
-            // Copy dispatch wrote this address before any draw created a
-            // colour target here (the blur ping-pong dest). Keep those
-            // pixels: destroying the snapshot and allocating a new image
-            // left 0x1508e0000 black while 0x16ab40000 held the clinic.
-            if (auto it = g_rts.find(base); it != g_rts.end()) {
-                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-                destroy_rt_image(it->second);
-                rt_bury_locked(it);
-                ++g_rt_gen;
-                bump_view_epoch();
-            }
-            RtImage promoted = std::move(snap);
-            g_snapshots.erase(st);
-            ++g_rt_gen;
-            bump_view_epoch();
-            if (g_pending_clears.erase(base)) ++g_pending_gen;
-            tex_event(base, static_cast<std::uint64_t>(width) * height * 4, "render target 0x%llx %ux%u format %d: promoted from a snapshot",
-                      static_cast<unsigned long long>(base), width, height, format);
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 16) {
-                host_log("render: promoted snapshot 0x%llx to colour target %ux%u format %d",
-                         static_cast<unsigned long long>(base), width, height, format);
-            }
-            ++g_rt_gen;
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-            if (const auto old = g_rts.find(base); old != g_rts.end()) rt_bury_locked(old);  // (a new object, never one in place)
-            RtImage& kept = g_rts.emplace(base, std::move(promoted)).first->second;
-            g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(kept));
-            rt_written(kept);
-            rt_take_generation(kept, gen);
-            return &kept;
-        }
-        g.rt_replacements.fetch_add(1);
-        take_fill(st->second);
-        destroy_rt_image(st->second);
-        g_snapshots.erase(st);
-        ++g_rt_gen;
-        bump_view_epoch();
-    }
     RtImage grown_from;  // a layered target that needs more layers; its layers are copied into the new image
     bool grow = false;
     bool carry = false;  // the same memory in another format of its texel size: grown_from's pixels carried over
+    kept_clears_make_locked(base, gen, kKeptDraw);  // the clears its resource had before any image: they make it
     auto it = g_rts.find(base);
     if (it != g_rts.end()) {
         RtImage& r = it->second;
@@ -2574,8 +2526,27 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         // faces are drawn one slice at a time), so fewer slices than the image
         // has is the same target.
         if (r.format == format && r.width == width && r.height == height && r.layers >= layers) {
+            if (r.snapshot) {
+                // A copy wrote this address before any draw bound a target
+                // here (the blur ping-pong's destination): its image is the
+                // target's from now on, pixels and all. What was looked up
+                // among the drawn targets alone is looked up again.
+                {
+                    cache_rw::Write rts_cw(cache_rw::kTargets);  // the pool's draws read it
+                    r.snapshot = false;
+                }
+                ++g_rt_gen;
+                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+                bump_view_epoch();
+                tex_event(base, static_cast<std::uint64_t>(width) * height * 4, "render target 0x%llx %ux%u format %d: a copy's snapshot until now",
+                          static_cast<unsigned long long>(base), width, height, format);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1) < 16) {
+                    host_log("render: a copy's snapshot 0x%llx is a colour target from now on, %ux%u format %d",
+                             static_cast<unsigned long long>(base), width, height, format);
+                }
+            }
             if (!r.slice_bytes) r.slice_bytes = slice_bytes;
-            apply_pending_clear(r);
             rt_written(r);
             rt_take_generation(r, gen);
             return &r;
@@ -2622,12 +2593,10 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
                          static_cast<unsigned long long>(base), r.format, r.width, r.height, r.layers, format, width, height, layers);
             }
             g_rt_lost.fetch_add(1, std::memory_order_relaxed);
-            take_fill(r);
-            destroy_rt_image(r);
         }
         cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-        rt_bury_locked(it);
+        if (!grow && !carry) destroy_rt_image(r);
+        rt_unlink_locked(it);
         ++g_rt_gen;
         bump_view_epoch();
     }
@@ -2715,8 +2684,8 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     }
     ++g_rt_gen;
     cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_bury_locked(old);  // (a new object, never one in place)
+    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_unlink_locked(old);  // (a new object, never one in place)
     RtImage& created = g_rts.emplace(base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(created));
     rt_written(created);
@@ -2743,35 +2712,15 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     }
     bump_view_epoch();
     if (grow) {
-        created.htile = grown_from.htile;
-        created.htile_clear_pending = grown_from.htile_clear_pending;
-        created.htile_clear_depth = grown_from.htile_clear_depth;
-        created.htile_clear_stencil = grown_from.htile_clear_stencil;
         if (grown_from.initialised) copy_layers_locked(grown_from, created);
-        if (grown_from.fill_last) note_fill_last(created, grown_from.fill_va, grown_from.fill_bytes, grown_from.fill_rgba);
         destroy_rt_image(grown_from);
     } else if (carry) {
         copy_layers_locked(grown_from, created);
-        if (grown_from.fill_last) note_fill_last(created, grown_from.fill_va, grown_from.fill_bytes, grown_from.fill_rgba);
         destroy_rt_image(grown_from);
     } else if (!depth && textures_carry_into_target_locked(base, width, height, format_bytes_per_pixel(format), created.image)) {
         // A shader stored a texture of its size here first (a compute clear
         // before the first draw): the target starts with it.
         created.initialised = true;
-    } else if (refill.fill_last && refill.fill_va <= base && refill.fill_va + refill.fill_bytes >= base + rt_size_bytes(created)) {
-        // The old image took the game's clear of this memory and nothing
-        // drew since: the clear was meant for this one.
-        clear_image_locked(created, refill.fill_rgba, 0, ~0u);
-        note_fill_last(created, refill.fill_va, refill.fill_bytes, refill.fill_rgba);
-        g_rt_refilled.fetch_add(1, std::memory_order_relaxed);
-        tex_event(base, rt_size_bytes(created), "render target 0x%llx %ux%u format %d starts with the fill its old image took (%g %g %g %g)",
-                  static_cast<unsigned long long>(base), width, height, static_cast<int>(format), refill.fill_rgba[0], refill.fill_rgba[1],
-                  refill.fill_rgba[2], refill.fill_rgba[3]);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 16) {
-            host_log("render: target 0x%llx %ux%u format %d re-created after a fill its old image took; it starts with that fill",
-                     static_cast<unsigned long long>(base), width, height, static_cast<int>(format));
-        }
     } else if (!depth) {
         // Nothing gave the new colour target its pixels: it starts cleared to
         // zero rather than as whatever the image heap held. In the Hunter's
@@ -2800,15 +2749,14 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
             g_rt_zeroed.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    apply_pending_clear(created);
     return &created;
 }
 
 // rt_image() with the unpadded extents, as a draw asks for a target: the
 // previous answer for this slot (colour 0-7, depth 8) while the registers
 // and g_rt_gen are the same. Two hash lookups and an rt_image() per target
-// per draw were ~7% of the command processor. A hit still applies what
-// rt_image() applies on every use: the pending clears.
+// per draw were ~7% of the command processor. A hit still does what rt_image()
+// does on every use (target_hit).
 // A GX target's real extent from its view's texture
 // (GpuDrawInputs::color_extent) instead of guessing it from the scissor
 // (learned_extent_locked). BBHOST_GX_VIEW_EXTENTS=0 guesses as before; =2
@@ -2822,13 +2770,13 @@ std::uint64_t g_extent_from_gx = 0;  // under g.mu: extents for view-less draws 
 std::uint64_t g_extent_disagree_yebis = 0;  // under g.mu: =2's disagreements where the texture was YEBIS's
 bool g_target_memo_hit = false;  // whether target_image's last answer came from its slot's memo (stage 2's census)
 
-// What a target's lookup applies whenever it answers from its memo: the
-// pending clears and the write stamp. Also for a draw that takes the answers
-// of the draw before it in its run (BBHOST_RUN_BATCH, draw_impl).
+// What a target's lookup does whenever it answers from its memo: the write
+// stamp, and what a binding tells the copies left unmade. Also for a draw that
+// takes the answers of the draw before it in its run (BBHOST_RUN_BATCH,
+// draw_impl).
 void target_hit(RtImage& rt, std::uint32_t res_gen) {
     if (t_elide_lookup && copy_elide_live() && g_elide_mutant != 1) copy_elide_bound_locked(rt.base);  // bound as an attachment (rt_image)
     if (res_gen) ++g_draw_gen_same;
-    apply_pending_clear(rt);
     rt_written(rt);
     g_target_memo_hit = true;
 }
@@ -3246,7 +3194,6 @@ FetchById g_fetch_by_id[kById];
 std::uint64_t g_by_id_hits = 0, g_by_id_misses = 0, g_by_id_disagree = 0, g_by_id_none = 0, g_by_id_unseen = 0;  // under g.mu
 
 CachedProgram* program_for_impl(std::uint32_t id, std::uint64_t va);
-// Stage 4b.1a's compare (BBHOST_GXVK_LISTS=2): the command processor's answer noted for the pool's.
 CachedProgram* program_for(std::uint32_t id, std::uint64_t va) {
     if (list_draw()) [[unlikely]] {  // stage 4b.1b: by address, through the reader path (out of line)
         return [id, va]() __attribute__((noinline)) {
@@ -3269,9 +3216,7 @@ CachedProgram* program_for(std::uint32_t id, std::uint64_t va) {
             return const_cast<CachedProgram*>(found);
         }();
     }
-    CachedProgram* const cp = program_for_impl(id, va);
-    gxvk_lists::cp_note(gxvk_lists::kLookProgram, va, cp ? cp->hash : 0);
-    return cp;
+    return program_for_impl(id, va);
 }
 CachedProgram* program_for_impl(std::uint32_t id, std::uint64_t va) {
     if (!id || !g_program_ids) return program_at(va);
@@ -3302,9 +3247,7 @@ FetchById* fetch_for(std::uint32_t id, std::uint64_t va, const FetchProgram*& ou
         if (!out) run_part_stop(kRunStopProgram);
         return nullptr;
     }
-    FetchById* const e = fetch_for_impl(id, va, out);
-    gxvk_lists::cp_note(gxvk_lists::kLookFetch, va, out ? out->hash : 0);  // stage 4b.1a's compare
-    return e;
+    return fetch_for_impl(id, va, out);
 }
 FetchById* fetch_for_impl(std::uint32_t id, std::uint64_t va, const FetchProgram*& out) {
     if (!id || !g_program_ids) {
@@ -3420,9 +3363,15 @@ std::uint64_t module_spirv_hash(VkShaderModule m) {
     const auto it = g_module_spirv.find(m);
     return it == g_module_spirv.end() ? 0 : it->second;
 }
+bool vs_capture_apart();
+std::atomic<std::uint64_t> g_capture_off{0}, g_capture_kept{0};  // vertex stages handed over without their store, and with it
 bool make_module(const std::vector<std::uint32_t>& spirv, VkShaderModule& out) {
-    std::vector<std::uint32_t> own;
-    const std::vector<std::uint32_t>& words = driver_words(spirv, own, false);
+    std::vector<std::uint32_t> own, plain;
+    const std::vector<std::uint32_t>& contracted = driver_words(spirv, own, false);
+    // A vertex stage without the store of the characters' capture, but for that of a pipeline made for its draws.
+    const bool off = vs_capture_apart() && vertex_capture::off(contracted, plain);
+    const std::vector<std::uint32_t>& words = off ? plain : contracted;
+    if (off) g_capture_off.fetch_add(1, std::memory_order_relaxed);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = words.size() * 4;
     smci.pCode = words.data();
@@ -3481,13 +3430,13 @@ bool decomp_selects(const std::string& ps_name) {
 // typed lifts (gcn/lift.h TessLift), as a mask - 1 the domain shader (the
 // evaluation stage), 2 the LS (the vertex stage, on Vulkan vertex input), 4
 // the hull shader (the control stage) of the particles' patches, whose
-// control point is carried as attributes; 8 the game's own hull draws (the
-// Forbidden Woods' meshes) as native pipelines, all three stages lifted and
-// the game's patch list drawn as it is, instead of the LS pass, the LDS ring
-// and its windows. The default 15 is all of it; 0 keeps every tessellation
-// stage translated (an A/B switch). Each stage still needs BBHOST_DECOMP to
-// select its program.
-constexpr unsigned kLiftTessDomain = 1, kLiftTessLs = 2, kLiftTessHull = 4, kLiftTessNative = 8;
+// control point is carried as attributes. (8, the game's own hull draws - the
+// Forbidden Woods' meshes - as native pipelines, all three stages lifted and
+// the game's patch list drawn as it is, is always on: the LS pass is gone.)
+// The default 15 is all of it; 0 keeps the particles' tessellation stages
+// translated (an A/B switch). Each stage still needs BBHOST_DECOMP to select
+// its program.
+constexpr unsigned kLiftTessDomain = 1, kLiftTessLs = 2, kLiftTessHull = 4;
 const unsigned g_lift_tess = [] {
     const char* e = std::getenv("BBHOST_LIFT_TESS");
     return e && *e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) & 15u : 15u;
@@ -3501,12 +3450,16 @@ int draw_ps_kind(const GfxPipeline& p) {
     return p.lean ? kDrawPsTranslated : kDrawPsFallback;
 }
 // Typed-load V#s (BufferBinding::indexed) whose DST_SEL is not X Y Z W: how
-// many bindings, and the first selects seen with their paths. Under g.mu.
-std::uint64_t g_typed_selects = 0;
-std::map<std::uint32_t, std::string> g_typed_select_seen;
+// many bindings, and the first selects seen with their paths.
+std::atomic<std::uint64_t> g_typed_selects{0};
+std::mutex g_typed_select_mu;
+std::map<std::uint32_t, std::string> g_typed_select_seen;  // under g_typed_select_mu
 void note_typed_select(std::uint32_t w3, const gcn::ResourcePath& path) {
-    ++g_typed_selects;
-    if (g_typed_select_seen.size() < 16) g_typed_select_seen.emplace(w3 & 0xfff, path.str());
+    bump(g_typed_selects);
+    static SeenOnce<64, 16> seen;
+    if (!seen.first(w3 & 0xfff)) return;
+    std::lock_guard<std::mutex> lk(g_typed_select_mu);
+    g_typed_select_seen.emplace(w3 & 0xfff, path.str());
 }
 
 // The draws whose vertex shader the lifter does not take (kDrawVsOther), by
@@ -3532,14 +3485,10 @@ struct DrawState {
     std::uint64_t vs_va = 0, ps_va = 0, fetch_va = 0;
     std::uint32_t vs_rsrc1 = 0, vs_rsrc2 = 0, ps_rsrc1 = 0, ps_rsrc2 = 0;
     std::uint32_t prim = 0;
-    // A tessellated draw's second pass (draw_tessellated): the vertex shader is
-    // the domain shader, each patch a domain_level x domain_level grid of quads.
-    std::uint32_t domain_level = 0;
-    // The same patches through the host's own tessellator instead -
-    // a patch list, a generated vertex and control stage, and the domain
-    // shader as the evaluation stage. The factors are the hull shader's, read
-    // out of it; the level above is then only what the emulated path would
-    // have drawn, and is not used.
+    // A tessellated draw's patches through the host's own tessellator - a
+    // patch list, a generated vertex and control stage, and the domain shader
+    // as the evaluation stage. The factors are the hull shader's, read out of
+    // it.
     bool tess_hw = false;
     std::uint32_t tess_control_points = 1;
     float tess_outer[4] = {1, 1, 1, 1}, tess_inner[2] = {1, 1};
@@ -3556,8 +3505,7 @@ struct DrawState {
     // The game's own hull shader as the control stage (TessDraw::hull): the
     // Forbidden Woods' meshes, triangle patches of three control points with
     // factors the hull works out. Its user data rides in the vertex-formats
-    // slot as the LS's does above (the two never meet: this path keeps the LS
-    // in its compute pass).
+    // slot as the LS's does above.
     bool tess_hull = false;
     std::uint64_t hs_va = 0;
     std::uint32_t hs_rsrc1 = 0, hs_rsrc2 = 0, tess_window = 0;
@@ -3607,9 +3555,9 @@ struct DrawState {
     float vport[6] = {};
     VkRect2D scissor{};
     std::uint32_t render_control = 0, depth_clear = 0, stencil_clear = 0;
-    // The draw's blend, depth-stencil and rasterizer state as
-    // the game described them (engine/gx_state.h), when its GX objects had
-    // ids. Set, they - not the registers above - make the pipeline.
+    // The draw's blend, depth-stencil and rasterizer state as the game
+    // described them (engine/gx_state.h), from its GX objects' ids: what makes
+    // the pipeline's state (draw_impl draws no draw without the three).
     const GxBlendDesc* gx_blend = nullptr;
     const GxDepthStencilDesc* gx_depth = nullptr;
     const GxRasterDesc* gx_raster = nullptr;
@@ -3655,25 +3603,18 @@ constexpr std::uint64_t kHlslOverrideSalt = 0x0ed17edc0de5a17ull;
 std::uint64_t salted_key(std::uint64_t key, std::uint64_t salt) { return salt ? fnv1a(&salt, sizeof(salt), key ^ kHlslOverrideSalt) : key; }
 
 // BBHOST_CLIP_CONTROL (host/clip_control.h), on unless 0: PA_CL_CLIP_CNTL's
-// CLIP_DISABLE, ZCLIP_NEAR_DISABLE and ZCLIP_FAR_DISABLE as depth clamp on the
-// register path and DX_RASTERIZATION_KILL as rasterizer discard on both; 0
-// keeps depth clamp from CLIP_DISABLE alone and rasterizes every draw.
+// DX_RASTERIZATION_KILL as rasterizer discard (and the z bits as depth clamp
+// in the descriptions made from register words); 0 rasterizes every draw.
 const bool g_clip_control = clip_control_on();
-// The draws the decode touches, for the exit report. On the register path (no
-// GX rasterizer description): those with CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
-// ZCLIP_FAR_DISABLE, those whose depth clamp the decode changes (a z bit
-// without CLIP_DISABLE), and those with GL's clip space (DX_CLIP_SPACE_DEF
-// clear) or user clip planes (UCP_ENA_0-5), which nothing reads. Described:
-// those with depth clip off (depth clamp) and those in GL's clip space. On
-// both paths: those with DX_RASTERIZATION_KILL. The first pipelines of the
-// changed, the killed and the GL ones by name. A draw with none of these
-// counts nothing.
+// The draws the decode touches, for the exit report: those with depth clip
+// off (depth clamp), those in GL's clip space and those with
+// DX_RASTERIZATION_KILL, the first pipelines of the killed and the GL ones by
+// name. A draw with none of these counts nothing.
 struct ClipCensus {
-    std::atomic<std::uint64_t> clip_disable{0}, near_off{0}, far_off{0}, clamp_changed{0}, gl_space{0}, ucp{0}, kill{0}, gx_kill{0};
-    std::atomic<std::uint64_t> gx_clamp{0}, gx_gl{0};
+    std::atomic<std::uint64_t> gx_kill{0}, gx_clamp{0}, gx_gl{0};
     std::atomic<bool> names_full{false};
     std::mutex mu;
-    std::set<std::string> clamp_names, kill_names, gl_names;  // under mu
+    std::set<std::string> kill_names, gl_names;  // under mu
 } g_clip_census;
 void clip_control_census(const DrawState& s, const std::string& name) {
     const std::uint32_t c = s.clip_cntl;
@@ -3681,62 +3622,35 @@ void clip_control_census(const DrawState& s, const std::string& name) {
         if (g_clip_census.names_full.load(std::memory_order_relaxed)) return;
         std::lock_guard<std::mutex> lk(g_clip_census.mu);
         if (names.size() < 12) names.insert(name);
-        if (g_clip_census.clamp_names.size() >= 12 && g_clip_census.kill_names.size() >= 12 && g_clip_census.gl_names.size() >= 12)
-            g_clip_census.names_full = true;
+        if (g_clip_census.kill_names.size() >= 12 && g_clip_census.gl_names.size() >= 12) g_clip_census.names_full = true;
     };
-    if (s.gx_raster && s.gx_depth) {
-        if (c & kDxRasterizationKill) {
-            g_clip_census.gx_kill.fetch_add(1, std::memory_order_relaxed);
-            note(g_clip_census.kill_names);
-        }
-        if (!s.gx_raster->depth_clip) g_clip_census.gx_clamp.fetch_add(1, std::memory_order_relaxed);
-        if (s.gx_raster->gl_clip_space) {
-            g_clip_census.gx_gl.fetch_add(1, std::memory_order_relaxed);
-            note(g_clip_census.gl_names);
-        }
-        return;
-    }
-    if (!(c & (kClipDisable | kZclipNearDisable | kZclipFarDisable | kDxRasterizationKill | 0x3fu)) && (c & kDxClipSpaceDef)) return;
-    if (c & kClipDisable) g_clip_census.clip_disable.fetch_add(1, std::memory_order_relaxed);
-    if (c & kZclipNearDisable) g_clip_census.near_off.fetch_add(1, std::memory_order_relaxed);
-    if (c & kZclipFarDisable) g_clip_census.far_off.fetch_add(1, std::memory_order_relaxed);
-    if (!(c & kDxClipSpaceDef)) {
-        g_clip_census.gl_space.fetch_add(1, std::memory_order_relaxed);
-        note(g_clip_census.gl_names);
-    }
-    if (c & 0x3fu) g_clip_census.ucp.fetch_add(1, std::memory_order_relaxed);
+    if (!s.gx_raster) return;
     if (c & kDxRasterizationKill) {
-        g_clip_census.kill.fetch_add(1, std::memory_order_relaxed);
+        g_clip_census.gx_kill.fetch_add(1, std::memory_order_relaxed);
         note(g_clip_census.kill_names);
     }
-    if ((c & (kZclipNearDisable | kZclipFarDisable)) && !(c & kClipDisable)) {
-        g_clip_census.clamp_changed.fetch_add(1, std::memory_order_relaxed);
-        note(g_clip_census.clamp_names);
+    if (!s.gx_raster->depth_clip) g_clip_census.gx_clamp.fetch_add(1, std::memory_order_relaxed);
+    if (s.gx_raster->gl_clip_space) {
+        g_clip_census.gx_gl.fetch_add(1, std::memory_order_relaxed);
+        note(g_clip_census.gl_names);
     }
 }
 std::string clip_control_report() {
     const ClipCensus& c = g_clip_census;
     const auto n = [](const std::atomic<std::uint64_t>& v) { return static_cast<unsigned long long>(v.load()); };
-    if (!n(c.clip_disable) && !n(c.near_off) && !n(c.far_off) && !n(c.gl_space) && !n(c.ucp) && !n(c.kill) && !n(c.gx_kill) &&
-        !n(c.gx_clamp) && !n(c.gx_gl))
-        return {};
-    std::string clamp, kill, gl;
+    if (!n(c.gx_kill) && !n(c.gx_clamp) && !n(c.gx_gl)) return {};
+    std::string kill, gl;
     {
         std::lock_guard<std::mutex> lk(g_clip_census.mu);
-        for (const std::string& name : g_clip_census.clamp_names) clamp += " " + name;
         for (const std::string& name : g_clip_census.kill_names) kill += " " + name;
         for (const std::string& name : g_clip_census.gl_names) gl += " " + name;
     }
     char buf[2048];
     std::snprintf(buf, sizeof(buf),
-                  "clip control (PA_CL_CLIP_CNTL; BBHOST_CLIP_CONTROL %s): register-path draws with CLIP_DISABLE %llu, ZCLIP_NEAR_DISABLE %llu, "
-                  "ZCLIP_FAR_DISABLE %llu, DX_RASTERIZATION_KILL %llu, GL clip space %llu (%s), user clip planes %llu (not read); depth clamp "
-                  "changed by the z bits %llu; described draws with depth clip off %llu, in GL's clip space %llu, with "
-                  "DX_RASTERIZATION_KILL %llu. Clamp changed for:%s; killed:%s; GL clip space:%s",
-                  g_clip_control ? "on" : "off", n(c.clip_disable), n(c.near_off), n(c.far_off), n(c.kill), n(c.gl_space),
-                  g.has_depth_clip_control ? "clipped at -w" : "clipped at 0, as D3D's", n(c.ucp), n(c.clamp_changed), n(c.gx_clamp),
-                  n(c.gx_gl), n(c.gx_kill), clamp.empty() ? " none" : clamp.c_str(), kill.empty() ? " none" : kill.c_str(),
-                  gl.empty() ? " none" : gl.c_str());
+                  "clip control (PA_CL_CLIP_CNTL; BBHOST_CLIP_CONTROL %s): draws with depth clip off %llu, in GL's clip space %llu (%s), "
+                  "with DX_RASTERIZATION_KILL %llu. Killed:%s; GL clip space:%s",
+                  g_clip_control ? "on" : "off", n(c.gx_clamp), n(c.gx_gl), g.has_depth_clip_control ? "clipped at -w" : "clipped at 0, as D3D's",
+                  n(c.gx_kill), kill.empty() ? " none" : kill.c_str(), gl.empty() ? " none" : gl.c_str());
     return buf;
 }
 
@@ -3752,7 +3666,7 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
         std::uint64_t hs_va;
         std::uint32_t hs_rsrc1, hs_rsrc2, tess_window, tess_shape;
         std::uint32_t tess_constants[12], tess_cb[2];
-        // The state objects' ids, or the registers they stand for.
+        // The state descriptions' ids (and DX_RASTERIZATION_KILL's bit).
         std::uint32_t state[12];
         std::uint32_t color_mask[8];
         std::uint32_t formats[9];
@@ -3764,7 +3678,7 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
     k.fetch = fetch_hash;
     k.ps = ps_hash;
     k.prim = s.prim;
-    k.domain_level = s.domain_level;
+    k.domain_level = 0;  // (the grid domain's, gone: the key's layout kept)
     k.tess_hw = s.tess_hw;
     k.tess_control_points = s.tess_control_points;
     std::memcpy(k.tess_outer, s.tess_outer, sizeof(k.tess_outer));
@@ -3802,17 +3716,9 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
         k.tess_window = s.gs_max_vertices;
         k.tess_shape = s.gs_out_prim | s.gs_vertex_dwords << 8 | s.gs_es_dwords << 16;
     }
-    if (s.gx_blend) {
-        std::memcpy(k.state, s.gx_ids, sizeof(s.gx_ids));  // the state objects stand for the registers they were encoded into
-        // ...except DX_RASTERIZATION_KILL, which fixed_raster_depth reads from the register on both paths (0 where clear: the key as before).
-        if (g_clip_control) k.state[11] = s.clip_cntl & kDxRasterizationKill;
-    } else {
-        k.state[0] = s.depth_control;
-        k.state[1] = s.stencil_control;
-        std::memcpy(k.state + 2, s.blend, sizeof(s.blend));
-        k.state[10] = s.su_sc_mode;
-        k.state[11] = s.clip_cntl;
-    }
+    std::memcpy(k.state, s.gx_ids, sizeof(s.gx_ids));  // the state objects stand for the registers they were encoded into
+    // ...except DX_RASTERIZATION_KILL, which fixed_raster_depth reads from the register (0 where clear: the key as before).
+    if (g_clip_control) k.state[11] = s.clip_cntl & kDxRasterizationKill;
     std::memcpy(k.color_mask, s.color_mask, sizeof(k.color_mask));
     for (int t = 0; t < 8; ++t) k.formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
     k.formats[8] = s.depth ? static_cast<std::uint32_t>(s.depth->format) : 0u;
@@ -3837,6 +3743,8 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
 std::unordered_map<std::uint64_t, gcn::TranslateResult> g_paths_cache;  // never erased: references stay valid
 
 }  // namespace
+
+void render_rt_written_locked(RtImage& r) { rt_written(r); }
 
 std::uint64_t render_writes_before_draw_locked() { return g_rt_writes_before_draw; }
 
@@ -3976,9 +3884,7 @@ const gcn::TranslateResult& paths_for(std::uint64_t hash, const std::vector<std:
         static const gcn::TranslateResult none;
         return none;
     }
-    const gcn::TranslateResult& paths = paths_for_impl(hash, words, stage, rsrc1, rsrc2);
-    gxvk_lists::cp_note(gxvk_lists::kLookPaths, hash, reinterpret_cast<std::uintptr_t>(&paths));  // stage 4b.1a's compare
-    return paths;
+    return paths_for_impl(hash, words, stage, rsrc1, rsrc2);
 }
 
 // Stage 4b.1a's reader path (under cache_rw's shared lock): a program's paths
@@ -4062,9 +3968,7 @@ bool format_blends(VkFormat format) {
 // takes [-1, 1] (gl_clip_space) and the draw its viewport's depth range from
 // both ends (draw_impl).
 bool gl_clip_space_draw(const DrawState& s) {
-    if (!g.has_depth_clip_control) return false;
-    if (s.gx_raster && s.gx_depth) return s.gx_raster->gl_clip_space != 0;
-    return !(s.clip_cntl & kDxClipSpaceDef);
+    return g.has_depth_clip_control && s.gx_raster && s.gx_raster->gl_clip_space;
 }
 
 // What a pipeline's pixel shader uses that a coarse shading rate needs the
@@ -4102,76 +4006,46 @@ void fixed_raster_depth(const DrawState& s, GfxFixedState& f) {
     static const bool no_cull = [] { const char* e = std::getenv("BBHOST_DEBUG_NO_CULL"); return e && e[0] == '1'; }();
     static const bool no_depth = [] { const char* e = std::getenv("BBHOST_DEBUG_NO_DEPTH"); return e && e[0] == '1'; }();
     const bool stencil_aspect = s.depth && s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM;
-    if (s.gx_raster && s.gx_depth) {
-        const GxRasterDesc& r = *s.gx_raster;
-        const GxDepthStencilDesc& ds = *s.gx_depth;
-        f.cull_mode = no_cull ? 0u : gx_cull_mode(r.cull);
-        f.front_face = r.front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-        // A OnePass cube shadow's triangle GS (onepass_faces): drawn with no
-        // culling. With the game's culling its faces came out empty, the
-        // winding turned either way; with none each face holds what the
-        // six-pass draws put there (Kyo's clinic: coverage within 2%, mean
-        // |dM1| under 0.01 - the nearest surface wins the depth test either
-        // way). BBHOST_ONEPASS_CULL=keep: the game's culling (a test).
-        if (s.gs && s.prim != 1 && s.color[0] && s.color[0]->layers == 6) {
-            static const bool keep = [] {
-                const char* e = std::getenv("BBHOST_ONEPASS_CULL");
-                return e && std::strcmp(e, "keep") == 0;
-            }();
-            if (!keep) f.cull_mode = 0;
-        }
-        f.polygon_mode = r.fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
-        f.depth_clamp = !r.depth_clip;
-        f.gl_clip_space = gl_clip_space_draw(s);
-        f.depth_test = ds.depth_enable && s.depth && !no_depth;
-        f.depth_write = ds.depth_write && s.depth;
-        f.depth_compare = static_cast<VkCompareOp>(ds.depth_func);
-        f.stencil_test = ds.stencil_enable && stencil_aspect;
-        f.depth_bounds_test = ds.bounds && s.depth && !no_depth && g.has_depth_bounds;
-        f.front = gx_stencil_face(ds.front);
-        f.back = gx_stencil_face(ds.back);
-        // The depth bias the register path never read (PA_SU_POLY_OFFSET_*,
-        // programmed by the rasterizer flush 0x2ad3370 with D3D11's meaning).
-        // BBHOST_DEPTH_BIAS=0 leaves it off, as before.
-        static const bool depth_bias = [] {
-            const char* e = std::getenv("BBHOST_DEPTH_BIAS");
-            return !(e && e[0] == '0');
+    if (!s.gx_raster || !s.gx_depth) return;  // (none drawn: draw_impl draws no draw without its descriptions)
+    const GxRasterDesc& r = *s.gx_raster;
+    const GxDepthStencilDesc& ds = *s.gx_depth;
+    f.cull_mode = no_cull ? 0u : gx_cull_mode(r.cull);
+    f.front_face = r.front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    // A OnePass cube shadow's triangle GS (onepass_faces): drawn with no
+    // culling. With the game's culling its faces came out empty, the
+    // winding turned either way; with none each face holds what the
+    // six-pass draws put there (Kyo's clinic: coverage within 2%, mean
+    // |dM1| under 0.01 - the nearest surface wins the depth test either
+    // way). BBHOST_ONEPASS_CULL=keep: the game's culling (a test).
+    if (s.gs && s.prim != 1 && s.color[0] && s.color[0]->layers == 6) {
+        static const bool keep = [] {
+            const char* e = std::getenv("BBHOST_ONEPASS_CULL");
+            return e && std::strcmp(e, "keep") == 0;
         }();
-        if (depth_bias && (r.depth_bias || r.slope_bias != 0.0f)) {
-            f.depth_bias = true;
-            f.bias_constant = static_cast<float>(r.depth_bias);
-            f.bias_clamp = g.has_depth_bias_clamp ? r.bias_clamp : 0.0f;
-            f.bias_slope = r.slope_bias;
-        }
-        return;
+        if (!keep) f.cull_mode = 0;
     }
-    const std::uint32_t mode = s.su_sc_mode;
-    f.cull_mode = no_cull ? 0u : ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
-    f.front_face = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    if ((mode & 0x10) && ((mode >> 5) & 7) == 1) f.polygon_mode = VK_POLYGON_MODE_LINE;  // POLY_MODE with LINES
-    // PA_CL_CLIP_CNTL: z not clipped (CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
-    // ZCLIP_FAR_DISABLE) is depth clamp (host/clip_control.h).
-    f.depth_clamp = clip.depth_clamp;
+    f.polygon_mode = r.fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    f.depth_clamp = !r.depth_clip;
     f.gl_clip_space = gl_clip_space_draw(s);
-    const std::uint32_t dc = s.depth_control;
-    f.depth_test = (dc & 2) && s.depth && !no_depth;
-    f.depth_write = (dc & 4) && s.depth;
-    f.depth_compare = compare_op((dc >> 4) & 7);
-    f.stencil_test = (dc & 1) && stencil_aspect;
-    // DB_DEPTH_CONTROL bit 3. The deferred lights are full-screen quads that
-    // cull by the light's depth range; the bounds themselves are dynamic.
-    f.depth_bounds_test = (dc & 8) && s.depth && !no_depth && g.has_depth_bounds;
-    const std::uint32_t sc = s.stencil_control;
-    f.front.failOp = stencil_op(sc & 0xf);
-    f.front.passOp = stencil_op((sc >> 4) & 0xf);
-    f.front.depthFailOp = stencil_op((sc >> 8) & 0xf);
-    f.front.compareOp = compare_op((dc >> 8) & 7);
-    f.back = f.front;
-    if (dc & (1u << 7)) {  // BACKFACE_ENABLE
-        f.back.failOp = stencil_op((sc >> 12) & 0xf);
-        f.back.passOp = stencil_op((sc >> 16) & 0xf);
-        f.back.depthFailOp = stencil_op((sc >> 20) & 0xf);
-        f.back.compareOp = compare_op((dc >> 20) & 7);
+    f.depth_test = ds.depth_enable && s.depth && !no_depth;
+    f.depth_write = ds.depth_write && s.depth;
+    f.depth_compare = static_cast<VkCompareOp>(ds.depth_func);
+    f.stencil_test = ds.stencil_enable && stencil_aspect;
+    f.depth_bounds_test = ds.bounds && s.depth && !no_depth && g.has_depth_bounds;
+    f.front = gx_stencil_face(ds.front);
+    f.back = gx_stencil_face(ds.back);
+    // The description's depth bias (D3D11's meaning: the rasterizer flush
+    // 0x2ad3370 programs PA_SU_POLY_OFFSET_* from it). BBHOST_DEPTH_BIAS=0
+    // leaves it off.
+    static const bool depth_bias = [] {
+        const char* e = std::getenv("BBHOST_DEPTH_BIAS");
+        return !(e && e[0] == '0');
+    }();
+    if (depth_bias && (r.depth_bias || r.slope_bias != 0.0f)) {
+        f.depth_bias = true;
+        f.bias_constant = static_cast<float>(r.depth_bias);
+        f.bias_clamp = g.has_depth_bias_clamp ? r.bias_clamp : 0.0f;
+        f.bias_slope = r.slope_bias;
     }
 }
 
@@ -4218,11 +4092,6 @@ LvpBlend lvp_blend_split(const DrawState& s) {
             const GxBlendTarget& rt = s.gx_blend->rt[t];
             o.blend = rt.enable && format_blends(s.color[t]->format);
             o.eq = rt.src | rt.dst << 5 | rt.op << 10 | rt.src_alpha << 13 | rt.dst_alpha << 18 | rt.op_alpha << 23;
-        } else {
-            const std::uint32_t bc = s.blend[t];
-            o.blend = (bc & (1u << 30)) && format_blends(s.color[t]->format);
-            // CB_BLENDn_CONTROL's factors and operations; without SEPARATE_ALPHA_BLEND alpha takes colour's.
-            o.eq = (bc & (1u << 29)) ? (bc & 0x1fff1fffu) : ((bc & 0x1fffu) | (bc & 0x1fffu) << 16);
         }
         if (!o.blend) o.eq = 0;
     }
@@ -4262,24 +4131,9 @@ GfxFixedState fixed_state(const DrawState& s) {
             b.srcAlphaBlendFactor = gx_blend_factor(rt.src_alpha);
             b.dstAlphaBlendFactor = gx_blend_factor(rt.dst_alpha);
             b.alphaBlendOp = static_cast<VkBlendOp>(rt.op_alpha);
-        } else {
-            const std::uint32_t bc = s.blend[t];
-            b.blendEnable = (bc & (1u << 30)) ? VK_TRUE : VK_FALSE;
-            b.srcColorBlendFactor = blend_factor(bc & 0x1f);
-            b.colorBlendOp = blend_op((bc >> 5) & 7);
-            b.dstColorBlendFactor = blend_factor((bc >> 8) & 0x1f);
-            if (bc & (1u << 29)) {  // SEPARATE_ALPHA_BLEND
-                b.srcAlphaBlendFactor = blend_factor((bc >> 16) & 0x1f);
-                b.alphaBlendOp = blend_op((bc >> 21) & 7);
-                b.dstAlphaBlendFactor = blend_factor((bc >> 24) & 0x1f);
-            } else {
-                b.srcAlphaBlendFactor = b.srcColorBlendFactor;
-                b.alphaBlendOp = b.colorBlendOp;
-                b.dstAlphaBlendFactor = b.dstColorBlendFactor;
-            }
         }
         // The target's write mask where the pixel shader exports (draw_impl
-        // makes it from either source; they agree on every draw compared).
+        // makes it from the blend description's masks).
         b.colorWriteMask = s.color_mask[t] & 0xf;
         // A G-buffer draw (host_gbuffer): its shader writes six targets whole,
         // unblended (0-5, or where gbuffer_slots puts them); the rest it leaves
@@ -4307,122 +4161,21 @@ GfxFixedState fixed_state(const DrawState& s) {
     return f;
 }
 
-// BBHOST_GX_STATE=2: at every draw with the three ids, the state the
-// descriptions give against the register path's, field by field (the report
-// at exit). BLEND_BYPASS (a target format that cannot blend) turns blending
-// off on the register path only, so it is counted apart.
-enum GxStateField { kGsCull, kGsFront, kGsFill, kGsClamp, kGsClipSpace, kGsDepthTest, kGsDepthWrite, kGsDepthFunc, kGsBounds,
-                    kGsStencilTest, kGsStencilOps, kGsStencilMasks, kGsBlendEnable, kGsBlendFactors, kGsWriteMask, kGsFields };
-const char* const kGsFieldNames[kGsFields] = {"cull", "front face", "fill", "depth clamp", "clip space", "depth test", "depth write",
-                                              "depth func", "depth bounds", "stencil test", "stencil ops", "stencil masks",
-                                              "blend enable", "blend factors", "write mask"};
-std::uint64_t g_gs_draws = 0, g_gs_unknown[3] = {}, g_gs_diff[kGsFields] = {}, g_gs_bypass = 0, g_gs_biased = 0;
-std::uint64_t g_gs_compared_from[kGxFromKinds] = {};  // mode 2: the draws compared, by where their descriptions came from
-std::uint64_t g_gs_from_objects = 0, g_gs_from_registers = 0;  // mode 1: GX draws by where their state came from
-std::uint64_t g_gs_from_kind[kGxFromKinds] = {};                // mode 1: the described ones by the descriptions' source
-std::uint64_t g_gs_depth_only = 0, g_gs_depth_only_colour = 0;  // mode 1: a plugin's draws restyled depth-only, and those writing colour
-std::uint64_t g_gs_raster_draws[64] = {}, g_gs_raster_depth_only[64] = {};  // mode 1: draws by rasterizer description
+// The draws by where their descriptions came from, and those without them (not drawn), for the exit report.
+std::uint64_t g_gs_from_objects = 0, g_gs_no_state = 0;
+std::uint64_t g_gs_from_kind[kGxFromKinds] = {};                // the described ones by the descriptions' source
+std::uint64_t g_gs_depth_only = 0, g_gs_depth_only_colour = 0;  // a plugin's draws restyled depth-only, and those writing colour
+std::uint64_t g_gs_raster_draws[64] = {}, g_gs_raster_depth_only[64] = {};  // draws by rasterizer description
 
-const char* gx_state_from_name(std::uint8_t from) {
-    static const char* const k[kGxFromKinds] = {"GX's objects", "YEBIS's words", "Scaleform's words", "the wrapper's words",
-                                                "a GX object's words"};
-    return from < kGxFromKinds ? k[from] : "?";
-}
-
-void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawObjects& o) {
-    const GxBlendDesc* b = gx_blend_desc(o.blend_id);
-    const GxDepthStencilDesc* ds = gx_depth_stencil_desc(o.depth_stencil_id);
-    const GxRasterDesc* r = gx_raster_desc(o.raster_id);
-    if (!b || !ds || !r) {
-        if (!b) ++g_gs_unknown[0];
-        if (!ds) ++g_gs_unknown[1];
-        if (!r) ++g_gs_unknown[2];
-        return;
-    }
-    ++g_gs_draws;
-    if (o.state_from < kGxFromKinds) ++g_gs_compared_from[o.state_from];
-    if (r->depth_bias || r->slope_bias != 0.0f) ++g_gs_biased;
-    // The register side as drawn (compare mode keeps the descriptions off the
-    // draw), and the object side exactly as mode 1 would build it.
-    const GfxFixedState reg = fixed_state(s);
-    DrawState with = s;
-    with.gx_blend = b;
-    with.gx_depth = ds;
-    with.gx_raster = r;
-    const GfxFixedState obj = fixed_state(with);
-    bool diff[kGsFields] = {};
-    diff[kGsCull] = reg.cull_mode != obj.cull_mode;
-    diff[kGsFront] = reg.front_face != obj.front_face;
-    diff[kGsFill] = reg.polygon_mode != obj.polygon_mode;
-    diff[kGsClamp] = reg.depth_clamp != obj.depth_clamp;
-    diff[kGsClipSpace] = reg.gl_clip_space != obj.gl_clip_space;
-    diff[kGsDepthTest] = reg.depth_test != obj.depth_test;
-    diff[kGsDepthWrite] = reg.depth_write != obj.depth_write;
-    diff[kGsDepthFunc] = reg.depth_test && reg.depth_compare != obj.depth_compare;
-    diff[kGsBounds] = reg.depth_bounds_test != obj.depth_bounds_test;
-    diff[kGsStencilTest] = reg.stencil_test != obj.stencil_test;
-    if (reg.stencil_test && obj.stencil_test) {
-        diff[kGsStencilOps] = std::memcmp(&reg.front, &obj.front, sizeof(reg.front)) != 0 ||
-                              std::memcmp(&reg.back, &obj.back, sizeof(reg.back)) != 0;
-        diff[kGsStencilMasks] = ((s.stencil_ref >> 8) & 0xff) != ds->read_mask || ((s.stencil_ref >> 16) & 0xff) != ds->write_mask;
-    }
-    for (std::size_t k = 0; k < reg.blends.size() && k < obj.blends.size(); ++k) {
-        const VkPipelineColorBlendAttachmentState& a = reg.blends[k];
-        const VkPipelineColorBlendAttachmentState& c = obj.blends[k];
-        const int t = reg.color_slots[k];
-        if (a.blendEnable != c.blendEnable) {
-            if (!a.blendEnable && ((in.color[t][4] >> 16) & 1)) {
-                ++g_gs_bypass;
-            } else {
-                diff[kGsBlendEnable] = true;
-            }
-        } else if (a.blendEnable &&
-                   (a.srcColorBlendFactor != c.srcColorBlendFactor || a.dstColorBlendFactor != c.dstColorBlendFactor ||
-                    a.colorBlendOp != c.colorBlendOp || a.srcAlphaBlendFactor != c.srcAlphaBlendFactor ||
-                    a.dstAlphaBlendFactor != c.dstAlphaBlendFactor || a.alphaBlendOp != c.alphaBlendOp)) {
-            diff[kGsBlendFactors] = true;
-        }
-    }
-    // The write masks: the registers' (CB_TARGET_MASK cut to CB_SHADER_MASK) against the description's.
-    int mask_at = -1;
-    for (int t = 0; t < 8; ++t) {
-        if (!s.color[t] || s.host_gbuffer) continue;
-        if ((s.color_mask[t] & 0xf) != (b->rt[t].mask & ((s.cb_shader_mask >> (4 * t)) & 0xf))) {
-            diff[kGsWriteMask] = true;
-            if (mask_at < 0) mask_at = t;
-        }
-    }
-    if (mask_at >= 0 && g_gs_diff[kGsWriteMask] < 4) {
-        host_log("render:   the write masks of target %d: the registers' %x (CB_TARGET_MASK %08x, CB_SHADER_MASK %08x), the description's "
-                 "%x (independent %u)",
-                 mask_at, s.color_mask[mask_at], in.target_mask, s.cb_shader_mask, b->rt[mask_at].mask, b->independent);
-    }
-    for (int k = 0; k < kGsFields; ++k) {
-        if (!diff[k]) continue;
-        if (g_gs_diff[k]++ < 4) {
-            host_log("render: GX state differs from the registers in %s (ids %08x %08x %08x from %s, caller 0x%llx): DB_DEPTH_CONTROL %08x "
-                     "DB_STENCIL_CONTROL %08x STENCILREFMASK %08x PA_SU_SC_MODE_CNTL %08x PA_CL_CLIP_CNTL %08x CB_BLEND0 %08x "
-                     "mask %x; description: depth %u write %u func %u bounds %u stencil %u masks %02x/%02x, cull %u front-ccw %u "
-                     "fill %u clip %u gl %u, target 0 blend %u %u/%u/%u %u/%u/%u mask %x (independent %u)",
-                     kGsFieldNames[k], o.blend_id, o.depth_stencil_id, o.raster_id, gx_state_from_name(o.state_from),
-                     static_cast<unsigned long long>(o.caller), s.depth_control, s.stencil_control, s.stencil_ref, s.su_sc_mode,
-                     s.clip_cntl, s.blend[0], s.color_mask[0], ds->depth_enable, ds->depth_write, ds->depth_func, ds->bounds,
-                     ds->stencil_enable, ds->read_mask, ds->write_mask, r->cull, r->front_ccw, r->fill, r->depth_clip,
-                     r->gl_clip_space, b->rt[0].enable, b->rt[0].src, b->rt[0].op, b->rt[0].dst, b->rt[0].src_alpha,
-                     b->rt[0].op_alpha, b->rt[0].dst_alpha, b->rt[0].mask, b->independent);
-        }
-    }
-}
-
-void report_gx_state_compare() {
+void report_gx_state() {
     const auto ull = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-    if (gx_state_mode() == 1) {
+    {
         host_log("render: GX draws with their blend, depth-stencil and rasterizer state from the game's descriptions %llu (GX's objects "
-                 "%llu; made from register words: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu), from the "
-                 "registers %llu (objects without ids)",
+                 "%llu; made from register words: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu); without "
+                 "them, not drawn %llu",
                  ull(g_gs_from_objects), ull(g_gs_from_kind[kGxFromObjects]), ull(g_gs_from_kind[kGxFromYebis]),
                  ull(g_gs_from_kind[kGxFromScaleform]), ull(g_gs_from_kind[kGxFromWrapper]), ull(g_gs_from_kind[kGxFromGxWords]),
-                 ull(g_gs_from_registers));
+                 ull(g_gs_no_state));
         std::string per;
         for (int i = 1; i < 64; ++i) {
             if (!g_gs_raster_draws[i]) continue;
@@ -4437,20 +4190,6 @@ void report_gx_state_compare() {
                      ull(g_gs_depth_only_colour));
         }
     }
-    if (gx_state_mode() != 2) return;
-    std::string diffs;
-    for (int k = 0; k < kGsFields; ++k) {
-        char one[64];
-        std::snprintf(one, sizeof(one), " %s %llu;", kGsFieldNames[k], static_cast<unsigned long long>(g_gs_diff[k]));
-        diffs += one;
-    }
-    host_log("render: GX state against the registers: %llu draws compared (GX's objects %llu; made from register words: YEBIS's "
-             "%llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu; ids unknown: blend %llu, depth-stencil %llu, "
-             "rasterizer %llu); differing:%s blending off for BLEND_BYPASS %llu; draws with a depth bias the register path "
-             "ignores %llu",
-             ull(g_gs_draws), ull(g_gs_compared_from[kGxFromObjects]), ull(g_gs_compared_from[kGxFromYebis]),
-             ull(g_gs_compared_from[kGxFromScaleform]), ull(g_gs_compared_from[kGxFromWrapper]), ull(g_gs_compared_from[kGxFromGxWords]),
-             ull(g_gs_unknown[0]), ull(g_gs_unknown[1]), ull(g_gs_unknown[2]), diffs.c_str(), ull(g_gs_bypass), ull(g_gs_biased));
 }
 
 // vertex_format and vertex_format_bytes: host/vertex_plan.h.
@@ -4484,6 +4223,7 @@ struct VertexInputPlan {
     // By element: the guest address it reads at vertex 0 (a binding's va is its lowest element's, and a binding may hold
     // elements of several records copied side by side: RunDigest's vertex input).
     std::uint64_t el_va[16] = {};
+    std::uint32_t handle[16] = {};  // by element: the GX buffer it is bound from (host/gxvk.h), where `served` is kServedHandle
 };
 // BBHOST_SLOW_DIAG=1 (a diagnostic, off by default): where each draw's
 // vertex elements and indices are read from - by what served them, and so
@@ -4708,7 +4448,7 @@ TableMaskWorkers& table_mask_workers() {
     return *workers;
 }
 
-void queue_table_mask(GfxPipeline& pl, int stage, const ShaderStage& st) {
+TableMaskJob table_mask_job(GfxPipeline& pl, int stage, const ShaderStage& st) {
     TableMaskJob job;
     job.pipeline = &pl;
     job.stage = stage;
@@ -4720,6 +4460,9 @@ void queue_table_mask(GfxPipeline& pl, int stage, const ShaderStage& st) {
         copy->buffers = st.own.buffers;
         job.meta = std::move(copy);
     }
+    return job;
+}
+void queue_table_mask(TableMaskJob job) {
     TableMaskWorkers& w = table_mask_workers();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -4922,6 +4665,25 @@ VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSet
     if (it != g_stage_pipe_layouts.end()) return it->second;
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = g.bindless ? 4 : cb_push_on() ? 3 : 2;  // set 3: the global views and samplers
+    plci.pSetLayouts = sets;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    const auto t0 = std::chrono::steady_clock::now();
+    const VkResult r = vkCreatePipelineLayout(g.device, &plci, nullptr, &layout);
+    note_pipeline_work(kWorkLayout, work_us_since(t0));
+    if (r != VK_SUCCESS) return VK_NULL_HANDLE;
+    g_stage_pipe_layouts.emplace(key, layout);
+    return layout;
+}
+
+// The same with `second` as set 3: a pair of draws made one (BBHOST_MERGE_DRAWS) by the first's stages, whose sets stay bound
+// as the first bound them, and the second's pixel stage's set behind them.
+VkPipelineLayout merged_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps, bool uniform, VkDescriptorSetLayout second) {
+    std::lock_guard<std::mutex> lk(g_stage_layout_mu);
+    const VkDescriptorSetLayout sets[4] = {vs, ps, uniform && g.cb_push_uniform_layout ? g.cb_push_uniform_layout : g.cb_push_layout, second};
+    const std::uint64_t key = fnv1a(sets, sizeof(sets), 0x3e26edull);
+    if (const auto it = g_stage_pipe_layouts.find(key); it != g_stage_pipe_layouts.end()) return it->second;
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 4;
     plci.pSetLayouts = sets;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
@@ -5806,7 +5568,6 @@ struct VsStageInputs {
     bool formats_from_params, no_fallback;
     const std::vector<std::pair<std::uint32_t, bool>>* dims;
     const std::vector<bool>* modes;
-    std::uint32_t domain_level = 0;  // DrawState::domain_level: the domain shader of a tessellated draw
     // The same draw through the host's tessellator.
     bool tess_hw = false;
     std::uint32_t tess_control_points = 1;
@@ -5840,8 +5601,7 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
     key = fnv1a(&in.no_fallback, 1, key);
     if (in.cb_storage && g.cb_uniform_dwords) key ^= 0xcb57024a6e00ull;  // (another lift: every constant buffer a storage buffer)
     bool vs_capture_on();
-    if (vs_capture_on() && !in.tess_hw && !in.domain_level) key ^= 0xc4a7f0e5d3b2a191ull;  // TranslateOptions::capture_position
-    if (in.domain_level) key = fnv1a(&in.domain_level, 4, key ^ 0x7e55u);
+    if (vs_capture_on() && !in.tess_hw) key ^= 0xc4a7f0e5d3b2a191ull;  // TranslateOptions::capture_position
     if (in.tess_hw) {
         key = fnv1a(&in.tess_control_points, 4, key ^ 0x7e56u);
         key = fnv1a(&in.tess_attrs, 1, key);
@@ -5905,32 +5665,10 @@ VkShaderModule tess_tcs_module(const float outer[4], const float inner[2], std::
     modules.emplace(key, m);
     return m;
 }
-VkShaderModule tess_passthrough_module(const std::string& dump_name) {
-    static std::mutex mu;
-    static VkShaderModule module = VK_NULL_HANDLE;  // under mu
-    std::lock_guard<std::mutex> lk(mu);
-    if (!module) {
-        const std::vector<std::uint32_t> tvs = gcn::make_tess_passthrough_vs();
-        dump_spirv(dump_name + "-tess-vs", tvs);
-        if (!make_module(tvs, module)) module = VK_NULL_HANDLE;
-    }
-    return module;
-}
 
-// The game's own hull shader as a tessellation control stage (DrawState::
-// tess_hull), one per program and shape. It binds nothing: its constant
-// buffers are read through the page table, and its user data and the LDS
-// buffer come from the evaluation stage's params block. Never destroyed, as
-// above.
-struct TessHullModule {
-    VkShaderModule module = VK_NULL_HANDLE;  // VK_NULL_HANDLE: failed
-    std::vector<std::uint32_t> spirv;        // for draw captures
-};
-std::mutex g_tess_hull_mu;
-std::unordered_map<std::uint64_t, TessHullModule> g_tess_hull_modules;  // under g_tess_hull_mu
 // The LS and the hull of a tessellated pipeline built off the command
-// processor - the copies queue_native_pipeline made for a worker, or a
-// recipe's (the pipeline manifest) - and the LS's fetch shader for a recipe;
+// processor - a recipe's (the pipeline manifest, the hull prebuild) - and the
+// LS's fetch shader for a recipe;
 // null elsewhere. program_at and fetch_program_at are the command processor's.
 thread_local const CachedProgram* t_tess_native_programs[2] = {nullptr, nullptr};
 thread_local const FetchProgram* t_tess_ls_fetch = nullptr;
@@ -5971,16 +5709,8 @@ struct ShadowFixed {
 };
 ShadowFixed shadow_fixed_of(const DrawState& s) {
     ShadowFixed f;
-    if (s.gx_blend) {
-        std::memcpy(f.state, s.gx_ids, sizeof(s.gx_ids));
-        if (g_clip_control) f.state[11] = s.clip_cntl & kDxRasterizationKill;
-    } else {
-        f.state[0] = s.depth_control;
-        f.state[1] = s.stencil_control;
-        std::memcpy(f.state + 2, s.blend, sizeof(s.blend));
-        f.state[10] = s.su_sc_mode;
-        f.state[11] = s.clip_cntl;
-    }
+    std::memcpy(f.state, s.gx_ids, sizeof(s.gx_ids));
+    if (g_clip_control) f.state[11] = s.clip_cntl & kDxRasterizationKill;
     std::memcpy(f.color_mask, s.color_mask, sizeof(f.color_mask));
     for (int t = 0; t < 8; ++t) f.formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
     f.formats[8] = s.depth ? static_cast<std::uint32_t>(s.depth->format) : 0u;
@@ -6016,7 +5746,7 @@ void hull_shadow(const DrawState& s, const std::string& vs_name, const std::stri
                  const std::vector<std::uint32_t>& ps_words) {
     const ShadowFixed f = shadow_fixed_of(s);
     if (!tess_native) {
-        if (s.tess_hw || s.domain_level || s.gs || ps_name.empty()) return;
+        if (s.tess_hw || s.gs || ps_name.empty()) return;
         std::lock_guard<std::mutex> lk(g_shadow_mu);
         std::vector<ShadowSibling>& v = g_shadow_siblings[ps_name];
         for (const ShadowSibling& o : v) {
@@ -6105,55 +5835,6 @@ void hull_shadow(const DrawState& s, const std::string& vs_name, const std::stri
              hs ? hs->name.c_str() : "?", fixed_say.c_str(), tess_say.c_str());
 }
 
-std::uint64_t tess_hull_key(const DrawState& s, const CachedProgram& hs) {
-    const std::uint32_t k[6] = {s.hs_rsrc1, s.hs_rsrc2, s.tess_window, s.tess_control_points,
-                                (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2,
-                                g.exec_known ? 1u : 0u};
-    return fnv1a(k, sizeof(k), hs.hash ^ 0x4a11ull);
-}
-// The control stage tess_hull_module made for a draw's state, or null.
-std::vector<std::uint32_t> tess_hull_spirv(const DrawState& s) {
-    const CachedProgram* hs = tess_program(s, 1);
-    if (!hs) return {};
-    std::lock_guard<std::mutex> lk(g_tess_hull_mu);
-    const auto it = g_tess_hull_modules.find(tess_hull_key(s, *hs));
-    return it == g_tess_hull_modules.end() ? std::vector<std::uint32_t>() : it->second.spirv;
-}
-VkShaderModule tess_hull_module(const DrawState& s, const std::string& dump_name) {
-    const CachedProgram* hs = tess_program(s, 1);
-    if (!hs) return VK_NULL_HANDLE;
-    const std::uint64_t key = tess_hull_key(s, *hs);
-    std::lock_guard<std::mutex> lk(g_tess_hull_mu);
-    if (const auto it = g_tess_hull_modules.find(key); it != g_tess_hull_modules.end()) return it->second.module;
-    gcn::TranslateOptions o;
-    o.stage = gcn::Stage::TessControl;
-    o.tess_role = gcn::TranslateOptions::TessRole::HullTcs;
-    o.rsrc1 = s.hs_rsrc1;
-    o.rsrc2 = s.hs_rsrc2;
-    o.tess_patch_control_points = s.tess_control_points;
-    o.tess_window = s.tess_window;
-    o.tess_lds_bound = tess_lds_bound();
-    o.tess_quads = s.tess_quads;
-    o.tess_spacing = s.tess_spacing;
-    o.tess_cw = s.tess_cw;
-    o.exec_known = g.exec_known;
-    o.descriptor_set = 0;
-    const gcn::Program prog = gcn::decode(hs->words.data(), hs->words.size());
-    const gcn::TranslateResult r = translate_cached(prog, o);
-    VkShaderModule m = VK_NULL_HANDLE;
-    if (!prog.errors.empty() || !r.ok()) {
-        host_log("render: hull shader %s as a control stage: %s", hs->name.c_str(),
-                 !prog.errors.empty() ? prog.errors[0].what.c_str() : r.errors[0].c_str());
-    } else if (!r.images.empty() || !r.samplers.empty() || !r.buffers.empty()) {
-        host_log("render: hull shader %s binds resources (%zu images, %zu samplers, %zu buffers), which would collide with the "
-                 "evaluation stage's set", hs->name.c_str(), r.images.size(), r.samplers.size(), r.buffers.size());
-    } else {
-        dump_spirv(dump_name + "-tess-hs", r.spirv);
-        if (!make_module(r.spirv, m)) m = VK_NULL_HANDLE;
-    }
-    g_tess_hull_modules.emplace(key, TessHullModule{m, m ? r.spirv : std::vector<std::uint32_t>()});
-    return m;
-}
 
 // The stage manifest (<data root>/bbhost/stage-manifest.bin, BBHOST_STAGE_MANIFEST=0
 // turns it off): every stage a draw had to translate itself - the eboot's own
@@ -6189,7 +5870,7 @@ struct ManifestStage {
     }
     VsStageInputs vs_inputs() const {
         VsStageInputs in{&words, &fetch_words, rsrc1, rsrc2, out_cntl, has_elements ? &elements : nullptr, formats_from_params, no_fallback,
-                         &dims, &modes, domain_level};
+                         &dims, &modes};
         in.tess_hw = tess_hw;
         in.tess_control_points = tess_control_points;
         in.tess_attrs = tess_attrs;
@@ -6270,7 +5951,6 @@ void manifest_note_vs(std::uint64_t key, const std::string& name, const VsStageI
     m->no_fallback = in.no_fallback;
     m->dims = *in.dims;
     m->modes = *in.modes;
-    m->domain_level = in.domain_level;
     m->tess_hw = in.tess_hw;
     m->tess_control_points = in.tess_control_points;
     m->tess_attrs = in.tess_attrs;
@@ -6364,20 +6044,6 @@ struct PipelineRecipe {
     bool has_ls = false, has_hs = false, has_ls_fetch = false;
     CachedProgram ls, hs;
     FetchProgram ls_fetch;
-    // The host tessellator's LS passes the recorded pipeline's draws ran,
-    // whose compute pipelines the start builds too (ls_pass_prebuild): each an
-    // LS, its fetch shader, its resource registers and, with the game's hull,
-    // the window and control points (tess_ls_pass_locked's key). One pipeline
-    // draws with several (the game's hull pipeline 62fa34d8+bb10e440 takes six
-    // LS programs over the Forbidden Woods and the Nightmare Frontier); a
-    // tessellated draw whose pass a recipe lacks adds it (recipe_attach_ls_pass).
-    struct LsPassRecord {
-        CachedProgram ls;
-        bool has_fetch = false, hull = false;
-        FetchProgram fetch;
-        std::uint32_t rsrc1 = 0, rsrc2 = 0, window = 0, control_points = 0;
-    };
-    std::vector<LsPassRecord> ls_passes;
     // A geometry-shader pipeline's ES and copy shader, as the build read them
     // (gs_program; a recipe's build reads these copies).
     bool has_gs = false;
@@ -6433,7 +6099,7 @@ bool pipeline_manifest_on() {
     }();
     return on;
 }
-bool recipe_tessellated(const DrawState& s) { return s.tess_hw || s.domain_level || s.tess_native || s.tess_attrs || s.tess_hull; }
+bool recipe_tessellated(const DrawState& s) { return s.tess_hw || s.tess_native || s.tess_attrs || s.tess_hull; }
 // A tessellated pipeline's LS fetch shader, where it may be asked for: the
 // recipe's copy, else on the command processor (fetch_program_at is its own).
 const FetchProgram* tess_ls_fetch_safe(const DrawState& s) {
@@ -6598,8 +6264,7 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
         t.hs_rsrc2 = s.hs_rsrc2;
         t.window = s.tess_window;
         t.shape = (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2;
-        t.native = s.tess_native;
-        t.domain_level = s.domain_level;
+        t.native = s.tess_native;  // (t.domain_level: 0, the grid domain gone; the hashed layout kept)
         std::memcpy(t.outer, s.tess_outer, sizeof(t.outer));
         std::memcpy(t.inner, s.tess_inner, sizeof(t.inner));
         std::memcpy(t.constants, s.tess_constants, sizeof(t.constants));
@@ -6611,34 +6276,6 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     }
     return k ? k : 1;
 }
-// The LS pass of the tessellated draw being drawn (t_tess), into a recipe that
-// lacks it: true when it was added (the manifest is then dirty). Under
-// g_pmanifest.mu for a recipe the manifest holds. Defined with the LS pass.
-bool recipe_attach_ls_pass(PipelineRecipe& r);
-// A recipe's LS passes' compute pipelines, built on this precompile worker
-// unless they are built already (replay_recipe). Defined with the LS pass.
-void ls_pass_prebuild(const PipelineRecipe& r);
-// A native hull pipeline is built in order, at the draw that first meets it: a
-// wait there once, in place of the frames its draws took through the LS pass
-// while a worker built it - a compute pass whose translations walk the page
-// table, and its pipelines built at every start. BBHOST_TESS_NATIVE_ASYNC=1:
-// on a worker, the draws taking the LS pass until it is there (to v0.2.40).
-// The worst frame after the Forbidden Woods' and Moonside Lake's loading
-// screens on an RTX 4070: every cache cold (a new player), 0.7-0.95 s in order
-// and 1.45-1.85 s through the LS pass, whose own compute pipelines are
-// compiled in order there (0.74-0.95 s); bbhost's caches cold over the
-// driver's from v0.2.40 (an update's first start), 89-143 ms in order and
-// 97-173 ms through it. Where the driver has the LS pass's pipelines but not
-// the hull's, in order waits for the hull's (Moonside Lake: 536 ms, 131 ms
-// through the LS pass): building it while its place loads, with no list of
-// earlier runs needed for it, would take that wait away too.
-bool tess_native_async() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_TESS_NATIVE_ASYNC");
-        return e && e[0] == '1';
-    }();
-    return on;
-}
 // A native hull pipeline linked from libraries (create_gfx_pipeline), where the
 // driver has them, with BBHOST_TESS_NATIVE_LINKED=1; built whole otherwise.
 bool tess_native_linked() {
@@ -6648,9 +6285,6 @@ bool tess_native_linked() {
     }();
     return on;
 }
-// The LS passes' compute pipelines for the exit report: built from recipes at
-// the start (failed), taken by draws, built by the command processor.
-std::string ls_pass_report();
 
 // At a build (not one from a recipe): what it was built from, for the
 // manifest once its pipeline is created.
@@ -6660,7 +6294,7 @@ void recipe_note_build(GfxPipeline& pl, const DrawState& s, const std::vector<st
                        const std::vector<std::pair<std::uint32_t, bool>>& ps_dims, const std::vector<bool>& vs_modes,
                        const std::vector<bool>& ps_modes, bool cb_no_fallback, bool layout_only, const VertexInputPlan* vertex_input) {
     if (!g_pmanifest.recording.load(std::memory_order_relaxed) || t_replaying) return;
-    if (!recipe_recordable(s)) {
+    if (!recipe_recordable(s) || pl.slot == VariantSlot::Capture) {  // (that one is made at its first draw in every session)
         pl.recipe.reset();
         return;
     }
@@ -6726,7 +6360,6 @@ void recipe_note_build(GfxPipeline& pl, const DrawState& s, const std::vector<st
         r->vertex_input.attributes = vertex_input->attributes;
         r->vertex_input.hash = vertex_input->hash;
     }
-    if (recipe_tessellated(s)) recipe_attach_ls_pass(*r);
     pl.recipe = std::move(r);
 }
 // BBHOST_LOG_NEW_RECIPES=1: each pipeline the manifest had no recipe for, as
@@ -6757,7 +6390,6 @@ void recipe_note_created(GfxPipeline& pl, std::uint64_t key) {
         }
     } else {
         pl.recipe = it->second;  // a later relink's specialization goes to the kept one
-        if (recipe_tessellated(it->second->s) && recipe_attach_ls_pass(*it->second)) g_pmanifest.dirty = true;
         if (it->second->last_run != g_pmanifest.run) {
             it->second->last_run = g_pmanifest.run;
             it->second->order = g_pmanifest.next_order.fetch_add(1, std::memory_order_relaxed);
@@ -6896,7 +6528,6 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     if (recipe) {
         std::lock_guard<std::mutex> lk(g_pmanifest.mu);
         pl.recipe = recipe;
-        if (recipe_tessellated(recipe->s) && recipe_attach_ls_pass(*recipe)) g_pmanifest.dirty = true;
         if (recipe->last_run != g_pmanifest.run) {
             recipe->last_run = g_pmanifest.run;
             recipe->order = g_pmanifest.next_order.fetch_add(1, std::memory_order_relaxed);
@@ -6909,18 +6540,6 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     return true;
 }
 
-// BBHOST_TESS_PATCH_CULL=<clip w>: a patch whose centre is nearer the camera
-// plane than this is not drawn. A camera-facing quad beside or behind the eye
-// has no projection - the clipper turns it into a wedge across the frame, and
-// with the particles' additive blending the frame washes out. 0 turns it off.
-float tess_patch_cull_near() {
-    static const float w = [] {
-        const char* e = std::getenv("BBHOST_TESS_PATCH_CULL");
-        return e ? static_cast<float>(std::atof(e)) : 0.0f;  // off: it does not stop the wash-out
-    }();
-    return w;
-}
-
 // The characters' capture (upscale_pass.cpp): every plain vertex shader can
 // store its clip positions, at the address a skinned G-buffer draw is given
 // (0 for every other draw, which stores nothing). BBHOST_CHAR_CAPTURE=0: not.
@@ -6928,6 +6547,17 @@ bool vs_capture_on() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_CHAR_CAPTURE");
         return !e || e[0] != '0';
+    }();
+    return on;
+}
+// The driver is given that store in the pipelines of the captured draws alone
+// (GfxPipeline::capture_variant), every other vertex stage without it
+// (host/vertex_capture.h). BBHOST_CAPTURE_PIPELINES=0: in every stage, as up
+// to v0.3.0, and no pipelines for it.
+bool vs_capture_apart() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_CAPTURE_PIPELINES");
+        return vs_capture_on() && !(e && e[0] == '0');
     }();
     return on;
 }
@@ -6943,7 +6573,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.vertex_formats_from_params = in.formats_from_params;
     vo.force_dispatcher = in.elements && g_vs_dispatcher;
     vo.invariant_position = g_vs_invariant;
-    vo.capture_position = vs_capture_on() && !in.tess_hw && !in.domain_level;
+    vo.capture_position = vs_capture_on() && !in.tess_hw;
     vo.link_outputs = true;
     vo.output_links = register_links();
     vo.descriptor_set = 0;
@@ -6957,9 +6587,9 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.cb_ssbo = g.cb_ssbo;
     vo.cb_no_fallback = in.no_fallback;
     vo.exec_known = g.exec_known;
-    if (in.tess_hw || in.domain_level) {
+    if (in.tess_hw) {
         // A domain shader has no vertex input: its control points come from
-        // the buffer the LS compute pass wrote. Carrying the vertex path's
+        // the LS, the pipeline's vertex stage. Carrying the vertex path's
         // options into it makes the shader read a params member that only a
         // vertex or compute stage declares, which is SPIR-V the driver is
         // free to fall over on - and did.
@@ -6977,22 +6607,11 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
         vo.tess_spacing = in.tess_spacing;
         vo.tess_cw = in.tess_cw;
         vo.tess_window = in.tess_window;
-        vo.tess_lds_bound = tess_lds_bound();
+        vo.tess_lds_bound = kTessLdsBound;
         // The control point arrives as an attribute rather than through a
         // buffer, so the stage reads its own patch and nothing else.
         vo.tess_lds_attributes = in.tess_attrs;
         vo.tess_attr_vec4s = in.tess_attr_vec4s;
-    } else if (in.domain_level) {
-        vo.tess_role = gcn::TranslateOptions::TessRole::Domain;
-        vo.domain_level = in.domain_level;
-        vo.tess_lds_bound = tess_lds_bound();
-        static const float near_cull = [] {
-            const char* e = std::getenv("BBHOST_TESS_NEAR_CULL");
-            return e ? static_cast<float>(std::atof(e)) : 0.0f;
-        }();
-        vo.tess_near_cull = near_cull;
-        vo.tess_patch_cull = tess_patch_cull_near() != 0.0f;
-        vo.tess_patch_cull_all = tess_patch_cull_near() < 0.0f;
     }
     return vo;
 }
@@ -7513,6 +7132,31 @@ bool snap_stage(ShaderStage& st, std::uint64_t key, const float cells[6], const 
     return true;
 }
 
+// `st` (its module made, under `key`) as the twin whose module keeps the characters' store, under a key of its own, which
+// `key` becomes: the libraries and the manifest's pipelines go by the stage's words and by its key, and a stage without the
+// store is another one. False, `st` as it was, where it has none. (A driver that refuses the twin of DXC's module gets no
+// lift in its place: hlsl_lift_of finds none by these words, and the draws go uncaptured.)
+constexpr std::uint64_t kCaptureSalt = 0xca97c4a7ull;
+bool capture_stage(ShaderStage& st, std::uint64_t& key, bool cacheable) {
+    const std::uint64_t kept_key = fnv1a(&kCaptureSalt, sizeof(kCaptureSalt), key);
+    if (const std::shared_ptr<const CachedStage> have = cacheable ? cached_stage(kept_key) : nullptr) {
+        st.take(have);
+        st.module = have->module;
+    } else {
+        gcn::TranslateResult twin = st.meta();
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (!vertex_capture::keep(twin.spirv) || !make_module(twin.spirv, module)) return false;
+        const bool lifted = st.lifted;
+        if (cacheable) cache_stage(kept_key, twin, module, lifted);
+        st.fresh() = std::move(twin);
+        st.lifted = lifted;
+        st.module = module;
+        g_capture_kept.fetch_add(1, std::memory_order_relaxed);
+    }
+    key = kept_key;
+    return true;
+}
+
 // Per pixel-stage sampler, the images its instructions sample with it
 // (GfxPipeline::ps_sampler_images): one sampler serves every image its S#
 // path names.
@@ -7613,6 +7257,9 @@ bool build_gs_vertex_stage(GfxPipeline& pl, std::string& why) {
 // of such a strip (key n | u << 16: a GS's emit gate shut), its triangles
 // below u - 2, the same indices, so the vertex stage runs for those vertices
 // alone. Grown by doubling; a replaced buffer stays (draws in flight read it).
+// With no room for it where the GPU reads it best, a list lies in host memory
+// (allocate_memory_or_host): one that found none left its draws out for as long
+// as the card was full.
 struct QuadIndices {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -7662,22 +7309,24 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
             }
         }
     }
-    const bool mapped = (g.mem_props.memoryTypes[mai.memoryTypeIndex < g.mem_props.memoryTypeCount ? mai.memoryTypeIndex : 0].propertyFlags &
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-                        !staged;
     MemOwner own_mem("particle quad indices");
+    const std::uint32_t asked = mai.memoryTypeIndex;
+    bool made = allocate_memory_or_host(mai, req.memoryTypeBits, q.memory) && vkBindBufferMemory(g.device, q.buffer, q.memory, 0) == VK_SUCCESS;
+    const bool fell = made && mai.memoryTypeIndex != asked;  // to host memory the CPU writes, staged or not
+    const bool mapped = made && (fell || !staged) &&
+                        (g.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     void* map = nullptr;
     DevBuffer sb;
     VkDeviceSize so = 0;
     VkCommandBuffer up = VK_NULL_HANDLE;
-    if (!mapped) {
+    if (mapped) {
+        made = vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS;
+    } else if (made) {
         begin_recording_locked();
         up = shadow_upload_cmd_locked();
+        made = up && acquire_staging_locked(sb, bci.size, so);
     }
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &q.memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, q.buffer, q.memory, 0) != VK_SUCCESS ||
-        (mapped ? vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS
-                : !up || !acquire_staging_locked(sb, bci.size, so))) {
+    if (!made) {
         if (q.memory) vkFreeMemory(g.device, q.memory, nullptr);
         vkDestroyBuffer(g.device, q.buffer, nullptr);
         return VK_NULL_HANDLE;
@@ -7701,11 +7350,12 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
         vkCmdCopyBuffer(up, sb.buffer, q.buffer, 1, &region);
     }
     lists.push_back(q);
-    host_log("render: the particles' index list for %s holds %llu of them (%llu KiB)",
+    host_log("render: the particles' index list for %s holds %llu of them (%llu KiB)%s",
              !key ? "quads"
              : key >> 16 ? ("the first " + std::to_string(key >> 16) + " of strips of " + std::to_string(key & 0xffff)).c_str()
                          : ("strips of " + std::to_string(key)).c_str(),
-             static_cast<unsigned long long>(n), static_cast<unsigned long long>(bci.size >> 10));
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(bci.size >> 10),
+             fell ? ", in host memory: video memory had no room for it" : "");
     return q.buffer;
 }
 
@@ -7820,7 +7470,8 @@ std::uint32_t particle_gate_vertices_locked(const GfxPipeline& pl, const gcn::Tr
 }
 
 // A buffer with a device address, its memory of the first type that has
-// `want` (then `fallback`), mapped when host-visible.
+// `want` (then `fallback`; host memory where that has no room), mapped when
+// host-visible.
 VkBuffer addressed_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, VkMemoryPropertyFlags fallback,
                           VkDeviceMemory& memory, VkDeviceAddress& address, std::uint8_t** map, const char* owner) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -7839,8 +7490,7 @@ VkBuffer addressed_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryP
     if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, fallback);
     MemOwner own_mem(owner);
     void* m = nullptr;
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS ||
+    if (!allocate_memory_or_host(mai, req.memoryTypeBits, memory) || vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS ||
         (map && vkMapMemory(g.device, memory, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS)) {
         if (memory) vkFreeMemory(g.device, memory, nullptr);
         memory = VK_NULL_HANDLE;
@@ -8152,11 +7802,33 @@ bool tess_native_first(const std::string& name) {
     return logged.insert(name).second;
 }
 
+// Whether a module declares a subgroup capability (OpCapability GroupNonUniform
+// and its kinds, 61-68, or the KHR, NV and rotate ones): the lifts emit
+// subgroup operations only in the stages the device runs them in
+// (gcn::set_subgroup_stages), but a module from elsewhere - DXC's - could.
+bool spirv_declares_subgroups(const std::vector<std::uint32_t>& w) {
+    for (std::size_t i = 5; i < w.size();) {
+        const std::uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (n == 0 || i + n > w.size()) break;
+        if (op == 17 && n >= 2) {  // OpCapability
+            const std::uint32_t c = w[i + 1];
+            if ((c >= 61 && c <= 68) || c == 4423 || c == 4431 || c == 5297 || c == 6026) return true;
+        } else if (op != 17 && op != 11 && op != 14 && op != 10) {
+            break;  // past the capabilities, extensions, imports and memory model at the module's head
+        }
+        i += n;
+    }
+    return false;
+}
+
 // A native hull pipeline's LS and hull: each lifted, or the pipeline is not
-// built (`why`) and the draws keep the LS pass. `vertex_input` is the LS's.
+// built (`why`) and the draws are not drawn. `vertex_input` is the LS's. A
+// stage whose module declares subgroup operations the device has not got in
+// that stage (gcn::subgroup_stages: lavapipe has them in fragment and compute
+// shaders alone) is refused; the lifts' modules declare none there.
 bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::string& why) {
-    // On a worker, the copies queue_native_pipeline made (program_at is the
-    // command processor's); in place, the programs themselves.
+    // On a worker, a recipe's copies (program_at is the command processor's);
+    // in place, the programs themselves.
     const CachedProgram* ls = tess_program(s, 0);
     const CachedProgram* hs = tess_program(s, 1);
     if (!ls || !hs) {
@@ -8208,6 +7880,10 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             return false;
         }
         name_stage(lifted, ref, ls->name);
+        if (!(gcn::subgroup_stages() & VK_SHADER_STAGE_VERTEX_BIT) && spirv_declares_subgroups(lifted.spirv)) {
+            why = "LS " + ls->name + ": subgroup operations the device has not got in the vertex stage";
+            return false;
+        }
         if (first) {
             host_log("render: tessellation LS %s lifted as a native hull pipeline's vertex stage (%zu words; translated %zu, %zu buffers)",
                      ls->name.c_str(), lifted.spirv.size(), ref.spirv.size(), ref.buffers.size());
@@ -8235,7 +7911,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         o.rsrc2 = s.hs_rsrc2;
         o.tess_patch_control_points = s.tess_control_points;
         o.tess_window = s.tess_window;
-        o.tess_lds_bound = tess_lds_bound();
+        o.tess_lds_bound = kTessLdsBound;
         o.tess_quads = s.tess_quads;
         o.tess_spacing = s.tess_spacing;
         o.tess_cw = s.tess_cw;
@@ -8267,6 +7943,10 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             return false;
         }
         name_stage(lifted, ref, hs->name);
+        if (!(gcn::subgroup_stages() & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) && spirv_declares_subgroups(lifted.spirv)) {
+            why = "hull shader " + hs->name + ": subgroup operations the device has not got in the control stage";
+            return false;
+        }
         if (first) {
             host_log("render: hull shader %s lifted as a native hull pipeline's control stage (%zu words; translated %zu, %zu buffers)",
                      hs->name.c_str(), lifted.spirv.size(), ref.spirv.size(), ref.buffers.size());
@@ -8278,7 +7958,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         }
         pl.tess_native_content = fnv1a(lifted.spirv.data(), lifted.spirv.size() * 4,
                                        fnv1a(pl.tess_ls.meta().spirv.data(), pl.tess_ls.meta().spirv.size() * 4));
-        if (hlsl_on()) pl.tess_hull_spirv = lifted.spirv;
+        if (hlsl_on() || capture_draw_configured()) pl.tess_hull_spirv = lifted.spirv;  // (a capture's control stage too)
         pl.tess_hs = ref;
         pl.tess_hs.spirv.clear();  // the bindings are what the draws read
         pl.tess_hs.spirv.shrink_to_fit();
@@ -8397,7 +8077,6 @@ std::uint32_t velo_variant(const std::string& ps_name) {
 // the motion blur's dilation (MotionBlurDilateVelocity), which reads the map
 // and writes its spread back into it.
 void velo_classify(GfxPipeline& pl) {
-    pl.velo_known = true;
     static const struct {
         const char* ps;
         std::uint8_t kind, cb, dw;
@@ -8423,6 +8102,15 @@ void velo_classify(GfxPipeline& pl) {
     }
 }
 
+// The pipelines built once more with storage buffers because their stages did not fit the uniform layout together
+// (build_gfx_pipeline), each named once: none in the game's own draws, so one here is a stage to teach that layout.
+std::mutex g_storage_rebuilt_mu;
+std::set<std::string> g_storage_rebuilt;  // under g_storage_rebuilt_mu
+void note_storage_rebuild(const std::string& name, const char* why) {
+    std::lock_guard<std::mutex> lk(g_storage_rebuilt_mu);
+    if (!g_storage_rebuilt.insert(name).second || g_storage_rebuilt.size() > 16) return;
+    host_log("render: pipeline %s: %s: built once more with storage buffers", name.c_str(), why);
+}
 GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::vector<std::uint32_t>& vs_words,
                                 const std::vector<std::uint32_t>& fetch_words, const std::vector<std::uint32_t>& ps_words,
                                 const std::string& vs_name, const std::string& ps_name,
@@ -8431,6 +8119,13 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                 const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
                                 bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false) {
     pl.name = vs_name + "+" + ps_name;
+    velo_classify(pl);
+    pl.shadow_blur = post_tiles_mode() != post_tiles::kWhole && pl.name == kShadowBlur;
+    pl.point_copy = copy_pass::is(vs_name, ps_words);
+    pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_of(pl.name, pl.point_copy) : 0;
+    pl.merge = merge_draw_asked(pl.name);
+    pl.grading = grading_table_mode() != grading_table::kGame && pl.name == grading_table::kPass;
+    pl.motion = motion_tiles_mode() != motion_tiles::kWhole ? static_cast<std::uint8_t>(motion_tiles::steps_of(pl.name.c_str())) : 0;
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
     const PipelineBuildScope build_scope(pl, create ? "built" : "laid out");
@@ -8469,6 +8164,9 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     };
     auto t_stage = std::chrono::steady_clock::now();
     const std::string variant = stage_lean ? "-lean" : "";  // dump names of the no-fallback variant
+    // Its stages' read masks to compute, given to the workers once the layout is decided: a pipeline built once more
+    // with storage buffers below has other stages, and two answers for one stage could arrive in either order.
+    std::optional<TableMaskJob> masks[2];
     // Pixel shader first: the vertex shader writes the inputs it reads at their
     // own locations (vs_output_links).
     const bool has_ps = !ps_words.empty();
@@ -8627,7 +8325,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (g_dump_spirv) {
             table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1], 1);
         } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
-            queue_table_mask(pl, 1, pl.ps);
+            masks[1] = table_mask_job(pl, 1, pl.ps);
         }
         dump_spirv(ps_name + variant + (pl.ps.lifted ? "-ps-lifted" : "-ps"), pl.ps.meta().spirv);
         dump_buffers(ps_name + variant + "-ps", pl.ps.meta(), pl.table_reads[1]);
@@ -8701,7 +8399,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                             ((clip_discard >> 8) & 31) << gcn::TranslateOptions::kVsOutCntlClipLocationShift
                                       : 0u);
     VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
-                        vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
+                        vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes,
                         s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
                         s.tess_window};
     vs_in.cb_storage = pl.cb_storage && g.cb_uniform_dwords;  // a storage lean variant's lift
@@ -8709,8 +8407,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // vertex input runs its lift, under a key of its own - and so does one
     // that calls no fetch shader at all (its inputs are the vertex and
     // instance indices), outside tessellation.
-    const bool vs_fetchless = fetch_words.empty() && !s.tess_hw && !s.domain_level;
-    const bool vs_decomp = stage_lean && (vertex_input || vs_fetchless) && !s.tess_hw && !s.domain_level && !s.gs && !g_vs_dispatcher &&
+    const bool vs_fetchless = fetch_words.empty() && !s.tess_hw;
+    const bool vs_decomp = stage_lean && (vertex_input || vs_fetchless) && !s.tess_hw && !s.gs && !g_vs_dispatcher &&
                            decomp_selects(vs_name);
     // A domain shader on the host's tessellator, its control point as stage
     // attributes: lifted as the evaluation stage (gcn::lift_domain_shader).
@@ -8771,7 +8469,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (vs_noted) note_sweep_hit(vs_key);
         if (vs_noted) {
             note_stage_translation(0, vs_words, vs_key, stage_lean);
-            note_vs_precompile_miss(vs_name, vs_in);
+            if (!ds_lift && !ds_native) note_vs_precompile_miss(vs_name, vs_in);  // (a domain shader is not compiled ahead)
             note_image_dims(0, vs_name, vs_prog, pl.vs.meta(), vs_dims);
             note_first_translation(0, vs_name);
             if (!gs_lift) note_vs_dependencies(vs_name, vs_words, vs_input, output_links, stage_lean, s, vs_dims, vs_sampler_modes);
@@ -8885,7 +8583,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (g_dump_spirv) {
         table_slots_read(pl.vs.meta(), pl.table_reads[0], &pl.user_reads[0], 0);
     } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
-        queue_table_mask(pl, 0, pl.vs);
+        masks[0] = table_mask_job(pl, 0, pl.vs);
     }
     dump_spirv(vs_name + variant + (pl.vs.lifted ? "-vs-lifted" : "-vs"), pl.vs.meta().spirv);
     dump_buffers(vs_name + variant + "-vs", pl.vs.meta(), pl.table_reads[0]);
@@ -8904,6 +8602,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     const bool particle_gs = gs_lift && s.prim == 1 && particle_path() == ParticlePath::kGs;
     if (look_twin(s.snap_cells) && ((gs_lift && !particle_gs) || snap_stage(pl.vs, vs_key, s.snap_cells, vs_name, vs_cacheable)))
         pl.vs_key = fnv1a(s.snap_cells, sizeof(s.snap_cells), vs_key ^ kSnapSalt);
+    if (pl.slot == VariantSlot::Capture && !capture_stage(pl.vs, pl.vs_key, vs_cacheable)) return fail("its vertex stage stores no positions");
     // The cutaway per pixel (host/pixel_cutaway.h): the pixel stage's twin, or
     // a stage of the test alone for a draw with none. The characters and the
     // objects were left out per draw (draw_impl: the G-buffer's stencil).
@@ -9101,13 +8800,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                  pl.name.c_str(), static_cast<unsigned long long>(s.hs_va), s.tess_quads ? "quad" : "triangle", s.tess_control_points,
                  s.tess_window);
     } else if (pl.tess_hw && s.tess_hull) {
-        pl.tess_tcs = tess_hull_module(s, pl.name);
-        if (!pl.tess_tcs) return fail("tessellation hull module");
-        pl.tess_vs = tess_passthrough_module(pl.name);
-        if (!pl.tess_vs) return fail("tessellation VS module");
-        host_log("render: host-tessellated pipeline %s: the game's hull shader at 0x%llx, %s patches of %u, LDS window %u bytes",
-                 pl.name.c_str(), static_cast<unsigned long long>(s.hs_va), s.tess_quads ? "quad" : "triangle", s.tess_control_points,
-                 s.tess_window);
+        return fail("a hull pipeline that is not native (an older recipe's)");
     } else if (pl.tess_hw) {
         pl.tess_tcs = tess_tcs_module(s.tess_outer, s.tess_inner, s.tess_control_points, pl.tess_attrs ? pl.tess_attr_vec4s : 0, pl.name);
         if (!pl.tess_tcs) return fail("tessellation TCS module");
@@ -9135,10 +8828,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                  (lifted.rejections.empty() ? "its factors differ from the host's reading" : lifted.rejections[0])).c_str());
             }
         }
-        if (!pl.tess_attrs) {
-            pl.tess_vs = tess_passthrough_module(pl.name);
-            if (!pl.tess_vs) return fail("tessellation VS module");
-        }
+        if (!pl.tess_attrs) return fail("a tessellated pipeline whose LS is not its vertex stage (an older recipe's)");
         host_log("render: host-tessellated pipeline %s: control points %u, outer %g %g %g %g, inner %g %g", pl.name.c_str(),
                  s.tess_control_points, s.tess_outer[0], s.tess_outer[1], s.tess_outer[2], s.tess_outer[3], s.tess_inner[0],
                  s.tess_inner[1]);
@@ -9160,16 +8850,34 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         const StagePlan vp = stage_cb_plan(pl.vs, gcn::Stage::Vertex);
         const bool has_ps = !pl.ps.meta().buffers.empty() || pl.ps.lifted;
         const StagePlan pp = has_ps ? stage_cb_plan(pl.ps, gcn::Stage::Pixel) : StagePlan{true, false, 0};
-        if (vp.bad || pp.bad) return fail("a stage declares uniform buffers its constant buffers' rule does not name");
-        if (vp.able && pp.able && !pl.tess_set_layout) {
+        const bool bad = vp.bad || pp.bad;
+        // BBHOST_TEST_STORAGE_RETRY=1 (a test): every pipeline with a uniform buffer is built once more, as one that mixes.
+        static const bool every = [] {
+            const char* e = std::getenv("BBHOST_TEST_STORAGE_RETRY");
+            return e && e[0] == '1';
+        }();
+        if (!bad && vp.able && pp.able && !pl.tess_set_layout && !(every && (vp.mask | pp.mask) && !pl.cb_storage)) {
             pl.uniform_layout = true;
             pl.cb_uniform[0] = vp.mask;
             pl.cb_uniform[1] = pp.mask;
-        } else if (vp.mask || pp.mask) {
-            pl.uniform_refused = true;
-            return fail("a stage that reads uniform buffers with one that does not fit the uniform layout");
+        } else if (bad || vp.mask || pp.mask) {
+            const char* const why = bad ? "a stage declares uniform buffers its constant buffers' rule does not name"
+                                        : "a stage that reads uniform buffers with one that does not fit the uniform layout";
+            // The same stages once more, their lifts reading every constant buffer as a storage buffer, which any stage
+            // runs beside - a translation, a host's own shader, a stage with too many buffers. Refused, a pipeline with
+            // nothing to fall back to had all of its draws skipped.
+            if (g_cb_storage_lean && !pl.cb_storage) {
+                note_storage_rebuild(pl.name, why);
+                pl.cb_storage = true;
+                return build_gfx_pipeline(pl, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
+                                          ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only);
+            }
+            pl.uniform_refused = !bad;
+            return fail(why);
         }
     }
+    for (std::optional<TableMaskJob>& m : masks)
+        if (m) queue_table_mask(std::move(*m));
     if (g_set_layouts) {
         // Pipeline libraries: every vertex shader's set has the shared layout, so a
         // pixel shader's fragment-shader library is laid out the same whatever
@@ -9549,7 +9257,7 @@ VkPipeline pre_raster_library(const ShaderStage& vs, const ShaderStage& gs, VkPo
         key = fnv1a(t, sizeof(t), key ^ 0x7e56000000000000ull);
     } else if (tess) {
         // The generated modules are made once each and never destroyed
-        // (tess_tcs_module, tess_passthrough_module, the stage cache's LS), so
+        // (tess_tcs_module, the stage cache's LS), so
         // their handles name them for this process's library map.
         const std::uint64_t t[3] = {reinterpret_cast<std::uint64_t>(tess->vertex), reinterpret_cast<std::uint64_t>(tess->control),
                                     tess->control_points};
@@ -9859,6 +9567,9 @@ struct PrecompileJob {
     std::uint32_t clip_discard = 0;
     // Type 10 (the hull prebuild's recipe shadow, shadow_recipe): the draw's content key's parts (ContentParts).
     std::shared_ptr<const void> shadow_parts;
+    // Type 12: the shadow blur's variant whose pipeline for the tiles is wanted (make_tiles_pipeline).
+    GfxPipeline* tiles = nullptr;
+    bool filtered = false;  // ... a pair's, for a scene brought to the picture's size (GfxPipeline::filtered_pipeline)
     // The load it was queued for (precompile_job_load): a loading screen's
     // number while one is up - the shaders that load made go ahead of the
     // older jobs, and so do their twins, and the loading screen's wait
@@ -9933,6 +9644,7 @@ struct Precompiler {
     std::atomic<std::uint64_t> clip_twins_queued{0}, clip_twins_built{0}, clip_twins_failed{0};
     std::unordered_set<std::uint64_t> vs_stage_keys;            // under mu
     std::atomic<std::uint64_t> vs_queued{0}, vs_done{0}, vs_failed{0}, vs_translate_us{0}, vs_library_us{0}, vs_stage_hits{0};
+    std::atomic<std::uint64_t> vs_domains{0};  // domain shaders, left to their hull draws' pipelines
     std::uint64_t vs_miss_not_ready = 0, vs_miss_queued = 0, vs_miss_compiling = 0, vs_miss_failed = 0, vs_miss_path = 0, vs_miss_comp = 0, vs_miss_rsrc = 0, vs_miss_out_cntl = 0,
                   vs_miss_formats = 0, vs_miss_elements = 0, vs_miss_dims = 0, vs_miss_modes = 0, vs_miss_other = 0;  // under mu
     std::vector<std::string> not_ready;                         // under mu: the first draw translations with no record
@@ -9967,6 +9679,7 @@ void relink_pipeline(Precompiler& w, const PrecompileJob& job);
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe);
 void shadow_recipe(const PrecompileJob& job);  // the hull prebuild's recipe shadow (job type 10)
 void hull_prebuild_job(Precompiler& w, const PrecompileJob& job);  // the hull prebuild (job type 11)
+void make_tiles_pipeline(GfxPipeline& v, bool filtered = false);   // the shadow blur's for its tiles, and the like (job type 12)
 // A plugin's look made ahead (look_prewarm): its generation, and its twins
 // built, failed and skipped (a newer look's took over), with their worker time.
 std::atomic<std::uint32_t> g_look_gen{0};
@@ -10117,6 +9830,8 @@ Precompiler& precompiler() {
                         shadow_recipe(job);
                     } else if (job.type == 11) {
                         hull_prebuild_job(*w, job);
+                    } else if (job.type == 12) {
+                        make_tiles_pipeline(*job.tiles, job.filtered);
                     } else if (job.type == 9) {
                         const ComputeRecipe& c = *job.compute;
                         (precompile_compute_recorded(c.name, c.words, c.rsrc1, c.rsrc2, c.threads, c.dims, c.modes) ? g_pmanifest.compute_built
@@ -10583,13 +10298,11 @@ std::atomic<UniformCounts*> g_uniform_counts{nullptr};
 thread_local UniformCounts* t_uniform_counts = nullptr;
 std::atomic<std::uint64_t> g_uniform_misfits{0};
 std::atomic<std::uint64_t> g_uniform_short{0};  // note_uniform_short
-// BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
-// the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise.
-const bool g_cb_storage_lean = [] {
-    const char* e = std::getenv("BBHOST_CB_STORAGE_LEAN");
-    return !(e && e[0] == '0');
-}();
+std::atomic<std::uint64_t> g_uniform_padded{0};  // one shorter than what its stage reads, copied with zeros after its bytes (BBHOST_TOOLING=1)
 std::atomic<std::uint64_t> g_storage_lean_draws{0};  // drawn with it (counted with BBHOST_TOOLING=1)
+// Draws the characters' capture asks for (GfxPipeline::capture_variant): drawn with their variant; uncaptured, it being made
+// or not to be had; and uncaptured because a buffer of theirs did not bind in it.
+std::atomic<std::uint64_t> g_capture_drawn{0}, g_capture_waits{0}, g_capture_unfit{0};
 __attribute__((noinline)) UniformCounts& uniform_counts_made() {
     UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
     c->next = g_uniform_counts.load(std::memory_order_relaxed);
@@ -10627,6 +10340,10 @@ void uniform_refused_report() {
     for (std::size_t k = 0; k < v.size() && k < 10; ++k) top += " " + v[k].second + "=" + std::to_string(v[k].first);
     host_log("render: lean variants refused for the uniform layout: %zu pipelines, their fallbacks drew %llu draws%s%s", v.size(),
              static_cast<unsigned long long>(draws), v.empty() ? "" : "; the most:", top.c_str());
+    std::lock_guard<std::mutex> lk2(gpu::g_storage_rebuilt_mu);
+    host_log("render: pipelines built once more with storage buffers (their stages did not fit the uniform layout together): %zu%s%s",
+             gpu::g_storage_rebuilt.size(), gpu::g_storage_rebuilt.empty() ? "" : ", first by name ",
+             gpu::g_storage_rebuilt.empty() ? "" : gpu::g_storage_rebuilt.begin()->c_str());
 }
 void note_uniform_draw(std::uint32_t bits) {
     UniformCounts& c = t_uniform_counts ? *t_uniform_counts : uniform_counts_made();
@@ -10709,9 +10426,6 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     t_library_owner = nullptr;
     t_replaying = false;
     ok = ok && key != 0 && pl->pipeline;
-    // The host tessellator's LS passes the recorded draws ran: their compute
-    // pipelines too, or a draw builds them on the command processor.
-    if (ok && !(r.s.tess_native && !tess_native_async())) ls_pass_prebuild(r);  // a native hull pipeline's draws take no LS pass
     // Relinked here, with its first draw's specialization, so the draw takes
     // the optimized pipeline at once.
     if (ok && pl->library && pl->relink_pending && r.relink && g_library_relink) {
@@ -11013,6 +10727,7 @@ std::string translation_error_kind(const std::string& e) {
 // The shader sweep's results (shader_sweep_start).
 struct SweepStats {
     std::atomic<std::uint64_t> queued{0}, done{0}, skipped{0}, failed{0}, us{0}, eboot{0}, bundles{0};
+    std::atomic<std::uint64_t> domains{0};  // domain shaders, left to their hull draws' pipelines
     std::mutex mu;
     std::map<std::string, std::uint64_t> fail_reasons;  // under mu
     std::unordered_set<std::uint64_t> keys;              // under mu: the stage keys it compiled (and their twins)
@@ -11593,6 +11308,16 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
     rec.out_cntl = regs[8];
     const gcn::Program prog = gcn::decode(code.words.data(), code.words.size());
     if (!prog.errors.empty()) return give_up("decode");
+    // A domain shader: a container of the vertex type whose program reads its
+    // patch from the tessellation's local memory. Its stage takes the patch as
+    // its hull shader leaves it, so the pipeline of its hull draws makes it
+    // (the hull prebuild, the pipeline manifest, the draw), nothing here.
+    // (ds_swizzle_b32, 53, reads no memory: gcn/translate.cpp's uses_lds.)
+    if (std::any_of(prog.insts.begin(), prog.insts.end(),
+                    [](const gcn::Inst& in) { return in.enc == gcn::Enc::DS && !in.gds && in.op != 53; })) {
+        (job.sweep ? g_sweep_stats.domains : w.vs_domains).fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     gcn::TranslateOptions paths_options;  // as paths_for
     paths_options.stage = gcn::Stage::Vertex;
     paths_options.rsrc1 = rec.rsrc1;
@@ -11866,11 +11591,12 @@ void sweep_thread(int index) {
                     g_sweeper.finished = true;
                     std::ofstream(g_sweeper.stamp_path, std::ios::trunc)
                         << g_sweeper.stamp << "shaders " << g_sweeper.total << " compiled " << g_sweep_stats.done.load() << " skipped "
-                        << g_sweep_stats.skipped.load() << " failed " << g_sweep_stats.failed.load() << "\n";
-                    host_log("render: shader sweep: done, %llu compiled into the caches, %llu compiled by the game first, %llu failed; %.1f s "
-                             "after it started (%.1f s of its threads' time)",
+                        << g_sweep_stats.skipped.load() << " failed " << g_sweep_stats.failed.load() << " domain "
+                        << g_sweep_stats.domains.load() << "\n";
+                    host_log("render: shader sweep: done, %llu compiled into the caches, %llu compiled by the game first, %llu failed, %llu "
+                             "domain shaders left to their hull draws' pipelines; %.1f s after it started (%.1f s of its threads' time)",
                              static_cast<unsigned long long>(g_sweep_stats.done.load()), static_cast<unsigned long long>(g_sweep_stats.skipped.load()),
-                             static_cast<unsigned long long>(g_sweep_stats.failed.load()),
+                             static_cast<unsigned long long>(g_sweep_stats.failed.load()), static_cast<unsigned long long>(g_sweep_stats.domains.load()),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - g_sweeper.started).count(),
                              g_sweep_stats.us.load() / 1e6);
                 }
@@ -11991,7 +11717,8 @@ void compile_session_progress(std::uint64_t& total, std::uint64_t& done, std::ui
     }
     total = sweep_total + pre_done + pre_left;
     // What the sweep finished (a cancel drops the rest without doing it).
-    const std::uint64_t sweep_did = g_sweep_stats.done.load() + g_sweep_stats.skipped.load() + g_sweep_stats.failed.load();
+    const std::uint64_t sweep_did =
+        g_sweep_stats.done.load() + g_sweep_stats.skipped.load() + g_sweep_stats.failed.load() + g_sweep_stats.domains.load();
     done = std::min(sweep_did, sweep_total) + pre_done;
     (void)sweep_left;
     failed = g_sweep_stats.failed.load();
@@ -12039,12 +11766,14 @@ void shader_sweep_report() {
         left = g_sweeper.jobs.size() + static_cast<std::size_t>(g_sweeper.running);
     }
     host_log("render: shader sweep: %llu of %llu shaders (%llu the eboot's own, %llu the bundles') compiled into the caches (%.1f s of its "
-             "threads' time), %llu compiled by the game first, %llu failed, %zu left; stages a draw built that it had compiled %llu; "
+             "threads' time), %llu compiled by the game first, %llu failed, %llu domain shaders left to their hull draws' pipelines, %zu "
+             "left; stages a draw built that it had compiled %llu; "
              "%llu translations left out of the full translation cache%s%s",
              static_cast<unsigned long long>(g_sweep_stats.done.load()), static_cast<unsigned long long>(g_sweep_stats.queued.load()),
              static_cast<unsigned long long>(g_sweep_stats.eboot.load()), static_cast<unsigned long long>(g_sweep_stats.bundles.load()),
              g_sweep_stats.us.load() / 1e6, static_cast<unsigned long long>(g_sweep_stats.skipped.load()),
-             static_cast<unsigned long long>(g_sweep_stats.failed.load()), left, static_cast<unsigned long long>(g_sweep_stats.draw_hits.load()),
+             static_cast<unsigned long long>(g_sweep_stats.failed.load()), static_cast<unsigned long long>(g_sweep_stats.domains.load()), left,
+             static_cast<unsigned long long>(g_sweep_stats.draw_hits.load()),
              static_cast<unsigned long long>(translation_cache_bounded_left_out()), reasons.empty() ? "" : "; failed by reason:", reasons.c_str());
 }
 
@@ -12253,7 +11982,9 @@ bool read(Reader& r, ManifestStage& m) {
     for (std::size_t k = 0; k < m.modes.size(); ++k) m.modes[k] = r.u8() != 0;
     m.input_map.resize(r.count(1));
     for (std::uint8_t& x : m.input_map) x = r.u8();
-    return r.ok && m.stage <= 3 && (m.stage != 2 || m.domain_level <= static_cast<std::uint32_t>(gcn::Stage::TessEval)) && !m.words.empty();
+    // (A vertex stage's record with a domain level is the grid domain's, gone: not replayed.)
+    return r.ok && m.stage <= 3 && (m.stage != 2 || m.domain_level <= static_cast<std::uint32_t>(gcn::Stage::TessEval)) &&
+           (m.stage == 2 || m.domain_level == 0) && !m.words.empty();
 }
 }  // namespace manifest_file
 
@@ -12408,9 +12139,9 @@ void write(Writer& out, const PipelineRecipe& rc) {
     // LS and the hull as it names the others: kLsNamed, kHsNamed).
     w.u32((s.tess_hw ? 1u : 0u) | (s.tess_attrs ? 2u : 0u) | (s.tess_hull ? 4u : 0u) | (s.tess_quads ? 8u : 0u) | (s.tess_cw ? 16u : 0u) |
           (s.tess_native ? 32u : 0u) | (rc.has_ls ? 64u : 0u) | (rc.has_hs ? 128u : 0u) | (rc.has_ls_fetch ? 256u : 0u) |
-          (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
+          (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
     for (std::uint32_t v : {s.tess_control_points, s.tess_attr_vec4s, s.ls_rsrc1, s.ls_rsrc2, s.hs_rsrc1, s.hs_rsrc2, s.tess_window,
-                            static_cast<std::uint32_t>(s.tess_spacing), s.domain_level}) {
+                            static_cast<std::uint32_t>(s.tess_spacing), 0u /* the grid domain's level, gone */}) {
         w.u32(v);
     }
     pod(w, s.tess_outer);
@@ -12424,21 +12155,6 @@ void write(Writer& out, const PipelineRecipe& rc) {
         w.u32(static_cast<std::uint32_t>(cp->fetch_sgpr));
     }
     if (rc.has_ls_fetch) words(w, rc.ls_fetch.words);
-    if (!rc.ls_passes.empty()) {
-        // The LS passes (version 3, flag 1024): a count, then each one's
-        // flags (1: its LS named, as a list names programs), registers, LS
-        // and the fetch shader's words when it has one.
-        w.u32(static_cast<std::uint32_t>(rc.ls_passes.size()));
-        for (const PipelineRecipe::LsPassRecord& p : rc.ls_passes) {
-            w.u32(0u);
-            for (std::uint32_t v : {p.rsrc1, p.rsrc2, p.hull ? 1u : 0u, p.window, p.control_points}) w.u32(v);
-            words(w, p.ls.words);
-            str(w, p.ls.name);
-            w.u32(static_cast<std::uint32_t>(p.ls.fetch_sgpr));
-            w.u32(p.has_fetch ? 1u : 0u);
-            if (p.has_fetch) words(w, p.fetch.words);
-        }
-    }
     if (rc.has_gs) {
         // A geometry-shader pipeline (version 5, flag 4096): flags (1 its ES
         // named, 2 its copy shader named: a list's), the ES's registers, the
@@ -12606,12 +12322,15 @@ bool read(Reader& in, PipelineRecipe& rc) {
     s.tess_quads = tf & 8;
     s.tess_cw = tf & 16;
     s.tess_native = tf & 32;
+    // A game hull draw's record not on its native hull pipeline: the LS pass's form, which no build makes now. Unread
+    // (counted with the unreadable), not built.
+    if (s.tess_hull && !s.tess_native) return false;
     rc.has_ls = tf & 64;
     rc.has_hs = tf & 128;
     rc.has_ls_fetch = tf & 256;
-    std::uint32_t spacing = 0;
+    std::uint32_t spacing = 0, domain_level = 0;  // (the grid domain's level: read and dropped)
     for (std::uint32_t* v : {&s.tess_control_points, &s.tess_attr_vec4s, &s.ls_rsrc1, &s.ls_rsrc2, &s.hs_rsrc1, &s.hs_rsrc2, &s.tess_window, &spacing,
-                             &s.domain_level}) {
+                             &domain_level}) {
         *v = r.u32();
     }
     s.tess_spacing = static_cast<int>(spacing);
@@ -12641,11 +12360,16 @@ bool read(Reader& in, PipelineRecipe& rc) {
         words(r, rc.ls_fetch.words);
         rc.ls_fetch.hash = fnv1a(rc.ls_fetch.words.data(), rc.ls_fetch.words.size() * 4);
     }
-    // The LS passes (flag 1024): a count, then each one's flags (1: its LS
-    // named), registers, LS and the fetch shader's words when it has one.
+    // The LS passes (flag 1024, an older file's: the LS pass is gone): a count, then each one's flags (1: its LS
+    // named), registers, LS and the fetch shader's words when it has one - read and dropped.
     const std::uint32_t passes = (tf & 1024) ? r.count(28) : 0u;
     for (std::uint32_t k = 0; k < passes && r.ok; ++k) {
-        PipelineRecipe::LsPassRecord p;
+        struct {
+            CachedProgram ls;
+            bool has_fetch = false, hull = false;
+            FetchProgram fetch;
+            std::uint32_t rsrc1 = 0, rsrc2 = 0, window = 0, control_points = 0;
+        } p;
         const bool ref = (r.u32() & 1u) != 0;
         std::uint32_t hull = 0;
         for (std::uint32_t* v : {&p.rsrc1, &p.rsrc2, &hull, &p.window, &p.control_points}) *v = r.u32();
@@ -12668,7 +12392,6 @@ bool read(Reader& in, PipelineRecipe& rc) {
             words(r, p.fetch.words);
             p.fetch.hash = fnv1a(p.fetch.words.data(), p.fetch.words.size() * 4);
         }
-        rc.ls_passes.push_back(std::move(p));
     }
     // A geometry-shader pipeline (version 5, flag 4096).
     if (tf & 4096) {
@@ -12783,7 +12506,7 @@ void precompile_report() {
                  "%llu failed and dropped; pipeline builds that took one %llu (%llu of the shipped list's; one recorded but not built yet %llu, "
                  "another layout %llu); "
                  "%llu recorded in this run, %zu kept, %llu left out for the size limit; compute pipelines: %llu from records built at the start "
-                 "(%llu not: failed, or built first by another), %llu recorded in this run; %s",
+                 "(%llu not: failed, or built first by another), %llu recorded in this run",
                  static_cast<unsigned long long>(g_pmanifest.loaded.load()), static_cast<unsigned long long>(g_pmanifest.done.load()),
                  g_pmanifest.build_us.load() / 1e6, static_cast<unsigned long long>(g_pmanifest.relinked.load()),
                  static_cast<unsigned long long>(g_pmanifest.failed.load()), static_cast<unsigned long long>(g_pmanifest.taken.load()),
@@ -12792,7 +12515,7 @@ void precompile_report() {
                  static_cast<unsigned long long>(g_pmanifest.recorded.load()), kept,
                  static_cast<unsigned long long>(g_pmanifest.dropped.load()), static_cast<unsigned long long>(g_pmanifest.compute_built.load()),
                  static_cast<unsigned long long>(g_pmanifest.compute_failed.load()),
-                 static_cast<unsigned long long>(g_pmanifest.compute_recorded.load()), ls_pass_report().c_str());
+                 static_cast<unsigned long long>(g_pmanifest.compute_recorded.load()));
         if (g_look_gen.load())
             host_log("render: a plugin's look made ahead: %u sets of numbers, %llu twins built (%.1f s of worker time), %llu failed, %llu skipped "
                      "for a newer set",
@@ -12817,13 +12540,15 @@ void precompile_report() {
     host_log("render: vertex shaders compiled at creation: %llu clip-varying twins and %llu without vertex inputs among them "
              "(BBHOST_PREDICT_VARIANTS)", static_cast<unsigned long long>(g_vs_clip_twins.load()),
              static_cast<unsigned long long>(g_vs_fetchless.load()));
-    host_log("render: vertex shaders compiled at creation: %llu queued, %llu done, %llu failed (translate %.1f s, libraries %.1f s); "
+    host_log("render: vertex shaders compiled at creation: %llu queued, %llu done, %llu failed, %llu domain shaders left to their hull draws' "
+             "pipelines (translate %.1f s, libraries %.1f s); "
              "pipeline builds that found the stage ready %llu; no-fallback translations it did not serve: never queued %llu, still queued %llu, "
              "being compiled %llu, failed %llu, "
              "without vertex input %llu, VGPR_COMP_CNT %llu, resource registers %llu, output control %llu, constant formats %llu, "
              "elements %llu, image dims %llu, sampler modes %llu, other %llu",
              static_cast<unsigned long long>(w.vs_queued.load()), static_cast<unsigned long long>(w.vs_done.load()),
-             static_cast<unsigned long long>(w.vs_failed.load()), w.vs_translate_us.load() / 1e6, w.vs_library_us.load() / 1e6,
+             static_cast<unsigned long long>(w.vs_failed.load()), static_cast<unsigned long long>(w.vs_domains.load()),
+             w.vs_translate_us.load() / 1e6, w.vs_library_us.load() / 1e6,
              static_cast<unsigned long long>(w.vs_stage_hits.load()), static_cast<unsigned long long>(w.vs_miss_not_ready),
              static_cast<unsigned long long>(w.vs_miss_queued), static_cast<unsigned long long>(w.vs_miss_compiling),
              static_cast<unsigned long long>(w.vs_miss_failed), static_cast<unsigned long long>(w.vs_miss_path),
@@ -12862,7 +12587,7 @@ void precompile_report() {
     for (const std::string& n : w.not_ready) names += n;
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
-    if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (!reasons.empty()) host_log("render: shaders not compiled at creation, by reason:%s", reasons.c_str());
     if (g_prebuild_report) g_prebuild_report();
     if (g_recipe_shadow_n[0].load() || g_recipe_shadow_n[1].load() || g_recipe_shadow_n[2].load()) {
         host_log("render: hull prebuild recipe shadow: synthesized recipes whose content key was the draw's: %llu; whose keys differ: %llu; "
@@ -12940,7 +12665,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
 
     TessLibraryStages tess;
     if (pl.tess_hw) {
-        tess.vertex = pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs;
+        tess.vertex = pl.tess_ls.module;
         tess.control = pl.tess_tcs;
         tess.control_points = pl.tess_control_points;
         tess.content = pl.tess_native ? pl.tess_native_content : 0;
@@ -13104,7 +12829,10 @@ int hlsl_stages_from_lifts(GfxPipeline& pl, bool make) {
         hull.spirv = pl.tess_hull_spirv;
         if (const std::shared_ptr<const CachedStage> lift = hlsl_lift_stage(hull, make)) {
             pl.tess_tcs = lift->module;
-            pl.tess_hull_spirv.clear();
+            // (The lift's words, not DXC's, where a capture may take the control stage: hlsl_lift_of finds no DXC
+            // module in them, so no later refusal swaps them again.)
+            if (capture_draw_configured()) pl.tess_hull_spirv = lift->meta.spirv;
+            else pl.tess_hull_spirv.clear();
             ++swapped;
         }
     }
@@ -13292,7 +13020,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         si.pName = "main";
         stages.push_back(si);
     };
-    if (pl.tess_hw && (!pl.tess_tcs || !(pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs))) {
+    if (pl.tess_hw && (!pl.tess_tcs || !pl.tess_ls.module)) {
         // The generated stages are made in build_gfx_pipeline; a pipeline that
         // reached here without them would hand the driver a null module.
         static std::atomic<int> logs{0};
@@ -13306,12 +13034,11 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     const auto collect_stages = [&] {
         stages.clear();
         if (pl.tess_hw) {
-            // The host's own tessellator. The control points are
-            // already in the buffer the LS compute pass wrote, so the vertex stage
-            // carries nothing and the control stage only the hull shader's
-            // factors; `pl.vs` holds the domain shader, which is the evaluation
-            // stage.
-            stage(VK_SHADER_STAGE_VERTEX_BIT, pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs);
+            // The host's own tessellator: the LS is the vertex stage, the
+            // control stage the hull shader's factors (or, on a native hull
+            // pipeline, the game's hull lifted); `pl.vs` holds the domain
+            // shader, which is the evaluation stage.
+            stage(VK_SHADER_STAGE_VERTEX_BIT, pl.tess_ls.module);
             stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, pl.tess_tcs);
             stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, pl.vs.module);
         } else if (pl.gs_native && pl.gs_as_vs) {
@@ -13642,6 +13369,216 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     return true;
 }
 
+void spirv_discard_branches(const std::vector<std::uint32_t>& spirv, bool& discard, bool& branches);
+// The locations a pixel module's inputs have, a bit each; all set where they are not known.
+std::uint32_t input_locations(const std::vector<std::uint32_t>& spirv) {
+    if (spirv.size() < 5) return ~0u;
+    std::unordered_map<std::uint32_t, std::uint32_t> location;
+    std::uint32_t mask = 0;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (n == 0 || i + n > spirv.size()) return ~0u;
+        if (op == 71 && n >= 4 && spirv[i + 2] == 30) location[spirv[i + 1]] = spirv[i + 3];  // OpDecorate .. Location
+        if (op == 59 && n >= 4 && spirv[i + 3] == 1) {                                        // OpVariable .. Input
+            if (const auto at = location.find(spirv[i + 2]); at != location.end()) mask |= at->second < 32 ? 1u << at->second : ~0u;
+        }
+        i += n;
+    }
+    return mask;
+}
+const char* tiles_suffix(const GfxPipeline& v, bool filtered) {
+    return filtered ? " (both draws, the scene filtered)" : v.merge ? " (both draws)" : v.glow ? " (regions)" : " (tiles)";
+}
+// How a pass of the glow is laid over its target: a blur by its alpha, the addition by its alpha over all of what is there.
+VkPipelineColorBlendAttachmentState glow_blend(std::uint8_t pass) {
+    VkPipelineColorBlendAttachmentState b{};
+    b.blendEnable = VK_TRUE;
+    b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    b.dstColorBlendFactor = pass == kGlowAdd ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    b.colorBlendOp = VK_BLEND_OP_ADD;
+    b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    b.alphaBlendOp = VK_BLEND_OP_ADD;
+    b.colorWriteMask = 0xf;
+    return b;
+}
+// The sun shadow's blur by tiles (host/post_tiles.h): variant `v`'s pipeline with our vertex stage and a triangle list in
+// place of the game's quad - the game's pixel shader as `v` has it, its layout and its one target, and no state that
+// could keep a fragment out (shadow_blur_pass_locked asks the draw for the same). Its dynamic state is every pipeline's,
+// so that a bind of it leaves the values the draws around it set. Made by a worker (a job of type 12), or in place for a
+// second pass whose first is drawn already.
+// Or a pass of the glow by regions (host/glow_regions.h): the game's quad itself, by our vertex stage, once for each of
+// sixteen viewports, blended as the pass is (glow_pass_locked asks the draw for the same) - and for the addition a second
+// one, over the regions it leaves out, that writes the alpha and nothing else (GlowDraws::alpha).
+// Or a pair of draws made one (host/merge_draws.h): the second draw's own vertex stage and triangle, all four channels
+// written, and its pixel shader with the copy's colour beside its alpha (merge_second_locked asks the draws for the rest);
+// or the first's, its pixel shader with the second's alpha beside its colour, in a layout with the second's set behind its
+// own (kMergeMix). `filtered`: the first kind, for a scene the copy brings to the picture's size through a filter.
+// Or a pass of the motion blur by tiles (host/motion_tiles.h): the draw as it is, its own two stages and triangle, against a
+// depth image that keeps it off the tiles left out (motion_pass_locked asks the draw for the rest).
+void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
+    const PipelineBuildScope build_scope(v, v.merge    ? "for a pair of draws"
+                                            : v.motion ? "for the motion blur's tiles"
+                                            : v.glow   ? "for the glow's regions"
+                                                       : "for the shadow blur's tiles");
+    const auto t0 = std::chrono::steady_clock::now();
+    VkPipeline made = VK_NULL_HANDLE, alpha = VK_NULL_HANDLE;
+    VkShaderModule merged = VK_NULL_HANDLE;
+    bool fits = false;
+    std::string why;
+    if (v.merge) {
+        static const bool aside = [] {  // BBHOST_MERGE_DRAWS_MUTANT=1: the copy one texel aside, which the compare must see
+            const char* e = std::getenv("BBHOST_MERGE_DRAWS_MUTANT");
+            return e && e[0] == '1';
+        }();
+        std::vector<std::uint32_t> words = v.ps.meta().spirv;
+        fits = v.ps.module && v.vs.module && v.merge_input && !v.clip_discard && !v.ps.meta().bindless;
+        if (v.merge == kMergeMix) {
+            merge_draws::AlphaFrom from = kMergeAlpha;
+            from.device_halves = gcn::native_half_rtz();  // (the second's program converts by v_cvt_pkrtz_f16_f32 alone)
+            fits = fits && v.merge_input->layout && merge_draws::with_alpha(words, from, gcn::kWideTargetSpecId, &why, aside);
+        } else {
+            std::uint32_t set = 0;
+            merge_draws::Filtered with{gcn::kWideTargetSpecId, 1};
+            fits = fits && merge_draws::with_copy(words, set, filtered ? v.filtered_binding : v.merge_binding, &why, aside, filtered ? &with : nullptr) &&
+                   set == 1 && with.set == 1;
+            if (filtered) v.filtered_sampler = with.binding;  // (the other one may be made at the same time)
+        }
+        fits = fits && make_module(words, merged);
+    } else {
+        // What our vertex stage gives the pixel shader: the texture coordinates, at location 1 (the glow's, at 0). And no
+        // pixel of a tile that it may leave as it was.
+        bool discard = true, branches = true;
+        spirv_discard_branches(v.ps.meta().spirv, discard, branches);
+        fits = v.ps.module && !v.clip_discard && !discard && !branches;
+        fits = fits && (v.motion ? v.vs.module && v.merge_input && !v.ps.meta().bindless
+                                 : input_locations(v.ps.meta().spirv) == (v.glow ? 1u << 0 : 1u << 1));
+    }
+    if (fits && (v.merge || (v.motion ? motion_tiles_prepare() : v.glow ? glow_regions_prepare() : post_tiles_prepare()))) {
+        VkPipelineShaderStageCreateInfo stages[2] = {};
+        for (VkPipelineShaderStageCreateInfo& st : stages) {
+            st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            st.pName = "main";
+        }
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = v.merge || v.motion ? v.vs.module : v.glow ? glow_regions_vertex_stage() : post_tiles_vertex_stage();
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = v.merge ? merged : v.ps.module;
+        const char* const owner = t_library_owner;
+        t_library_owner = v.name.c_str();
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
+        const bool ps_sized = fragment_stage_wave(v.ps.meta(), stages[1], ps_wave);
+        const VkFormat format = v.merge || v.motion ? kMergeFormat : v.glow ? kGlowFormat : VK_FORMAT_R8G8B8A8_UNORM;
+        const VkSpecializationMapEntry wide_entry{gcn::kWideTargetSpecId, 0, 4};
+        const std::uint32_t wide = wide_targets({format});
+        const VkSpecializationInfo wide_spec{1, &wide_entry, sizeof(wide), &wide};
+        if (has_spec_constant(v.ps.meta().spirv, gcn::kWideTargetSpecId)) stages[1].pSpecializationInfo = &wide_spec;
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        if (v.merge || v.motion) {
+            vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(v.merge_input->bindings.size());
+            vi.pVertexBindingDescriptions = v.merge_input->bindings.data();
+            vi.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(v.merge_input->attributes.size());
+            vi.pVertexAttributeDescriptions = v.merge_input->attributes.data();
+        }
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = v.merge || v.motion || v.glow ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = v.glow ? glow_regions::kViewports : 1;
+        vp.scissorCount = vp.viewportCount;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.lineWidth = 1.0f;
+        rs.depthClampEnable = (v.merge || v.motion) && v.merge_input->depth_clamp ? VK_TRUE : VK_FALSE;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        if (v.motion) {  // (the draw's depth is its viewport's: motion_tiles::kFirstDepth, kSecondDepth)
+            ds.depthTestEnable = VK_TRUE;
+            ds.depthCompareOp = VK_COMPARE_OP_LESS;
+        }
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask = 0xf;
+        if (v.glow) blend = glow_blend(v.glow);
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &blend;
+        const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                      VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                      VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+        VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dsi.dynamicStateCount = g.has_depth_bounds ? 7 : 6;
+        dsi.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachmentFormats = &format;
+        if (v.motion) ri.depthAttachmentFormat = VK_FORMAT_D16_UNORM;  // motion_tiles_sort_locked's
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.pNext = &ri;
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &vi;
+        gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp;
+        gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds;
+        gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &dsi;
+        gpci.layout = v.merge == kMergeMix ? v.merge_input->layout : v.layout ? v.layout : g.gfx_pipe_layout;
+        if (gfx_unoptimized_mode() == 2) gpci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+        const auto create = [&] {
+            const auto w0 = std::chrono::steady_clock::now();
+            const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &made) == VK_SUCCESS;
+            if (!ok) made = VK_NULL_HANDLE;
+            note_pipeline_work(kWorkWhole, work_us_since(w0));
+            return ok;
+        };
+        if (!create() && ps_sized) {
+            fragment_stage_unsized(stages[1]);
+            fragment_stage_wave_refused(create());
+        }
+        if (made && v.glow == kGlowAdd) {
+            static constexpr VkBool32 kRest = VK_TRUE;
+            static constexpr VkSpecializationMapEntry kRestEntry{0, 0, sizeof(kRest)};
+            static constexpr VkSpecializationInfo kRestSpec{1, &kRestEntry, sizeof(kRest), &kRest};
+            stages[0].pSpecializationInfo = &kRestSpec;
+            stages[1] = VkPipelineShaderStageCreateInfo{};
+            stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[1].module = glow_regions_alpha_stage();
+            stages[1].pName = "main";
+            blend = {};
+            blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+            const VkPipeline regions = std::exchange(made, VK_NULL_HANDLE);
+            create();
+            alpha = std::exchange(made, regions);
+        }
+        t_library_owner = owner;
+    }
+    if (merged) vkDestroyShaderModule(g.device, merged, nullptr);
+    if (alpha) {
+        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(alpha), (v.name + " (the other regions' alpha)").c_str());
+        g.gfx_pipelines.fetch_add(1);
+        v.alpha_pipeline = alpha;  // (published with the one below)
+    }
+    if (made) {
+        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + tiles_suffix(v, filtered)).c_str());
+        g.gfx_pipelines.fetch_add(1);
+        std::atomic_ref<VkPipeline>(filtered ? v.filtered_pipeline : v.tiles_pipeline).store(made, std::memory_order_release);
+    }
+    host_log("render: pipeline %s%s for the %s: %s%s%s in %.1f ms on %s", v.name.c_str(), v.lean ? "" : " (fallback)",
+             v.merge == kMergeMix ? "mix with the scene and its alpha in one draw"
+             : filtered           ? "scene's copy through a filter and itself in one draw"
+             : v.merge            ? "scene's copy and itself in one draw"
+             : v.motion           ? "motion blur's tiles"
+             : v.glow             ? "glow's regions"
+                                  : "shadow blur's tiles",
+             made ? "made" : fits ? "refused" : "not for this pixel shader", why.empty() ? "" : (" (" + why + ")").c_str(),
+             made ? "" : v.merge ? ", drawn as asked," : ", its passes drawn whole,", static_cast<double>(work_us_since(t0)) / 1000.0,
+             t_pipeline_worker ? "a worker" : "the command processor");
+}
+
 // g_gfx by key with the last hits in front (entries are never erased).
 GfxPipeline* gfx_lookup(std::uint64_t key) {
     if (list_draw()) {  // stage 4b.1b: the map under the readers' lock (inserts take it exclusive), no memo
@@ -13881,8 +13818,8 @@ void queue_pipeline_build(GfxPipeline& base, GfxPipeline& variant, const DrawSta
         job->has_vertex_input = true;
         job->vertex_input = *vertex_input;
     }
-    if (&base != &variant)  // (lean_building_of, lean_storage_building_of)
-        std::atomic_ref<bool>(variant.cb_storage ? base.lean_storage_building : base.lean_building).store(true, std::memory_order_release);
+    if (&base != &variant)  // (lean_building_of, lean_storage_building_of, capture_building_of)
+        std::atomic_ref<bool>(variant_building_in(base, variant.slot)).store(true, std::memory_order_release);
     LeanBuilders& w = lean_builders();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -13898,13 +13835,14 @@ void queue_lean_variant(GfxPipeline& base, std::uint64_t lean_key, const DrawSta
                         const std::string& vs_name, const std::string& ps_name,
                         const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
                         const std::vector<std::pair<std::uint32_t, bool>>& ps_dims, const std::vector<bool>& vs_modes,
-                        const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input, bool cb_storage = false) {
+                        const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input, VariantSlot slot = VariantSlot::Lean) {
     GfxPipeline* lean_entry = nullptr;
     {
         cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
         lean_entry = &g_gfx[lean_key];
     }
-    lean_entry->cb_storage = cb_storage;  // the storage lean variant (GfxPipeline::lean_storage_variant)
+    lean_entry->slot = slot;
+    lean_entry->cb_storage = slot == VariantSlot::Storage;  // (its build may set it for the others: build_gfx_pipeline)
     queue_pipeline_build(base, *lean_entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_modes, ps_modes,
                          vertex_input);
 }
@@ -13922,31 +13860,14 @@ void apply_lean_builds_locked() {
     for (const auto& [base, variant] : done) {
         variant->building = false;
         std::atomic_ref<bool>(variant->made).store(true, std::memory_order_release);
-        if (base == variant) continue;  // a native hull pipeline (queue_native_pipeline): drawn by its own key
-        // Published after the variant is made, for stage 4b's pool (lean_of, lean_storage_of).
-        const bool storage = variant->cb_storage;
-        std::atomic_ref<GfxPipeline*>(storage ? base->lean_storage_variant : base->lean_variant).store(variant, std::memory_order_release);
-        std::atomic_ref<bool>(storage ? base->lean_storage_building : base->lean_building).store(false, std::memory_order_release);
+        if (base == variant) continue;  // (a pipeline built as its own variant: drawn by its own key)
+        // Published after the variant is made, for stage 4b's pool (lean_of, lean_storage_of, capture_of).
+        if (variant->slot == VariantSlot::Capture) variant->capture_from = upscale_capture_frame_locked();
+        std::atomic_ref<GfxPipeline*>(variant_in(*base, variant->slot)).store(variant, std::memory_order_release);
+        std::atomic_ref<bool>(variant_building_in(*base, variant->slot)).store(false, std::memory_order_release);
     }
 }
 
-// Under g.mu: a native hull pipeline (DrawState::tess_native) built by a
-// worker, as a no-fallback variant is - its lifts and its compile (monolithic,
-// 175 ms cold in the woods) off the command processor. Its entry is reserved
-// now; until the worker is done its draws go through the LS pass.
-void queue_native_pipeline(std::uint64_t key, const DrawState& s, const std::vector<std::uint32_t>& vs_words,
-                           const std::vector<std::uint32_t>& fetch_words, const std::vector<std::uint32_t>& ps_words,
-                           const std::string& vs_name, const std::string& ps_name,
-                           const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
-                           const std::vector<std::pair<std::uint32_t, bool>>& ps_dims, const std::vector<bool>& vs_modes,
-                           const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input) {
-    GfxPipeline& entry = [&]() -> GfxPipeline& {
-        cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
-        return g_gfx[key];
-    }();
-    queue_pipeline_build(entry, entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_modes, ps_modes, vertex_input,
-                         program_at(s.ls_va), program_at(s.hs_va));
-}
 // Under g.mu: a geometry-shader pipeline (DrawState::gs) built by a worker the
 // same way - its lifts and its compile off the command processor, no stall at
 // its first sight; until the worker is done its draws are not drawn (gs_draw).
@@ -14055,13 +13976,11 @@ void note_feedback_loops(const DrawState& s, const StageImages* stages, int nsta
 }
 
 // BBHOST_COPY_CENSUS (host/copy_census.h): what a draw read and wrote, and
-// the game's copy pass (PointSampleColor1 / PointSampleColorClamp1 under
+// the game's copy pass (host/copy_pass.h, or PointSampleColorClamp1 under
 // ScreenSpaceQuadShader) as a copy of its first pixel-shader image into its
 // first colour target. The attachments first: a draw that samples a copy of
 // an image it draws into reads it after the image changed.
-bool census_point_copy(const std::string& name) {
-    return name.size() >= 17 && name.compare(0, 9, "0b0acf50+") == 0 && (name.compare(9, 8, "f7229091") == 0 || name.compare(9, 8, "ccbf44a6") == 0);
-}
+bool census_point_copy(const GfxPipeline& pl) { return pl.point_copy || pl.name == "0b0acf50+ccbf44a6"; }
 // The channels a colour format has (bits of a write mask).
 std::uint32_t format_channels(VkFormat f) {
     switch (f) {
@@ -14227,10 +14146,8 @@ const char* draw_vertex_ids(const GpuDraw& d, std::uint32_t n, std::uint32_t* id
     }
     return nullptr;
 }
-// Phase 2's question for colour target t (host/full_write.h), from the draw's state, the bound pipeline's pixel shader and,
-// for the screen-space quad, its vertices as the vertex input reads them.
-full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline& bound, const GpuDraw& d, const VertexInputPlan* vi,
-                                   const std::string& name) {
+// The state of a draw into colour target t as host/full_write.h asks for it: all but its shaders and its geometry.
+full_write::Input full_write_state(const DrawState& s, int t) {
     full_write::Input in;
     const RtImage& r = *s.color[t];
     in.width = r.width;
@@ -14238,14 +14155,12 @@ full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline&
     in.layers = r.layers;
     in.mask = s.color_mask[t];
     in.channels = format_channels(r.format);
-    in.blend = s.gx_blend ? s.gx_blend->rt[t].enable != 0 : ((s.blend[t] >> 30) & 1) != 0;
+    in.blend = s.gx_blend && s.gx_blend->rt[t].enable;
     GfxFixedState f = fixed_state(s);
     in.depth_rejects = s.depth && f.depth_test && f.depth_compare != VK_COMPARE_OP_ALWAYS;
     in.stencil = s.depth && f.stencil_test;
     in.bounds = s.depth && f.depth_bounds_test;
     in.coverage = s.gx_blend && s.gx_blend->alpha_to_coverage;
-    spirv_discard_branches(bound.ps.meta().spirv, in.discard, in.branches);
-    if (bound.clip_discard) in.discard = true;
     in.raster_kill = ((s.clip_cntl >> 22) & 1) != 0;
     in.cull = f.cull_mode != 0;
     in.solid = f.polygon_mode == VK_POLYGON_MODE_FILL;
@@ -14258,8 +14173,17 @@ full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline&
     in.sc_y = s.scissor.offset.y;
     in.sc_w = s.scissor.extent.width;
     in.sc_h = s.scissor.extent.height;
+    return in;
+}
+// Phase 2's question for colour target t (host/full_write.h), from the draw's state, the bound pipeline's pixel shader and,
+// for the screen-space quad, its vertices as the vertex input reads them.
+full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline& bound, const GpuDraw& d, const VertexInputPlan* vi,
+                                   const std::string& name) {
+    full_write::Input in = full_write_state(s, t);
+    spirv_discard_branches(bound.ps.meta().spirv, in.discard, in.branches);
+    if (bound.clip_discard) in.discard = true;
     // The viewport transform as Vulkan's: x and y scaled and offset, z too, and divided by w (PA_CL_VTE_CNTL 0x43f).
-    in.known_vs = known_quad_vs(name) && vi && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw && !s.domain_level;
+    in.known_vs = known_quad_vs(name) && vi && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw;
     if (known_quad_vs(name) && !in.known_vs) {
         note_quad_unknown(name, !vi ? "no vertex input" : s.vte_cntl != 0x43f ? "PA_CL_VTE_CNTL" : "geometry or tessellation stage", s.vte_cntl);
     }
@@ -14328,7 +14252,7 @@ void note_writer_locked(const DrawState& s, int t, const std::string& name, int 
         std::snprintf(blend, sizeof(blend), "blend (GX) %u: colour src %u dst %u op %u, alpha src %u dst %u op %u", b.enable, b.src, b.dst, b.op,
                       b.src_alpha, b.dst_alpha, b.op_alpha);
     } else {
-        std::snprintf(blend, sizeof(blend), "CB_BLEND%d_CONTROL %08x", t, s.blend[t]);
+        std::snprintf(blend, sizeof(blend), "no blend description");
     }
     host_log("copy census: writer %s, %s: target %d 0x%llx %ux%u f%d x%u, mask %x of %x, %s; depth test %d stencil %d bounds %d a2c %d; "
              "PS discard %d branches %d; raster kill %d cull %d solid %d; viewport %g,%g %gx%g, scissor %d,%d %ux%u; VTE %x quad VS %d; "
@@ -14405,7 +14329,7 @@ std::string point_copy_detail_locked(const DrawState& s, const StageImages* stag
 }
 void census_draw_locked(const DrawState& s, const StageImages* stage_images, const std::string& name, const GfxPipeline& bound, const GpuDraw& draw,
                         const VertexInputPlan* vi) {
-    const bool point = census_point_copy(name);
+    const bool point = census_point_copy(bound);
     const char* who = name.c_str();
     // A draw that may write all of a target: every channel, no blending, the viewport and scissor over all of it (its
     // geometry and a discard can still leave some out - "may").
@@ -14413,7 +14337,7 @@ void census_draw_locked(const DrawState& s, const StageImages* stage_images, con
     const float vw = 2 * s.vport[0], vh = 2 * std::fabs(s.vport[2]);
     const auto may_write_all = [&](int t) {
         const RtImage& r = *s.color[t];
-        const bool blend = s.gx_blend ? s.gx_blend->rt[t].enable != 0 : ((s.blend[t] >> 30) & 1) != 0;
+        const bool blend = s.gx_blend && s.gx_blend->rt[t].enable;
         return s.color_mask[t] == 0xf && !blend && vx0 <= 0.5f && vy0 <= 0.5f && vx0 + vw >= r.width - 0.5f && vy0 + vh >= r.height - 0.5f &&
                s.scissor.offset.x <= 0 && s.scissor.offset.y <= 0 &&
                s.scissor.offset.x + static_cast<std::int64_t>(s.scissor.extent.width) >= r.width &&
@@ -14475,7 +14399,7 @@ void census_draw_locked(const DrawState& s, const StageImages* stage_images, con
     b.format = static_cast<int>(d.format);
     if (a.w == b.w && a.h == b.h) flags |= copy_census::kSameSize;
     if (a.format == b.format) flags |= copy_census::kSameFormat;
-    const bool blend = s.gx_blend ? s.gx_blend->rt[0].enable != 0 : ((s.blend[0] >> 30) & 1) != 0;
+    const bool blend = s.gx_blend && s.gx_blend->rt[0].enable;
     if (!blend) flags |= copy_census::kBlendOff;
     if (s.color_mask[0] == 0xf) flags |= copy_census::kMaskFull;
     const float x0 = vx0, y0 = vy0;
@@ -14510,7 +14434,7 @@ void census_draw_locked(const DrawState& s, const StageImages* stage_images, con
 std::atomic<std::uint64_t> g_raster_census[2] = {};
 void note_raster_census(const DrawState& s, const GfxPipeline& pl) {
     const bool kill = ((s.clip_cntl >> 22) & 1) != 0;
-    const bool unsized = s.topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !s.gs && !s.tess_hw && !s.domain_level && !pl.vs.meta().vs_point_size;
+    const bool unsized = s.topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !s.gs && !s.tess_hw && !pl.vs.meta().vs_point_size;
     if (kill) g_raster_census[0].fetch_add(1, std::memory_order_relaxed);
     if (unsized) g_raster_census[1].fetch_add(1, std::memory_order_relaxed);
     static std::atomic<int> logs{0};
@@ -14521,55 +14445,98 @@ void note_raster_census(const DrawState& s, const GfxPipeline& pl) {
     }
 }
 
-// The barrier a pass ended between draws still owes, paid now (no pass open).
-void pay_pass_barrier_locked() {
-    if (g_hazards.owed) {
-        if (DrawCmds* c = DrawCmds::open(); !c || !c->pass_barrier()) rec().pass_barrier();
-        g_barriers_paid.fetch_add(1, std::memory_order_relaxed);
+// ---- a colour target's clear by its compression data ----------------------
+// AMD's chips keep a colour target compressed, and a driver may clear all of
+// one by that data alone, its pixels not written: where the clear is a pass's
+// load op over the whole image, and the image stands in the attachment layout.
+// Without VK_KHR_unified_image_layouts it does so in no other layout, and our
+// targets stand in GENERAL: every clear of theirs was drawn, each pixel of it,
+// some 12 million a frame at 1280x800. So on such a driver (Gpu::clear_pass)
+// the clears a pass takes as its load ops, and the ones made by transfer, are
+// made by a pass of their own: the targets into the attachment layout, the
+// clears as load ops with nothing drawn, and back to GENERAL. The changes of
+// layout cost nothing there: the compressed data stays as it is.
+struct ColourClear {
+    RtImage* r;
+    VkClearColorValue value;
+};
+std::uint64_t g_cp_passes = 0, g_cp_images = 0, g_cp_along = 0, g_cp_texels = 0;  // under g.mu
+// Whether such a pass is made for `r`: a small target is drawn over in less time than the pass's barriers take (on a
+// Steam Deck some 0.02 ms, in which the chip writes 1.5 MB).
+bool clear_by_pass(const RtImage& r) {
+    static const std::uint64_t least = [] {
+        const char* e = std::getenv("BBHOST_CLEAR_PASS_LEAST");
+        return e ? std::strtoull(e, nullptr, 0) : 2ull << 20;
+    }();
+    return g.clear_pass && !r.depth && r.layers == 1 &&
+           static_cast<std::uint64_t>(r.width) * r.height * format_bytes_per_pixel(r.format) >= least;
+}
+// An owed clear's colour, for a clear of its image.
+VkClearColorValue owed_colour(const RtImage& r) { return clear_colour::of(r.view_clear_value.color.float32, rt_guest_format(r)); }
+// The clears of c[0, n), targets of one size, none bound by an open pass; and with them those that others of that size are
+// owed, up to eight in all: they come before anything that uses their images, and cost no wait of their own here.
+void clear_colours_locked(ColourClear (&c)[8], std::uint32_t n) {
+    const VkExtent2D extent{c[0].r->width, c[0].r->height};
+    for (const std::uint64_t base : g_view_clear_list) {
+        if (n == 8) break;
+        const auto it = g_rts.find(base);
+        if (it == g_rts.end()) continue;
+        RtImage& r = it->second;
+        if (!r.view_clear || r.view_clear_load || r.depth || r.layers != 1 || !r.initialised || r.width != extent.width || r.height != extent.height) continue;
+        r.view_clear = false;
+        c[n++] = {&r, owed_colour(r)};
+        ++g_cp_along;
+        ++g_clears;
     }
-    g_hazards.owed = false;
-    if (!g_hazards.written.empty()) g_hazards.written.clear();  // clear() of an empty set still walks its buckets
-    if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
+    VkImageMemoryBarrier b[8];
+    VkRenderingAttachmentInfo a[8];
+    for (std::uint32_t i = 0; i < n; ++i) {
+        b[i] = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b[i].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b[i].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b[i].image = c[i].r->image;
+        b[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        a[i] = VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        a[i].imageView = c[i].r->view;
+        a[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        a[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        a[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a[i].clearValue.color = c[i].value;
+    }
+    if (g.profile_passes) {
+        static std::unordered_set<std::string> names;
+        char name[64];
+        std::snprintf(name, sizeof(name), "colour-clears@%ux%u:%u", extent.width, extent.height, n);
+        profile_begin_locked(&*names.insert(name).first);
+    }
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, n, b);
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, extent};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = n;
+    ri.pColorAttachments = a;
+    rec().begin_rendering(ri);
+    rec().end_rendering(false);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        b[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        std::swap(b[i].oldLayout, b[i].newLayout);
+    }
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, n, b);
+    if (g.profile_passes) profile_end_locked();
+    ++g_cp_passes;
+    g_cp_images += n;
+    g_cp_texels += static_cast<std::uint64_t>(extent.width) * extent.height * n;
 }
 
-// A pass ended for the next draw's pass: its barrier owed (lazy pass barriers).
-void end_pass_for_draw_locked() {
-    if (!g_pass.active) return;
-    if (!g_lazy_barriers) {
-        render_end_pass_locked();
-        return;
-    }
-    g_pass.active = false;
-    if (DrawCmds* c = DrawCmds::open(); !c || !c->end_rendering(false)) rec().end_rendering(false);
-    for (int t = 0; t < g_pass.ntargets; ++t) g_hazards.written.insert(g_pass.targets[t]);
-    g_hazards.owed = true;
-    copy_versions_pass_end_locked();
-}
-
-// `hazard`: the draw samples a target written since the last barrier (lazy
-// pass barriers), so the barrier is paid before it, inside a pass or not.
-void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
-    // (Stage 4b.2 without maintenance7: a pass begun for a segment's secondary command buffers holds no draw of
-    // the command processor's - it ends here and begins again, its attachments loaded.)
-    const bool secondary_only = (g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR);
-    if (g_pass.active && g_pass.key == key && !hazard && !secondary_only) return;
-    if (g_pass.active && g_pass.key == key && !hazard && secondary_only) g_pass_restarts[1].fetch_add(1, std::memory_order_relaxed);
+void begin_pass(const DrawState& s, std::uint64_t key) {
+    if (g_pass.active && g_pass.key == key) return;
     transfer_flush_locked();
-    if (hazard && g_pass.active && g_pass.key == key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
-    end_pass_for_draw_locked();
+    render_end_pass_locked();
     home_copies_flush_locked(true);  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one (4b.3c's homes': their policy)
-    if (g_hazards.owed) {
-        bool need = hazard;
-        for (int t = 0; t < 8 && !need; ++t) {
-            if (s.color[t]) need = g_hazards.written.count(s.color[t]->base) || g_hazards.sampled.count(s.color[t]->base);
-        }
-        if (s.depth && !need) need = g_hazards.written.count(s.depth->base) || g_hazards.sampled.count(s.depth->base);
-        if (need) {
-            pay_pass_barrier_locked();
-        } else {
-            g_barriers_skipped.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
     std::vector<VkRenderingAttachmentInfo> colors;
     VkExtent2D extent{0, 0};
     // Attachment N is CB slot N (fixed_state): a gap below the last bound slot
@@ -14578,13 +14545,14 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
     for (int t = 0; t < 8; ++t) {
         if (s.color[t]) last = t;
     }
+    ColourClear first[8];  // the clears a pass of their own makes before this one
+    std::uint32_t nfirst = 0;
     for (int t = 0; t <= last; ++t) {
         if (!s.color[t]) {
             colors.push_back(VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
             continue;
         }
         ensure_initialised(*s.color[t]);
-        s.color[t]->fill_last = false;  // drawn into: a fill is no longer its last write
         VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         a.imageView = attachment_view(*s.color[t], s.color_layer[t], s.pass_layers);
         if (!a.imageView) a.imageView = attachment_view(*s.color[t], s.color_layer[t]);
@@ -14594,10 +14562,11 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         if (s.color[t]->view_clear && s.color[t]->view_clear_load) {
             // A clear token's clear as the load op (the draw checked it covers the pass).
             RtImage& r = *s.color[t];
-            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            a.clearValue = r.view_clear_value;
-            if (r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB) {
-                std::swap(a.clearValue.color.float32[0], a.clearValue.color.float32[2]);  // as clear_image_locked does
+            a.clearValue.color = owed_colour(r);
+            if (clear_by_pass(r)) {
+                first[nfirst++] = {&r, a.clearValue.color};
+            } else {
+                a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             }
             r.view_clear = r.view_clear_load = false;
             ++g_vc_load;
@@ -14608,6 +14577,7 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         if (!extent.width || s.color[t]->width < extent.width) extent.width = s.color[t]->width;
         if (!extent.height || s.color[t]->height < extent.height) extent.height = s.color[t]->height;
     }
+    if (nfirst) clear_colours_locked(first, nfirst);  // all of the pass's size (the draw took them for that)
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingAttachmentInfo stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     if (s.depth) {
@@ -14669,14 +14639,6 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         ri.pDepthAttachment = &depth;
         if (s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM) ri.pStencilAttachment = &stencil;
     }
-    ri.flags = segments_mixed() && (g_seg_flags_all || t_segment_follows) ? kPassMixed : 0;  // stage 4b.2: the segments' secondaries too
-    g_pass.flags = ri.flags;
-    g_pass.ncolor = std::min<std::uint32_t>(ri.colorAttachmentCount, 8);
-    for (std::uint32_t k = 0; k < g_pass.ncolor; ++k) g_pass.colors[k] = colors[k];
-    g_pass.has_depth = ri.pDepthAttachment != nullptr;
-    g_pass.has_stencil = ri.pStencilAttachment != nullptr;
-    if (g_pass.has_depth) g_pass.depth = depth;
-    if (g_pass.has_stencil) g_pass.stencil = stencil;
     if (g.profile_passes && g_pass_profile_name) {
         // The pass's size and attachments beside its first draw's pipeline:
         // which passes are the render size's, and how many targets they write.
@@ -14765,7 +14727,7 @@ bool resolve_resource_impl(const gcn::ResourcePath& path, const std::uint32_t* u
         const std::uint64_t addr = interp_base(cur, st.vsharp) + static_cast<std::uint64_t>(st.offset_dw) * 4;
         if (!hle_kernel_va_mapped(addr, 16)) return false;
         if (touched) touched->push_back({addr, 16});
-        read_guest_locked(addr, 16, cur);
+        if (!read_guest_for_draw(addr, 16, cur)) return false;
     }
     const std::uint64_t addr = interp_base(cur, path.final_vsharp) + static_cast<std::uint64_t>(path.final_offset_dw) * 4;
     if (!hle_kernel_va_mapped(addr, static_cast<std::size_t>(ndw) * 4)) return false;
@@ -14778,8 +14740,7 @@ bool resolve_resource_impl(const gcn::ResourcePath& path, const std::uint32_t* u
     }
     // The table was usually dumped by the constant engine a packet ago, into
     // the command stream rather than memory: read it as the draw will see it.
-    read_guest_locked(addr, static_cast<std::size_t>(ndw) * 4, out);
-    return true;
+    return read_guest_for_draw(addr, static_cast<std::size_t>(ndw) * 4, out);
 }
 
 // A GX draw's binding from the records its pending-state objects
@@ -15137,9 +15098,7 @@ const GxStagePlan& stage_plan(const gcn::TranslateResult& meta, const GxStageRec
         for (const gcn::BufferBinding& b : meta.buffers) own.buffers.push_back(plan_binding(b.path, st, b.indexed || b.ranged ? 4 : 2));
         return own;
     }
-    const GxStagePlan& plan = stage_plan_impl(meta, st);
-    gxvk_lists::cp_note(gxvk_lists::kLookPlan, stage_plan_key(meta, st), reinterpret_cast<std::uintptr_t>(&plan));  // stage 4b.1a's compare
-    return plan;
+    return stage_plan_impl(meta, st);
 }
 const GxStagePlan& stage_plan_impl(const gcn::TranslateResult& meta, const GxStageRecords& st) {
     const auto fits = [&](const GxStagePlan* p) {
@@ -15256,11 +15215,13 @@ struct VeloPrevious {
 };
 VeloPrevious g_velo_previous;  // under g.mu (the draws that use it run in order)
 
-// The constant buffer `i` of a draw's stage at its base (0: none), resolved
-// as resolve_stage_buffers resolves it.
-std::uint64_t velo_matrix_base(const gcn::TranslateResult& meta, std::size_t i, const std::uint32_t* user, const GxStageRecords* gx) {
+// The constant buffer `i` of a draw's stage at its base (0: none, or one its
+// shader reads less than `dwords` of), resolved as resolve_stage_buffers
+// resolves it.
+std::uint64_t velo_matrix_base(const gcn::TranslateResult& meta, std::size_t i, const std::uint32_t* user, const GxStageRecords* gx,
+                               std::uint32_t dwords = 32) {
     const gcn::BufferBinding& b = meta.buffers[i];
-    if (b.written || b.max_dw < 32) return 0;
+    if (b.written || b.max_dw < dwords) return 0;
     const GxStagePlan* plan = gx && g_binding_plans ? &stage_plan(meta, *gx) : nullptr;
     std::uint32_t w[4] = {};
     const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, w)
@@ -15268,7 +15229,7 @@ std::uint64_t velo_matrix_base(const gcn::TranslateResult& meta, std::size_t i, 
     if (!resolved) return 0;
     const std::uint64_t hi = b.pointer ? w[1] : (w[1] & 0xff);
     const std::uint64_t base = static_cast<std::uint64_t>(w[0]) | (hi << 32);
-    return base && !(base & 3) && hle_kernel_va_mapped(base, 128) ? base : 0;
+    return base && !(base & 3) && hle_kernel_va_mapped(base, dwords * 4) ? base : 0;
 }
 
 // How far apart two of a mesh's matrices are, against their size: a draw's
@@ -15527,12 +15488,6 @@ void render_end_pass_locked() {
             profile_end_locked();
             g_pass.profiled = false;
         }
-        g_hazards.owed = false;  // this barrier covers every pass before it too
-        if (!g_hazards.written.empty()) g_hazards.written.clear();
-        if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
-        copy_versions_pass_end_locked();  // the copy-backs this pass's draws read from their copies, into place
-    } else if (g_hazards.owed) {
-        pay_pass_barrier_locked();
     }
 }
 
@@ -15630,8 +15585,12 @@ bool rt_remake_locked(RtImage& r, bool existing_room, bool own = false) {
     }
     if (n.managed_layout) g_managed_images[n.image] = n.base;
     if (r.initialised) copy_layers_locked(r, n);
-    destroy_rt_image(r);
-    r = std::move(n);
+    {
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+        destroy_rt_image(r);
+        r = std::move(n);
+    }
     ++g_rt_gen;
     bump_view_epoch();
     return true;
@@ -15853,46 +15812,41 @@ void drain_target_blocks_locked() {
     };
     std::uint64_t moved = 0;
     int no_room = 0;  // (BBHOST_HEAP_DRAIN_FINISH) targets no hole took this turn, left for a later one
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
-        for (auto& [base, r] : *m) {
-            if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
-            if (moved >= (32ull << 20)) return;
-            const std::uint64_t bytes = r.memory.size;
-            if (!rt_remake_locked(r, true)) {
-                // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
-                // the block is down to its last few - video memory of its own,
-                // and the block goes back.
-                const std::uint64_t left = image_heap_block_used_locked(block);
-                if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
-                    rt_remake_locked(r, false, true)) {
-                    moved += bytes;
-                    g_td_bytes += bytes;
-                    ++g_td_targets;
-                    ++g_td_own;
-                    g_td_own_bytes += bytes;
-                    drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
-                               block, static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                               static_cast<unsigned long long>(left >> 20));
-                    continue;
-                }
-                if (finish) {  // the rest may still move: this one at a later turn
-                    if (no_room++ == 0)
-                        drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
-                                   static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                                   static_cast<unsigned long long>(left >> 20));
-                    if (no_room >= heap_drain::kNoRoomTurn) return;
-                    continue;
-                }
-                drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
-                           static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                           static_cast<unsigned long long>(left >> 20));
-                pass_over();
-                return;
+    for (auto& [base, r] : g_rts) {
+        if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
+        if (moved >= (32ull << 20)) return;
+        const std::uint64_t bytes = r.memory.size;
+        if (!rt_remake_locked(r, true)) {
+            // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
+            // the block is down to its last few - video memory of its own,
+            // and the block goes back.
+            const std::uint64_t left = image_heap_block_used_locked(block);
+            if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
+                rt_remake_locked(r, false, true)) {
+                moved += bytes;
+                g_td_bytes += bytes;
+                ++g_td_targets;
+                ++g_td_own;
+                g_td_own_bytes += bytes;
+                drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
+                           block, static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+                continue;
             }
-            moved += bytes;
-            g_td_bytes += bytes;
-            ++g_td_targets;
+            if (finish) {  // the rest may still move: this one at a later turn
+                if (no_room++ == 0)
+                    drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
+                               static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+                if (no_room >= heap_drain::kNoRoomTurn) return;
+                continue;
+            }
+            drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
+                       static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+            pass_over();
+            return;
         }
+        moved += bytes;
+        g_td_bytes += bytes;
+        ++g_td_targets;
     }
     if (heap_drain::turn_stuck(no_room, moved, dropped, pinned_left && reloc_moved)) {
         drain_diag("block %d: nothing moved this turn, %d target(s) no hole takes, %llu MiB left - passed over", block, no_room,
@@ -16022,9 +15976,8 @@ void compact_image_heap_locked() {
         }
         // Render targets and snapshots, largest first, while the credit lasts.
         std::vector<std::pair<std::uint64_t, RtImage*>> moves;
-        for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots})
-            for (auto& [base, r] : *m)
-                if (r.image && r.memory.block == block && image_memory_in_vram(r.memory)) moves.push_back({r.memory.size, &r});
+        for (auto& [base, r] : g_rts)
+            if (r.image && r.memory.block == block && image_memory_in_vram(r.memory)) moves.push_back({r.memory.size, &r});
         std::stable_sort(moves.begin(), moves.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (const auto& [bytes, r] : moves) {
             if (!heap_compact::may_copy(credit, copied)) break;
@@ -16056,10 +16009,9 @@ void compact_image_heap_locked() {
     }
     std::vector<std::vector<heap_compact::Item>> items(blocks.size());
     std::vector<bool> pinned(blocks.size(), false);
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots})
-        for (const auto& [base, r] : *m)
-            if (r.image && r.memory.block >= 0 && static_cast<std::size_t>(r.memory.block) < items.size() && image_memory_in_vram(r.memory))
-                items[static_cast<std::size_t>(r.memory.block)].push_back({r.memory.size, heap_place::kTargets});
+    for (const auto& [base, r] : g_rts)
+        if (r.image && r.memory.block >= 0 && static_cast<std::size_t>(r.memory.block) < items.size() && image_memory_in_vram(r.memory))
+            items[static_cast<std::size_t>(r.memory.block)].push_back({r.memory.size, heap_place::kTargets});
     textures_compact_items_locked(items, pinned, heap_compact::kHotMs);
     for (const int k : g_hc_skip)
         if (k >= 0 && static_cast<std::size_t>(k) < pinned.size()) pinned[static_cast<std::size_t>(k)] = true;
@@ -16116,20 +16068,18 @@ void render_return_targets_locked() {
     const std::uint64_t now = steady_ms();
     if (now - last_ms < 1000) return;
     last_ms = now;
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
-        for (auto& [base, r] : *m) {
-            if (!r.image || image_memory_in_vram(r.memory)) continue;
-            if (!vram_room_for(r.memory.size)) return;
-            const std::uint64_t bytes = r.memory.size;
-            if (!rt_return_one_locked(r)) return;
-            ++g_rt_returned;
-            g_rt_returned_bytes += bytes;
-            if (g_rt_returned <= 8)
-                host_log("render: %s 0x%llx %ux%u format %d back in video memory from host memory (%llu MiB)",
-                         m == &g_rts ? (r.depth ? "depth target" : "render target") : "snapshot", static_cast<unsigned long long>(base),
-                         r.width, r.height, static_cast<int>(r.format), static_cast<unsigned long long>(bytes >> 20));
-            return;
-        }
+    for (auto& [base, r] : g_rts) {
+        if (!r.image || image_memory_in_vram(r.memory)) continue;
+        if (!vram_room_for(r.memory.size)) return;
+        const std::uint64_t bytes = r.memory.size;
+        if (!rt_return_one_locked(r)) return;
+        ++g_rt_returned;
+        g_rt_returned_bytes += bytes;
+        if (g_rt_returned <= 8)
+            host_log("render: %s 0x%llx %ux%u format %d back in video memory from host memory (%llu MiB)", rt_kind(r),
+                     static_cast<unsigned long long>(base), r.width, r.height, static_cast<int>(r.format),
+                     static_cast<unsigned long long>(bytes >> 20));
+        return;
     }
 }
 
@@ -16144,22 +16094,18 @@ void render_vram_census_locked(VramCensus& c, std::uint32_t display_w, std::uint
             c.rt_host.add(bytes);
             continue;
         }
-        if (r.written_ms && now - r.written_ms >= kIdleMs) c.rt_idle.add(bytes);
+        const bool idle = r.written_ms && now - r.written_ms >= kIdleMs;
+        if (r.snapshot) {
+            c.snapshots.add(bytes);
+            c.note_block(r.memory.block, VramCensus::kBlockSnapshot, bytes);
+            if (idle) c.snap_idle.add(bytes);
+            continue;
+        }
+        if (idle) c.rt_idle.add(bytes);
         c.note_block(r.memory.block, r.depth ? VramCensus::kBlockDepth : VramCensus::kBlockColour, bytes);
         if (r.depth) c.rt_depth.add(bytes);
         else if (display_w && r.width == display_w && r.height == display_h) c.rt_display.add(bytes);
         else c.rt_colour.add(bytes);
-    }
-    for (const auto& [base, r] : g_snapshots) {
-        if (!r.image) continue;
-        const std::uint64_t bytes = r.memory.size;
-        if (!image_memory_in_vram(r.memory)) {
-            c.rt_host.add(bytes);
-            continue;
-        }
-        c.snapshots.add(bytes);
-        c.note_block(r.memory.block, VramCensus::kBlockSnapshot, bytes);
-        if (r.written_ms && now - r.written_ms >= kIdleMs) c.snap_idle.add(bytes);
     }
 }
 
@@ -16223,9 +16169,7 @@ std::size_t rt_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel
 // (RGBA16F images of 8-bit targets, RtImage::guest).
 std::size_t rt_guest_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel(rt_guest_format(r)); }
 
-// Recognised fill shader: the whole image is this constant. The V# byte count
-// is the tiled allocation, often a few rows larger (or a 1024² slice) than
-// width*height*bpp of the unpadded image, so there is no size check here.
+// Slices of a colour target to one colour, as the game's clear of it writes it (host/clear_colour.h).
 void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_layer = 0, std::uint32_t layer_count = ~0u, bool barrier) {
     if (r.view_clear && !g_in_view_flush) view_clear_apply_locked(r, kVcwClear);  // an owed clear is older than this one
     if (r.base == g_order_target && hle_video_flip_count() >= 2000 && g_order_logs.load() < 120) {
@@ -16236,32 +16180,19 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
     begin_recording_locked();
     render_end_pass_locked();
     first_layer = std::min(first_layer, r.layers - 1);
-    VkImageSubresourceRange range{aspect_of(r), 0, 1, first_layer, std::min(layer_count, r.layers - first_layer)};
-    if (r.managed_layout) {
-        // Depth layouts: cleared in the transfer layout; every layer cleared keeps nothing.
-        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range.baseArrayLayer == 0 && range.layerCount == r.layers);
-    } else if (!r.initialised) {
-        image_barrier(g_cmd(), r.image, aspect_of(r), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+    if (!r.initialised) {
+        image_barrier(g_cmd(), r.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, r.layers);
         r.initialised = true;
         r.layout = VK_IMAGE_LAYOUT_GENERAL;
     }
-    if (r.depth) {
-        VkClearDepthStencilValue v{};
-        v.depth = rgba[0];
-        v.stencil = 0;
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 12) {
-            host_log("render: fill clear of depth target 0x%llx to %g", static_cast<unsigned long long>(r.base), v.depth);
-        }
-        rec().clear_depth_stencil_image(r.image, r.managed_layout ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+    const VkClearColorValue v = clear_colour::of(rgba, rt_guest_format(r));
+    if (clear_by_pass(r)) {  // (one layer: all of it)
+        ColourClear c[8] = {{&r, v}};
+        clear_colours_locked(c, 1);
+        barrier = false;  // its own is in it
     } else {
-        VkClearColorValue v{};
-        const bool bgra = r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB;
-        v.float32[0] = bgra ? rgba[2] : rgba[0];
-        v.float32[1] = rgba[1];
-        v.float32[2] = bgra ? rgba[0] : rgba[2];
-        v.float32[3] = rgba[3];
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, first_layer, std::min(layer_count, r.layers - first_layer)};
         rec().clear_color_image(r.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
     }
     if (barrier) {
@@ -16279,55 +16210,17 @@ std::size_t rt_size_bytes(const RtImage& r) {
     return static_cast<std::size_t>(r.width) * r.height * bpp;
 }
 
-// The layers a fill of guest memory [va, va + bytes) covers: a layered target's
-// slices follow each other from its base (a cube face per fill).
-void fill_layers(const RtImage& r, std::uint64_t va, std::size_t bytes, std::uint32_t& first, std::uint32_t& count) {
-    first = 0;
-    count = r.layers;
-    if (r.layers <= 1 || !r.slice_bytes || va < r.base) return;
-    const std::uint64_t slice = (va - r.base) / r.slice_bytes;
-    if (slice >= r.layers) {  // a slice the target does not have yet: the fill waits for it
-        count = 0;
-        return;
-    }
-    first = static_cast<std::uint32_t>(slice);
-    const std::uint64_t n = std::max<std::uint64_t>(bytes / r.slice_bytes, 1);
-    count = static_cast<std::uint32_t>(std::min<std::uint64_t>(n, r.layers - first));
-}
-
-// A fill that starts inside a single-layer target, past its base, is not a
-// clear of that target: a tiled target's memory cannot be cleared by a linear
-// fill that starts mid-image, so the game is clearing memory it is about to
-// reuse for something new. The blood layers do exactly this: a new 256x256
-// sRGB target is placed 0x28000 bytes into the old one, cleared, then drawn.
-// Treating it as the old target's clear wiped the old image and left the new
-// one as the image heap left it - a rat's blood layer came out as rainbow
-// noise (2026-10-01, F12 flip 16124). BBHOST_FILL_INSIDE=0: as before.
-const bool g_fill_inside = [] {
-    const char* e = std::getenv("BBHOST_FILL_INSIDE");
-    return !(e && e[0] == '0');
-}();
-std::atomic<std::uint64_t> g_fills_inside{0};
-bool fill_starts_inside(const RtImage& r, std::uint64_t va) {
-    return g_fill_inside && r.layers <= 1 && va > r.base;
-}
-
 bool ranges_overlap(std::uint64_t a, std::size_t na, std::uint64_t b, std::size_t nb) {
     if (!na) na = 1;
     if (!nb) nb = 1;
     return a < b + nb && b < a + na;
 }
 
-RtImage* pick_rt(std::uint64_t base) {
-    auto it = g_rts.find(base);
-    if (it != g_rts.end()) return &it->second;
-    auto st = g_snapshots.find(base);
-    return st == g_snapshots.end() ? nullptr : &st->second;
-}
-
 // A drawn colour or depth target overlapping [va, va + bytes), for the
 // stale-read check (textures.cpp): its image is the only copy of what was
 // drawn there, so a texture uploaded from that memory reads something else.
+// (Not a copy's snapshot: a texture at its very base takes its image, and one
+// elsewhere over it was never asked about.)
 const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
     const RtImage* hit = nullptr;
     auto it = g_rts.lower_bound(va + bytes);
@@ -16335,345 +16228,21 @@ const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
         --it;
         const RtImage& r = it->second;
         if (r.base + g_max_rt_bytes <= va) break;
-        if (r.initialised && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;
+        if (r.initialised && !r.snapshot && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;
     }
     return hit;
 }
 
-RtImage* find_rt_for_fill_walk(std::uint64_t va, std::size_t bytes) {
-    if (RtImage* r = pick_rt(va)) return r;
-    if (va && va < (1ull << 40) && (va << 8) > va) {
-        if (RtImage* r = pick_rt(va << 8)) return r;
+bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes) {
+    if (!bytes) return false;
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        const RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (r.view_clear && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) return true;
     }
-    if ((va & 0xff) == 0 && va > 0xff) {
-        if (RtImage* r = pick_rt(va >> 8)) return r;
-    }
-    // The lowest-based target overlapping the fill, else the lowest snapshot
-    // (no exact base is left: pick_rt had those). Only targets starting below
-    // the fill's end and within the largest target's size of its start can
-    // overlap it; walking all of them was ~1.5% of the command processor.
-    RtImage* hit = nullptr;
-    auto scan = [&](std::map<std::uint64_t, RtImage>& m) {
-        auto it = m.lower_bound(va + bytes);
-        while (it != m.begin()) {
-            --it;
-            RtImage& r = it->second;
-            if (r.base + g_max_rt_bytes <= va) break;
-            if (ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;  // walking down: the last one is the lowest
-        }
-    };
-    scan(g_rts);
-    if (!hit) scan(g_snapshots);
-    return hit;
-}
-
-// The game fills the same memory every frame, so the answer for (va, bytes)
-// is kept while no target or snapshot comes or goes (g_rt_gen: every insert
-// and erase of either map bumps it). The walk down the targets was ~1% of a
-// Steam Deck's command processor. BBHOST_FILL_MEMO=0: walked every time.
-RtImage* find_rt_for_fill(std::uint64_t va, std::size_t bytes) {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_FILL_MEMO");
-        return !(e && e[0] == '0');
-    }();
-    if (!on) return find_rt_for_fill_walk(va, bytes);
-    struct Memo {
-        std::uint64_t va = 0, bytes = 0, gen = 0;
-        RtImage* r = nullptr;
-    };
-    static Memo memo[256];
-    Memo& m = memo[(va >> 8 ^ va >> 16 ^ bytes) & 255];
-    if (m.gen == g_rt_gen && m.va == va && m.bytes == bytes) return m.r;
-    RtImage* r = find_rt_for_fill_walk(va, bytes);
-    m = Memo{va, bytes, g_rt_gen, r};
-    return r;
-}
-
-// DMA fill: only when the bytes cover the image.
-bool clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    auto it = g_rts.find(va);
-    if (it == g_rts.end()) return false;
-    if (bytes < rt_size_bytes(it->second)) return false;
-    if (copy_elide_live()) copy_elide_touch_locked(va, copy_elide::kOverwrite);  // cleared whole (BBHOST_COPY_ELIDE)
-    rt_written(it->second);
-    clear_image_locked(it->second, rgba);
-    note_fill_last(it->second, va, bytes, rgba);
-    return true;
-}
-
-// The game clears targets with CP DMA fills of their memory; the image is
-// the target's real storage here, so clear that instead.
-bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t value) {
-    auto it = g_rts.find(va);
-    if (it == g_rts.end()) return false;
-    RtImage& r = it->second;
-    float rgba[4] = {};
-    // A Native+ chain target's memory is the game's 8-bit format (RtImage::guest).
-    const VkFormat gf = rt_guest_format(r);
-    const bool bgra = gf == VK_FORMAT_B8G8R8A8_UNORM || gf == VK_FORMAT_B8G8R8A8_SRGB;
-    if (r.depth) {
-        float f;
-        std::memcpy(&f, &value, 4);
-        rgba[0] = r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? f : static_cast<float>(value & 0xffffff) / 16777215.0f;
-    } else if (value != 0 && rt_guest_bytes_per_pixel(r) == 4 &&
-               (gf == VK_FORMAT_R8G8B8A8_UNORM || gf == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
-        // Unpacked as the memory layout the shader would see (RGBA order).
-        rgba[0] = (value & 0xff) / 255.0f;
-        rgba[1] = ((value >> 8) & 0xff) / 255.0f;
-        rgba[2] = ((value >> 16) & 0xff) / 255.0f;
-        rgba[3] = ((value >> 24) & 0xff) / 255.0f;
-        if (bgra) std::swap(rgba[0], rgba[2]);  // clear_target_locked swaps back for BGRA images
-    } else if (value != 0 && r.format == VK_FORMAT_R32_SFLOAT) {
-        std::memcpy(&rgba[0], &value, 4);
-    } else if (value != 0) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 6) {
-            host_log("render: clear of target 0x%llx (format %d) with 0x%08x approximated as zero", static_cast<unsigned long long>(va),
-                     r.format, value);
-        }
-    }
-    return clear_target_locked(va, bytes, rgba);
-}
-
-bool render_clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    return clear_target_locked(va, bytes, rgba);
-}
-
-
-// BBHOST_GX_CLEAR_VIEWS=1: what the fill path did with a clear being checked
-// against its clear token (defined with host_gpu_clear_view).
-void ccheck_note(const RtImage* r, bool cleared, std::uint32_t first, std::uint32_t count, const float* rgba, float depth, std::uint32_t stencil);
-
-bool render_htile_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t word, std::uint32_t depth_clear, std::uint32_t stencil_clear) {
-    bool any = false;
-    if (!g_htile_bases.count(va)) return false;  // no depth target's HTILE was ever here
-    for (auto& kv : g_rts) {
-        RtImage& r = kv.second;
-        if (!r.depth || !r.htile || r.htile != va) continue;
-        // HTILE: 4 bytes per 8x8 tile.
-        if (bytes < static_cast<std::size_t>((r.width / 8) * (r.height / 8)) * 4) continue;
-        r.htile_clear_pending = true;
-        if (copy_census::on()) copy_census::touch(r.base, copy_census::kTouchClear, "HTILE fill");
-        const float depth = htile_word_depth(word);
-        std::memcpy(&r.htile_clear_depth, &depth, 4);
-        r.htile_clear_stencil = stencil_clear;
-        ccheck_note(&r, false, 0, r.layers, nullptr, depth, stencil_clear);
-        if (r.htile_clear_depth != depth_clear) {
-            if (g_htile_fill_register_lag.fetch_add(1, std::memory_order_relaxed) < 8) {
-                host_log("render: HTILE fill 0x%llx at flip %llu clears to %g (word %08x) while DB_DEPTH_CLEAR still holds %08x",
-                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(hle_video_flip_count()), depth, word, depth_clear);
-            }
-        }
-        any = true;
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 16) {
-            host_log("render: HTILE fill 0x%llx (%zu bytes) at flip %llu: depth target 0x%llx will clear at its next draw to %g / %02x",
-                     static_cast<unsigned long long>(va), bytes, static_cast<unsigned long long>(hle_video_flip_count()),
-                     static_cast<unsigned long long>(r.base), depth, stencil_clear & 0xff);
-        }
-    }
-    return any;
-}
-
-void apply_pending_clear(RtImage& r) {
-    if (!g_pending_htile.empty()) {
-        if (r.htile) take_pending_htile(r.htile, r);
-        if (r.depth) take_pending_htile(r.base, r);
-    }
-    // Runs on every rt_image() hit, i.e. for each bound target of every draw,
-    // and fills that never meet a target stay pending: scan only the fills
-    // that can overlap this target (or start at its base).
-    if (g_pending_clears.empty()) return;
-    // Nothing came or went since this target last looked: the same answer
-    // (~1% of a Steam Deck's command processor was these scans finding
-    // nothing). BBHOST_PENDING_SEEN=0: scanned every time.
-    static const bool seen_on = [] {
-        const char* e = std::getenv("BBHOST_PENDING_SEEN");
-        return !(e && e[0] == '0');
-    }();
-    if (seen_on && r.pending_seen == g_pending_gen) return;
-    const std::size_t sz = rt_size_bytes(r);
-    const std::uint64_t scan_end = r.base + std::max<std::size_t>(sz, 1);
-    ++g_pending_scans;
-    for (auto it = g_pending_clears.lower_bound(r.base > g_pending_clear_max ? r.base - g_pending_clear_max : 0);
-         it != g_pending_clears.end() && it->first < scan_end;) {
-        ++g_pending_scan_steps;
-        if (!std::isfinite(it->second.rgba[0])) {
-            ++it;
-            continue;
-        }
-        if (!ranges_overlap(it->first, it->second.bytes, r.base, sz) && it->first != r.base) {
-            ++it;
-            continue;
-        }
-        if (fill_starts_inside(r, it->first)) {  // waits for the target placed at its start
-            ++it;
-            continue;
-        }
-        std::uint32_t first = 0, count = 0;
-        fill_layers(r, it->first, it->second.bytes, first, count);
-        if (!count) {
-            ++it;
-            continue;
-        }
-        // Cleared whole (from its base over all of it) or in part (BBHOST_COPY_ELIDE).
-        if (copy_elide_live()) {
-            copy_elide_touch_locked(r.base, it->first == r.base && it->second.bytes >= rt_size_bytes(r) && first == 0 && count >= r.layers
-                                                ? copy_elide::kOverwrite
-                                                : copy_elide::kWrite);
-        }
-        clear_image_locked(r, it->second.rgba, first, count);
-        note_fill_last(r, it->first, it->second.bytes, it->second.rgba);
-        g_fill_applied.fetch_add(1);
-        tex_event(r.base, rt_size_bytes(r), "pending fill 0x%llx 0x%zx bytes applied to target 0x%llx %ux%u format %d",
-                  static_cast<unsigned long long>(it->first), it->second.bytes, static_cast<unsigned long long>(r.base), r.width, r.height,
-                  static_cast<int>(r.format));
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 24) {
-            host_log("render: applied pending fill 0x%llx %zu bytes -> target 0x%llx %ux%u",
-                     static_cast<unsigned long long>(it->first), it->second.bytes, static_cast<unsigned long long>(r.base), r.width,
-                     r.height);
-        }
-        it = g_pending_clears.erase(it);
-        ++g_pending_gen;
-    }
-    r.pending_seen = g_pending_gen;
-}
-
-// BBHOST_FILL_POISON=1 (checks): a fill that meets no image and was made for
-// the whole of a live GX texture writes 0xff over that texture's memory - what
-// a fill that never reached the memory can leave at its worst (NaN in a float
-// texture) - so a texture made there later shows it unless it takes the fill
-// (host/fill_pending.h). Moonside Lake's water vanished when its interaction
-// maps were made over memory an area visited before had used, which only some
-// runs' heaps arranged; with this every run's do (tools/area_check.py's water check).
-const bool g_fill_poison = [] {
-    const char* e = std::getenv("BBHOST_FILL_POISON");
-    return e && e[0] == '1';
-}();
-std::atomic<std::uint64_t> g_fill_poisoned{0};
-
-// BBHOST_FILL_TEXTURES=0 (checks): a fill with no target leaves the textures
-// under it as they were uploaded.
-const bool g_fill_textures = [] {
-    const char* e = std::getenv("BBHOST_FILL_TEXTURES");
-    return !(e && e[0] == '0');
-}();
-
-bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear,
-                               std::uint32_t stencil_clear) {
-    RtImage* r = find_rt_for_fill(va, bytes);
-    // Found by overlap, starting inside it (not an exact or encoded base):
-    // the fill belongs to whatever is placed at `va` next, so it waits there.
-    if (r && r->base != va && r->base != (va << 8) && r->base != (va >> 8) && fill_starts_inside(*r, va)) {
-        if (g_fills_inside.fetch_add(1, std::memory_order_relaxed) < 16) {
-            host_log("render: fill 0x%llx %zu bytes starts inside target 0x%llx %ux%u: pending for what is placed there",
-                     static_cast<unsigned long long>(va), bytes, static_cast<unsigned long long>(r->base), r->width, r->height);
-        }
-        r = nullptr;
-    }
-    if (r) {
-        if (r->depth && !std::isfinite(rgba[0])) {
-            std::uint32_t word = 0;
-            std::memcpy(&word, &rgba[0], 4);
-            r->htile_clear_pending = true;
-            if (copy_census::on()) copy_census::touch(r->base, copy_census::kTouchClear, "HTILE fill");
-            const float depth = htile_word_depth(word);
-            std::memcpy(&r->htile_clear_depth, &depth, 4);
-            r->htile_clear_stencil = stencil_clear;
-            ccheck_note(r, false, 0, r->layers, nullptr, depth, stencil_clear);
-            return true;
-        }
-        std::uint32_t first = 0, count = 0;
-        fill_layers(*r, va, bytes, first, count);
-        if (count) {
-            ccheck_note(r, true, first, count, rgba, 0.0f, 0);
-            // Cleared whole (from its base over all of it) or in part (BBHOST_COPY_ELIDE).
-            if (copy_elide_live()) {
-                copy_elide_touch_locked(r->base, va == r->base && bytes >= rt_size_bytes(*r) && first == 0 && count >= r->layers ? copy_elide::kOverwrite
-                                                                                                                              : copy_elide::kWrite);
-            }
-            clear_image_locked(*r, rgba, first, count);
-            note_fill_last(*r, va, bytes, rgba);
-            g_fill_applied.fetch_add(1);
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 24 && r->base != va) {
-                host_log("render: fill 0x%llx %zu bytes cleared overlapping target 0x%llx %ux%u layers %u+%u",
-                         static_cast<unsigned long long>(va), bytes, static_cast<unsigned long long>(r->base), r->width, r->height, first,
-                         count);
-            }
-            return true;
-        }
-    }
-    std::uint32_t word = 0;
-    std::memcpy(&word, &rgba[0], 4);
-    if (render_htile_fill_locked(va, bytes, word, depth_clear, stencil_clear)) return true;
-    ccheck_note(nullptr, false, 0, 0, rgba, 0.0f, 0);
-    // No target: a texture under it takes the fill (textures_fill_surfaces_locked).
-    // It still waits for a target placed there later, as before.
-    if (g_fill_textures) textures_fill_surfaces_locked(va, bytes, rgba);
-    PendingFill pc{};
-    std::memcpy(pc.rgba, rgba, sizeof(pc.rgba));
-    pc.bytes = bytes;
-    // The GX texture the fill was made for, by generation: a texture made at
-    // its memory later takes the fill while it is that resource (host/fill_pending.h).
-    if (GxResourceInfo res; gx_resource_at(va, 1, &res) && res.memory == va && res.type >= 2) {
-        pc.gen = res.gen;
-        pc.write_seq = res.write_seq;
-        if (g_fill_poison && res.bytes && bytes >= res.bytes && hle_kernel_va_mapped(va, res.bytes)) {
-            std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(va)), 0xff, res.bytes);
-            if (g_fill_poisoned.fetch_add(1, std::memory_order_relaxed) < 8) {
-                host_log("render: fill of 0x%llx met no image: the texture's %u bytes poisoned with 0xff (BBHOST_FILL_POISON)",
-                         static_cast<unsigned long long>(va), res.bytes);
-            }
-        }
-    }
-    g_pending_clears[va] = pc;
-    ++g_pending_gen;
-    g_pending_clear_max = std::max(g_pending_clear_max, pc.bytes);
-    g_pending_htile[va] = PendingHtile{word, stencil_clear};
-    ++g_pending_htile_gen;
-    g_fill_pending.fetch_add(1);
-    tex_event(va, bytes, "fill 0x%llx 0x%zx bytes with %g %g %g %g pending (no image yet)", static_cast<unsigned long long>(va), bytes,
-              rgba[0], rgba[1], rgba[2], rgba[3]);
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 24) {
-        host_log("render: fill of 0x%llx %zu bytes pending (no image yet)", static_cast<unsigned long long>(va), bytes);
-    }
-    return true;
-}
-
-// The colour of the pending fill a texture made at `va`, `bytes` long, of
-// the live GX texture of generation `gen` and write sequence `write_seq`,
-// takes (host/fill_pending.h): the fill that met no image and was made for
-// that resource, unwritten since. False for none.
-bool render_pending_fill_for_locked(std::uint64_t va, std::size_t bytes, std::uint64_t gen, std::uint64_t write_seq, float rgba[4]) {
-    const auto it = g_pending_clears.find(va);
-    if (it == g_pending_clears.end()) return false;
-    PendingFillFor f;
-    f.base = it->first;
-    f.bytes = it->second.bytes;
-    f.gen = it->second.gen;
-    f.write_seq = it->second.write_seq;
-    std::memcpy(f.rgba, it->second.rgba, sizeof(f.rgba));
-    if (!pending_fill_takes(f, va, bytes, gen, write_seq)) return false;
-    std::memcpy(rgba, f.rgba, sizeof(f.rgba));
-    return true;
-}
-
-std::string render_fill_stats() {
-    char buf[384];
-    std::snprintf(buf, sizeof(buf),
-                  "pending=%llu applied=%llu starting-inside-a-target=%llu textures=%llu (%llu not clearable; made after their fill %llu); "
-                  "pending now %zu (the largest %zu bytes), visited %llu times in %llu scans",
-                  static_cast<unsigned long long>(g_fill_pending.load()),
-                  static_cast<unsigned long long>(g_fill_applied.load()),
-                  static_cast<unsigned long long>(g_fills_inside.load()),
-                  static_cast<unsigned long long>(g_fill_surfaces.load()),
-                  static_cast<unsigned long long>(g_fill_surfaces_skipped.load()),
-                  static_cast<unsigned long long>(g_fill_made_after.load()), g_pending_clears.size(), g_pending_clear_max,
-                  static_cast<unsigned long long>(g_pending_scan_steps), static_cast<unsigned long long>(g_pending_scans));
-    return buf;
+    return false;
 }
 
 // Cross-vendor checks (the state Vulkan leaves to the implementation): what
@@ -16802,7 +16371,7 @@ void report_walk_census_locked() {
     // Compute: the lean variant's module words are kept with it, a program's own in its meta - scanned here, once.
     std::uint64_t no_lean = 0, no_lean_walks = 0, no_lean_used = 0;
     for (const auto& [key, pl] : g.pipelines) {
-        if (pl.pending || pl.failed || pl.fill || pl.copy || pl.image_blit || pl.buffer_to_image) continue;  // (the host performs those shapes)
+        if (pl.pending || pl.failed) continue;
         if (pl.lean) {
             const std::vector<std::uint32_t>& w = pl.lean->meta.spirv;
             const walk_census::Scan sc = walk_census::scan(w.data(), w.size());
@@ -16842,6 +16411,18 @@ void report_walk_census_locked() {
 // and those whose light block was not found (drawn with none: nothing).
 std::atomic<std::uint64_t> g_onepass_faced{0}, g_onepass_unfaced{0};
 
+// The exit report's lines on the world's meshes drawn without what of them is off the screen (host/draw_runs.h).
+void mesh_runs_report() {
+    for (const std::string& line : {draw_runs::report(), mesh_table::report(), recipe_table::report(), left_out_report()})
+        if (!line.empty()) host_log("render: %s", line.c_str());
+    const home_bytes::Counts h = home_bytes::counts();
+    using ull = unsigned long long;
+    host_log("render: what the constant buffers' homes hold, kept for the CPU: %llu of %llu changes taken (%llu MiB), %llu KiB kept; read %llu "
+             "times, not known %llu; draws cut by them ahead of their place %llu, drawn whole there after all %llu",
+             static_cast<ull>(h.taken), static_cast<ull>(h.changes), static_cast<ull>(h.taken_bytes >> 20), static_cast<ull>(h.kept_bytes >> 10),
+             static_cast<ull>(h.reads), static_cast<ull>(h.unknown), static_cast<ull>(g_cut_spliced.load()), static_cast<ull>(g_cut_whole.load()));
+}
+
 void render_report() {
     cross_vendor_report();
     ::publish_memo_report();
@@ -16863,6 +16444,7 @@ void render_report() {
     }
     cb_proof::report();
     cb_census::report();
+    if (g.mesh_runs) mesh_runs_report();
     if (g.cb_uniform_dwords) {
         const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
         host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
@@ -16872,11 +16454,18 @@ void render_report() {
                  static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
         if (!gcn::cb_uniform_range_check())
-            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers",
-                     static_cast<unsigned long long>(g_uniform_short.load()));
+            host_log("render: constant buffers shorter than what their stage reads: %llu bindings copied with zeros after their bytes, %llu left "
+                     "storage buffers",
+                     static_cast<unsigned long long>(g_uniform_padded.load()), static_cast<unsigned long long>(g_uniform_short.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
     }
+    if (vs_capture_on())
+        host_log("render: vertex stages without the characters' store %llu, with it %llu (their captured draws' pipelines%s); captured "
+                 "draws %llu; drawn uncaptured while theirs was made %llu, for want of a buffer %llu",
+                 static_cast<unsigned long long>(g_capture_off.load()), static_cast<unsigned long long>(g_capture_kept.load()),
+                 vs_capture_apart() ? "" : ": none, BBHOST_CAPTURE_PIPELINES=0", static_cast<unsigned long long>(g_capture_drawn.load()),
+                 static_cast<unsigned long long>(g_capture_waits.load()), static_cast<unsigned long long>(g_capture_unfit.load()));
     if (const std::string b = bindless_report(); !b.empty()) host_log("render: %s", b.c_str());
     if (g_binding_plans) {
         host_log("render: GX stages whose user data was not built (the no-fallback variant touches none, every binding from the "
@@ -16889,7 +16478,7 @@ void render_report() {
                  static_cast<unsigned long long>(g_plans_built), static_cast<unsigned long long>(g_plans_evicted),
                  static_cast<unsigned long long>(g_plans_used), checked.c_str());
     }
-    report_gx_state_compare();
+    report_gx_state();
     if (g_shader_names) {
         host_log("render: engine names on %llu lifted stages: %llu of their %llu bindings named (%zu programs' reflections kept)",
                  static_cast<unsigned long long>(g_named_stages.load()), static_cast<unsigned long long>(g_named_bindings.load()),
@@ -16900,13 +16489,16 @@ void render_report() {
     }
     {
         std::string seen;
-        for (const auto& [sel, path] : g_typed_select_seen) {
-            char b[24];
-            std::snprintf(b, sizeof(b), "%s%03x ", seen.empty() ? "" : ", ", sel);
-            seen += b + path;
+        {
+            std::lock_guard<std::mutex> lk(g_typed_select_mu);
+            for (const auto& [sel, path] : g_typed_select_seen) {
+                char b[24];
+                std::snprintf(b, sizeof(b), "%s%03x ", seen.empty() ? "" : ", ", sel);
+                seen += b + path;
+            }
         }
         host_log("render: typed loads through a V# whose DST_SEL is not X Y Z W (ignored, as the ISA's identity rule says): %llu bindings%s%s",
-                 static_cast<unsigned long long>(g_typed_selects), seen.empty() ? "" : "; selects ", seen.c_str());
+                 static_cast<unsigned long long>(g_typed_selects.load(std::memory_order_relaxed)), seen.empty() ? "" : "; selects ", seen.c_str());
     }
     if (!g_vs_other.empty()) {
         // The vertex shaders the lifter does not take, by draws: the 40 most
@@ -17015,17 +16607,13 @@ void render_report() {
                  static_cast<ull>(g_mw_vertex_unknown[1].load()), static_cast<ull>(g_mw_vertex_unknown[2].load()),
                  static_cast<ull>(g_mw_index_known.load()));
         if (const std::string mc = mw_copies::report(); !mc.empty()) host_log("render:   the middleware's geometry by its bytes: %s", mc.c_str());
-        if (const std::string mk = mw_known_compare_report(); !mk.empty()) host_log("render:   %s", mk.c_str());
     }
     {
-        // A vertex record bound from a copy off its own low byte: planned by where that copy lies. An error wherever a
-        // compare runs (BBHOST_VERTEX_RECORDED=compare, BBHOST_SF_KNOWN_VERTEX=2).
+        // A vertex record bound from a copy off its own low byte: planned by where that copy lies.
         const std::uint64_t v = g_vtx_off_low[0].load(), w = g_vtx_off_low[1].load();
-        const bool compare = vertex_recorded_compare() || mw_native::sf_known_vertex() == 2 || mw_native::wrapper_known() == 2;
-        if (v || w || compare)
-            host_log("render: vertex records bound from a copy off their own low byte: copy versions %llu, windows %llu%s",
-                     static_cast<unsigned long long>(v), static_cast<unsigned long long>(w),
-                     (v || w) && compare ? " - ERROR: a compare run holds none" : "");
+        if (v || w)
+            host_log("render: vertex records bound from a copy off their own low byte: copy versions %llu, windows %llu",
+                     static_cast<unsigned long long>(v), static_cast<unsigned long long>(w));
     }
     if (g_frames_watched) {
         host_log("render: %llu of %llu frames watched went over the brightness mark (%.1f%%)",
@@ -17048,24 +16636,19 @@ void render_report() {
                  static_cast<unsigned long long>(g_tess_ls_table.load()), slots.empty() ? " none" : slots.c_str());
     }
     host_log("render: tessellated draws %llu (%llu patches, %llu vertices; at most %u patches and %u cells a side in a draw), "
-                 "refused %llu; committed by the draw pool %llu (%llu patches)",
+                 "refused %llu",
                  static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_tess_patches.load()),
                  static_cast<unsigned long long>(g_tess_vertices.load()), g_tess_max_patches.load(), g_tess_max_level.load(),
-                 static_cast<unsigned long long>(g_tess_refused.load()), static_cast<unsigned long long>(g_tess_list_commits.load()),
-                 static_cast<unsigned long long>(g_tess_list_patches.load()));
+                 static_cast<unsigned long long>(g_tess_refused.load()));
         host_log("render: tessellated draws on the host's tessellator %llu: domain shader lifted %llu, LS lifted %llu, hull lifted %llu, "
-                 "all three %llu; the game's hull as native pipelines %llu, refused %llu, through the LS pass while theirs was built %llu "
-                 "(BBHOST_LIFT_TESS=%u)",
+                 "all three %llu; the game's hull as native pipelines %llu, refused %llu (BBHOST_LIFT_TESS=%u)",
                  static_cast<unsigned long long>(g.draws_tess[kDrawTess].load()), static_cast<unsigned long long>(g.draws_tess[kDrawTessDomainLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessLsLifted].load()), static_cast<unsigned long long>(g.draws_tess[kDrawTessHullLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessAllLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessNative].load()),
-                 static_cast<unsigned long long>(g_tess_native_refusals.load()), static_cast<unsigned long long>(g_tess_native_waits.load()),
-                 g_lift_tess);
-        host_log("render: tessellated draws the game's hull shader ran for %llu (%llu patches); LDS buffer accesses %s",
-                 static_cast<unsigned long long>(g_tess_hull_draws.load()), static_cast<unsigned long long>(g_tess_hull_patches.load()),
-                 tess_lds_bound() ? "bounded to their window and region (BBHOST_TESS_LDS_BOUND=0: unchecked)"
-                                  : "unchecked (BBHOST_TESS_LDS_BOUND=0)");
+                 static_cast<unsigned long long>(g_tess_native_refusals.load()), g_lift_tess);
+        host_log("render: tessellated draws the game's hull shader ran for %llu (%llu patches)",
+                 static_cast<unsigned long long>(g_tess_hull_draws.load()), static_cast<unsigned long long>(g_tess_hull_patches.load()));
     }
     {
         std::lock_guard<std::mutex> lk(g_gs_mu);
@@ -17095,16 +16678,14 @@ void render_report() {
         if (const std::string s = depth_layouts_report(); !s.empty()) host_log("%s", s.c_str());
     }
     host_log("render: targets re-created in another format: %llu with their pixels carried over, %llu with them lost (another size "
-             "or texel size), %llu of those starting with the fill their old image had last taken; new targets nothing "
-             "initialised, cleared to zero: %llu",
+             "or texel size); new targets nothing initialised, cleared to zero: %llu",
              static_cast<unsigned long long>(g_rt_carried.load()), static_cast<unsigned long long>(g_rt_lost.load()),
-             static_cast<unsigned long long>(g_rt_refilled.load()), static_cast<unsigned long long>(g_rt_zeroed.load()));
+             static_cast<unsigned long long>(g_rt_zeroed.load()));
     std::uint64_t copies_refused = 0;
     for (const auto& n : g_copy_refused) copies_refused += n.load(std::memory_order_relaxed);
-    host_log("render: targets=%llu clears=%llu fill-pending=%llu fill-applied=%llu target-copies=%llu target-copies-refused=%llu "
+    host_log("render: targets=%llu clears=%llu target-copies=%llu target-copies-refused=%llu "
              "untraced-draws=%llu vport-scissor-narrowed=%llu%s",
              static_cast<unsigned long long>(g_rt_created.load()), static_cast<unsigned long long>(g_clears.load()),
-             static_cast<unsigned long long>(g_fill_pending.load()), static_cast<unsigned long long>(g_fill_applied.load()),
              static_cast<unsigned long long>(g_rt_copies.load()), static_cast<unsigned long long>(copies_refused),
              static_cast<unsigned long long>(g_untraced_draws.load()), static_cast<unsigned long long>(g_vport_narrowed.load()),
              g_vport_scissor ? "" : " (not applied)");
@@ -17125,18 +16706,24 @@ void render_report() {
         }
     }
     if (g_vertex_tables.load() || g_gx_user_stages.load() || g_gx_user_fallbacks.load()) {
-        std::uint64_t laps = 0, waits = 0, base = 0;
+        std::uint64_t laps = 0, waits = 0, overruns = 0, base = 0, size = 0;
         {
             std::lock_guard<std::mutex> lk(g_gx_ring.mu);
             laps = g_gx_ring.guard.laps;
             waits = g_gx_ring.guard.waits;
+            overruns = g_gx_ring.guard.overruns;
             base = g_gx_ring.base;
+            size = g_gx_ring.size;
         }
-        host_log("render: GX vertex tables from the call %llu; stage user data built %llu, left to the command stream %llu (ring at 0x%llx: "
-                 "%llu laps, %llu waits for the GPU at a segment's reuse; the pool's arena: %llu segments taken, none free %llu)",
+        if (overruns) {
+            host_log("render: GX's tables ring: %llu placements over a lap of one recording's own - more tables in a recording than the "
+                     "ring holds", static_cast<unsigned long long>(overruns));
+        }
+        host_log("render: GX vertex tables from the call %llu; stage user data built %llu, left to the command stream %llu (ring at 0x%llx, "
+                 "%llu MiB: %llu laps, %llu waits for the GPU at a segment's reuse; the pool's arena: %llu segments taken, none free %llu)",
                  static_cast<unsigned long long>(g_vertex_tables.load()), static_cast<unsigned long long>(g_gx_user_stages.load()),
                  static_cast<unsigned long long>(g_gx_user_fallbacks.load()), static_cast<unsigned long long>(base),
-                 static_cast<unsigned long long>(laps), static_cast<unsigned long long>(waits),
+                 static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(laps), static_cast<unsigned long long>(waits),
                  static_cast<unsigned long long>(g_list_gx.takes.load()), static_cast<unsigned long long>(g_list_gx.full.load()));
     }
     if (g_render_cost_enabled) {
@@ -17273,10 +16860,6 @@ void render_report() {
         host_log("render: tables and blocks still placed in the ring for GX draws %llu, for draws from tokens %llu, by user-data slot:%s",
                  static_cast<unsigned long long>(g_gx_tables_placed.load()), static_cast<unsigned long long>(g_token_tables_placed.load()),
                  slots.empty() ? " none" : slots.c_str());
-        host_log("render: HTILE clears run by draws from tokens %llu, with a nonzero clear value %llu; fills whose depth the fill's "
-                 "clear value did not hold %llu",
-                 static_cast<unsigned long long>(g_token_htile_clears.load()), static_cast<unsigned long long>(g_token_htile_clear_values.load()),
-                 static_cast<unsigned long long>(g_htile_fill_register_lag.load()));
     }
     if (g_vertex_input) {
         host_log("render: GX draws with Vulkan vertex input %llu, fetch shader kept %llu; vertex tables placed for vertex shaders that "
@@ -17321,14 +16904,13 @@ void render_report() {
 }
 
 RtImage* find_render_target(std::uint64_t base) {
-    auto it = g_rts.find(base);
-    if (it != g_rts.end()) return &it->second;
-    auto st = g_snapshots.find(base);
-    return st == g_snapshots.end() ? nullptr : &st->second;
+    const auto it = g_rts.find(base);
+    return it == g_rts.end() ? nullptr : &it->second;
 }
 
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below) {
     auto it = g_rts.upper_bound(after);
+    while (it != g_rts.end() && it->first < below && it->second.snapshot) ++it;
     return it != g_rts.end() && it->first < below ? &it->second : nullptr;
 }
 
@@ -17336,13 +16918,9 @@ RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below) {
 // there, or the GX texture the game made there, or nothing but memory.
 std::string copy_destination_describe_locked(std::uint64_t dst_base) {
     char buf[160];
-    if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        const RtImage& d = rt->second;
-        std::snprintf(buf, sizeof(buf), "%s target %ux%u format %d%s", d.depth ? "depth" : "colour", d.width, d.height,
-                      static_cast<int>(d.format), d.initialised ? "" : " (never drawn)");
-    } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        std::snprintf(buf, sizeof(buf), "a copy's snapshot %ux%u format %d", st->second.width, st->second.height,
-                      static_cast<int>(st->second.format));
+    if (const RtImage* d = find_render_target(dst_base)) {
+        std::snprintf(buf, sizeof(buf), "%s %ux%u format %d%s", rt_kind(*d), d->width, d->height, static_cast<int>(d->format),
+                      d->initialised ? "" : " (never drawn)");
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
         std::snprintf(buf, sizeof(buf), "GX texture %ux%u dfmt %u nfmt %u, no image of a target", (t[2] & 0x3fff) + 1,
                       ((t[2] >> 14) & 0x3fff) + 1, (t[1] >> 20) & 0x3f, (t[1] >> 26) & 0xf);
@@ -17361,8 +16939,7 @@ void note_copy_refused_locked(CopyRefusal why, const char* via, std::uint64_t sr
     char source[160];
     if (const RtImage* s = find_render_target(src_base)) {
         const std::size_t src_bytes = static_cast<std::size_t>(s->width) * s->height * (s->depth ? 4 : rt_bytes_per_pixel(*s));
-        std::snprintf(source, sizeof(source), "%s %ux%u format %d (0x%zx bytes)",
-                      !g_rts.count(src_base) ? "a copy's snapshot" : s->depth ? "depth target" : "colour target", s->width, s->height,
+        std::snprintf(source, sizeof(source), "%s %ux%u format %d (0x%zx bytes)", rt_kind(*s), s->width, s->height,
                       static_cast<int>(s->format), src_bytes);
     } else {
         std::snprintf(source, sizeof(source), "not a render target");
@@ -17394,13 +16971,16 @@ std::string render_target_copy_report() {
     return buf;
 }
 
-// A snapshot image for a copy into `dst_base`: `format`, width x height, one
-// layer, written by the depth copy's compute pass when it holds a depth plane
-// and that pass is there. Null when the image could not be made.
+// A snapshot image for a copy into `dst_base` (RtImage::snapshot): `format`,
+// width x height, one layer, written by the depth copy's compute pass when it
+// holds a depth plane and that pass is there. It takes the place of what stood
+// there - a target or an older snapshot of another shape, whose memory the copy
+// overwrites. Null when the image could not be made (what stood there stays).
 RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_base, VkFormat format, std::uint32_t width,
                                    std::uint32_t height, bool from_depth) {
     RtImage r;
     r.base = dst_base;
+    r.snapshot = true;
     r.format = format;
     r.width = width;
     r.height = height;
@@ -17457,7 +17037,13 @@ RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_bas
                  static_cast<unsigned long long>(src_base), static_cast<unsigned long long>(dst_base), r.width, r.height, r.format);
     }
     ++g_rt_gen;
-    RtImage& made = g_snapshots.emplace(dst_base, r).first->second;
+    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+    if (const auto old = g_rts.find(dst_base); old != g_rts.end()) {
+        g.rt_replacements.fetch_add(1);
+        destroy_rt_image(old->second);
+        rt_unlink_locked(old);
+    }
+    RtImage& made = g_rts.emplace(dst_base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(made));
     rt_written(made);
     made.created_flip = made.written_flip;
@@ -17537,8 +17123,6 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
                              nullptr);
-        if (g_pending_clears.erase(dst.base)) ++g_pending_gen;
-        dst.fill_last = false;
         g_rt_copies.fetch_add(1);
         return true;
     }
@@ -17599,8 +17183,6 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    if (g_pending_clears.erase(dst.base)) ++g_pending_gen;
-    dst.fill_last = false;
     g_rt_copies.fetch_add(1);
     return true;
 }
@@ -17647,14 +17229,13 @@ enum ElideRefusal : int {
     kErViews,        // the two take different view formats (mutable, listed)
     kErUndrawn,      // the source not drawn yet
     kErDisplay,      // into a display buffer (the presenter reads it as it is)
-    kErBarriers,     // the lazy pass barriers track sampled images by base
     kErNoIds,        // no stage 2: the id memo keeps no T# bases
     kErSame,         // the same image
     kErMade,         // its last copies of this source into this destination made after all (Ledger::worth_deferring)
     kErRefusals
 };
 const char* const kErNames[kErRefusals] = {"depth", "layered", "shape", "view formats", "undrawn source", "display buffer",
-                                           "lazy barriers", "no stage 2", "same image", "made the last times"};
+                                           "no stage 2", "same image", "made the last times"};
 // BBHOST_COPY_ELIDE_HISTORY=0: a copy is left unmade whenever it may be, however its last ones ended (phase 1c off).
 const bool g_elide_history = [] {
     const char* e = std::getenv("BBHOST_COPY_ELIDE_HISTORY");
@@ -17717,19 +17298,12 @@ std::uint64_t g_ce_point_copies = 0, g_ce_point_drawn = 0;  // B1: left undrawn;
 // B1's point copies drawn as asked, by the first condition that did not hold (the 5-second report).
 enum PointRefusal : int { kPrInput, kPrTargets, kPrDepth, kPrImages, kPrSource, kPrView, kPrSampler, kPrProof, kPrCoords, kPrQuery, kPrDeferral, kPrRefusals };
 const char* const kPrNames[kPrRefusals] = {"vertex input or indexed", "targets", "depth or stencil written", "images", "source", "view",
-                                           "sampler", "proof", "texture coordinates", "a query or predicate", "the copy refused"};
+                                           "sampler", "proof", "texture coordinates", "a query", "the copy refused"};
 std::uint64_t g_ce_point_refused[kPrRefusals] = {}, g_ce_point_proof[full_write::kFails] = {};
 thread_local bool t_elide_drawn = false;  // the draw's call was recorded
 std::uint64_t g_ce_decided = 0, g_ce_proven_swaps = 0, g_ce_proven_drops = 0, g_ce_proven_made = 0, g_ce_again = 0, g_ce_canaries = 0,
               g_ce_undone = 0;
 std::uint64_t g_ce_unproven[full_write::kFails] = {};
-
-
-RtImage* rt_at_locked(std::uint64_t base) {
-    if (auto it = g_rts.find(base); it != g_rts.end()) return &it->second;
-    if (auto it = g_snapshots.find(base); it != g_snapshots.end()) return &it->second;
-    return nullptr;
-}
 
 bool copy_elide_hides_tsharp(const std::uint32_t* w) {
     const std::uint64_t vbase = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
@@ -17740,7 +17314,7 @@ bool copy_elide_hides_tsharp(const std::uint32_t* w) {
 RtImage* copy_elide_source_locked(const RtImage& dst) {
     const std::uint64_t src = g_elide.redirect(dst.base);
     if (!src) return nullptr;
-    RtImage* s = rt_at_locked(src);
+    RtImage* s = find_render_target(src);
     if (!s || !s->image || s->width != dst.width || s->height != dst.height || s->format != dst.format) {
         ++g_ce_lost;  // the ledger's invariant says this cannot happen; bind the destination as it is
         return nullptr;
@@ -17755,8 +17329,8 @@ RtImage* copy_elide_source_locked(const RtImage& dst) {
 // been at its token, the census not counting it again. compare: it was made
 // then, and the source is compared with what it wrote.
 void copy_elide_make_locked(const copy_elide::Pending& p, copy_elide::End why) {
-    RtImage* s = rt_at_locked(p.src);
-    RtImage* d = rt_at_locked(p.dst);
+    RtImage* s = find_render_target(p.src);
+    RtImage* d = find_render_target(p.dst);
     if (!s || !d || !s->image || !d->image || s->width != d->width || s->height != d->height || s->format != d->format) {
         if (g_ce_lost++ < 8) {
             host_log("render: copy elision: a pending copy 0x%llx -> 0x%llx could not be made (%s): an image went without the ledger",
@@ -17775,8 +17349,8 @@ void copy_elide_make_locked(const copy_elide::Pending& p, copy_elide::End why) {
 }
 // A pending copy never made: its destination is overwritten whole or retired.
 void copy_elide_drop_locked(const copy_elide::Pending& p) {
-    RtImage* s = rt_at_locked(p.src);
-    RtImage* d = rt_at_locked(p.dst);
+    RtImage* s = find_render_target(p.src);
+    RtImage* d = find_render_target(p.dst);
     if (d) g_ce_saved_bytes += rt_size_bytes(*d);
     if (g_copy_elide == 2 && s && d && s->image && d->image && s->width == d->width && s->height == d->height && s->format == d->format) {
         copy_compare_record_locked(*s, *d, "dropped");
@@ -17791,7 +17365,7 @@ void swap_target_images_locked(RtImage& a, RtImage& b) {
     std::swap(a.view, b.view);
     std::swap(a.memory, b.memory);
     std::swap(a.layer_views, b.layer_views);
-    std::swap(a.initialised, b.initialised);
+    if (a.initialised != b.initialised) std::swap(a.initialised, b.initialised);  // (equal as a rule, and read beside this thread)
     textures_swap_target_views_locked(a.base, b.base);
 }
 bool rt_swappable(const RtImage& a, const RtImage& b) {
@@ -17814,8 +17388,8 @@ bool copy_elide_swap_locked(std::uint64_t src) {
         return false;
     }
     const copy_elide::Pending* p = g_elide.find_src(src);
-    RtImage* s = rt_at_locked(src);
-    RtImage* d = p ? rt_at_locked(p->dst) : nullptr;
+    RtImage* s = find_render_target(src);
+    RtImage* d = p ? find_render_target(p->dst) : nullptr;
     if (!s || !d || !rt_swappable(*s, *d) || g_elide_mutant == 5) {
         ++g_ce_swap_refused;
         return false;
@@ -17911,7 +17485,7 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
             if (s.color[k] && s.color[k]->base == base && s.color_mask[k]) t = k;
         }
         int fail = full_write::kMask;  // not a colour target the draw writes
-        if (t >= 0) {
+        if (t >= 0 && !pl.shadow_blur && !pl.motion) {  // (by tiles these leave texels as they were)
             full_write::Input in = full_write_input(s, t, pl, d, vi, pl.name);
             in.area_w = area_w;
             in.area_h = area_h;
@@ -17976,8 +17550,8 @@ void copy_elide_undo_locked() {
     t_elide_undo_n = 0;
     if (t_elide_drawn || !n) return;
     for (int i = 0; i < n; ++i) {
-        RtImage* a = rt_at_locked(t_elide_undo[i].from);
-        RtImage* b = rt_at_locked(t_elide_undo[i].to);
+        RtImage* a = find_render_target(t_elide_undo[i].from);
+        RtImage* b = find_render_target(t_elide_undo[i].to);
         if (a && b && a->format == b->format && a->width == b->width && a->height == b->height) {
             const copy_census::Quiet census_quiet;
             record_target_copy_raw_locked(*a, *b, a->width, a->height);
@@ -17993,7 +17567,7 @@ void copy_elide_undo_locked() {
     t_elide_canary_n = 0;
 }
 
-// Phase 2 B1: a PointSampleColor1 draw (0b0acf50+f7229091: mrt0 = the f16 round trip of a nearest sample of its image
+// Phase 2 B1: a draw of the game's plain copy pass (host/copy_pass.h: mrt0 = the f16 round trip of a sample of its image
 // at LOD 0 at the interpolated param0, which ScreenSpaceQuadShader exports from v8..v9 as read) that is an exact texel
 // copy of a render target into one of its size and format, left undrawn: a pending copy of the source into the
 // destination instead (copy_elide_defer_locked, as a copy token's). Exact when: one colour target, no depth or stencil
@@ -18001,11 +17575,24 @@ void copy_elide_undo_locked() {
 // round trip); viewed at level 0 of one level, layer 0, the target's format, identity swizzle; a nearest sampler; the
 // draw proven to write all of the target (host/full_write.h, as phase 2 A); w = 1 at every vertex and the texture
 // coordinates the pixel position over the size there (so at every pixel centre: its own texel's centre); the positions
-// and coordinates the bytes the GPU reads; no query or predicate on the draw. compare: drawn as well, its target compared
+// and coordinates the bytes the GPU reads; no query on the draw. compare: drawn as well, its target compared
 // with its source after the draw, then left pending (copy_elide_canary_after_draw).
 bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, std::uint32_t height);  // below
+// What full_write::texel_exact went by, for the log: each vertex's position and coordinates, the viewport, the target's size.
+std::string coords_text(const full_write::Input& in, const float (*uv)[2]) {
+    std::string out;
+    char b[200];
+    for (std::uint32_t v = 0; v < in.vertices; ++v) {
+        std::snprintf(b, sizeof(b), "(%.9g %.9g %.9g) uv (%.9g %.9g), ", in.pos[v][0], in.pos[v][1], in.pos[v][3], uv[v][0], uv[v][1]);
+        out += b;
+    }
+    std::snprintf(b, sizeof(b), "viewport %g,%g %gx%g, target %ux%u", in.vp_x, in.vp_y, in.vp_w, in.vp_h, in.width, in.height);
+    return out + b;
+}
 bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages) {
-    if (pl.name.size() < 17 || pl.name.compare(0, 17, "0b0acf50+f7229091") != 0) return false;
+    if (!pl.point_copy) return false;
+    // Drawn with another shader than the game's: a player's or a plugin's, or Native+'s own for the glow's source.
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f || pl.np_pass == nativeplus::Pass::GlowSource) return false;
     // A condition that does not hold: counted, and said once with what the draw had.
     const auto refuse = [&](int why, const char* detail) {
         ++g_ce_point_refused[why];
@@ -18034,7 +17621,7 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
     if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return refuse(kPrImages, "not one image and one sampler");
     const StageImages::Image& im = stages[1].images[0];
     if (!im.resolved || !im.view || !stages[1].samplers[0]) return refuse(kPrImages, "image or sampler not resolved");
-    RtImage* const src = rt_at_locked(image_base(im));
+    RtImage* const src = find_render_target(image_base(im));
     const bool unorm8 = dst.format == VK_FORMAT_B8G8R8A8_UNORM || dst.format == VK_FORMAT_R8G8B8A8_UNORM;
     if (!src || src == &dst || src->depth || src->format != dst.format || !unorm8 || src->width != dst.width || src->height != dst.height ||
         src->layers != 1 || dst.layers != 1) {
@@ -18093,13 +17680,8 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
         coords[v][0] = c[0];
         coords[v][1] = c[1];
     }
-    if (!full_write::texel_exact(in, coords)) {
-        char b[160];
-        std::snprintf(b, sizeof(b), "not each pixel's own texel: uv (%g %g) (%g %g) (%g %g) (%g %g), viewport %g,%g %gx%g", coords[0][0], coords[0][1],
-                      coords[1][0], coords[1][1], coords[2][0], coords[2][1], coords[3][0], coords[3][1], in.vp_x, in.vp_y, in.vp_w, in.vp_h);
-        return refuse(kPrCoords, b);
-    }
-    if (!occlusion_draw_plain()) return refuse(kPrQuery, "an occlusion query or a predicate");
+    if (!full_write::texel_exact(in, coords)) return refuse(kPrCoords, ("not each pixel's own texel: " + coords_text(in, coords)).c_str());
+    if (!occlusion_draw_plain()) return refuse(kPrQuery, "an occlusion query");
     if (g_copy_elide == 2) {
         if (t_elide_point_n < 2) t_elide_point[t_elide_point_n++] = {src->base, dst.base};
         if (g_elide_mutant == 4) t_elide_mutant_draw = 2;
@@ -18123,15 +17705,15 @@ void copy_elide_canary_after_draw() {
     if (!t_elide_canary_n && !t_elide_point_n) return;
     std::lock_guard<GpuMutex> lock(g.mu);
     for (int i = 0; i < t_elide_canary_n; ++i) {
-        if (RtImage* r = rt_at_locked(t_elide_canary[i].base)) {
+        if (RtImage* r = find_render_target(t_elide_canary[i].base)) {
             copy_canary_check_locked(*r, t_elide_canary[i].who);
             ++g_ce_canaries;
         }
     }
     t_elide_canary_n = 0;
     for (int i = 0; i < t_elide_point_n; ++i) {
-        RtImage* a = rt_at_locked(t_elide_point[i].src);
-        RtImage* b = rt_at_locked(t_elide_point[i].dst);
+        RtImage* a = find_render_target(t_elide_point[i].src);
+        RtImage* b = find_render_target(t_elide_point[i].dst);
         if (!a || !b) continue;
         copy_compare_record_locked(*a, *b, "point copy drawn");
         if (copy_elide_defer_locked(*a, *b, b->width, b->height)) ++g_ce_point_drawn;
@@ -18151,7 +17733,6 @@ int copy_elide_refusal(const RtImage& src, const RtImage& dst, std::uint32_t wid
     if (!src.initialised || !src.image) return kErUndrawn;
     if (src.image == dst.image) return kErSame;
     if (hle_video_is_display_buffer(dst.base)) return kErDisplay;
-    if (g_lazy_barriers) return kErBarriers;
     if (!textures_images_mode()) return kErNoIds;
     return -1;
 }
@@ -18222,8 +17803,6 @@ bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, st
         const copy_census::Quiet census_quiet;
         rt_written(dst);
     }
-    if (g_pending_clears.erase(db)) ++g_pending_gen;
-    dst.fill_last = false;
     ++g_ce_deferred;
     // compare: made at once as well, so that each end can check the source against it -
     // and checked at once (the compare's own check: the two must be equal here).
@@ -18320,14 +17899,10 @@ bool copy_overlap_locked(RtImage& src, std::uint64_t src_base, std::uint64_t dst
     RtImage* dst = nullptr;
     const char* what = "";
     bool fresh = false;
-    if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        if (rt->second.depth || rt_guest_bytes_per_pixel(rt->second) != bpp) return false;
-        dst = &rt->second;
-        what = "its target";
-    } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        if (rt_guest_bytes_per_pixel(st->second) != bpp) return false;
-        dst = &st->second;
-        what = "its snapshot";
+    if (RtImage* there = find_render_target(dst_base)) {
+        if (there->depth || rt_guest_bytes_per_pixel(*there) != bpp) return false;
+        dst = there;
+        what = there->snapshot ? "its snapshot" : "its target";
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
         const std::uint32_t tw = (t[2] & 0x3fff) + 1, th = ((t[2] >> 14) & 0x3fff) + 1;
         if (tsharp_texel_bytes((t[1] >> 20) & 0x3f) != bpp || static_cast<std::size_t>(tw) * th * bpp > bytes) return false;
@@ -18379,10 +17954,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         }
     }
     auto it = g_rts.find(src_base);
-    if (it == g_rts.end()) {
-        if (g_snapshots.count(src_base)) note_copy_refused_locked(kCopyRefusedSnapshot, via, src_base, dst_base, bytes);
-        return false;
-    }
+    if (it == g_rts.end()) return false;
+    if (src_base == dst_base) return true;  // onto itself: nothing changes
     if (!it->second.initialised) {
         note_copy_refused_locked(kCopyRefusedUndrawn, via, src_base, dst_base, bytes);
         return false;
@@ -18400,8 +17973,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
     // Native+: a copy of a 16-bit chain target makes its destination one too, from its next
     // lookup (Lantern's NoteCopyTarget); until then the copy converts (record_target_copy_raw_locked).
     if (!from_depth && src.guest != VK_FORMAT_UNDEFINED) {
-        if (auto d = g_rts.find(dst_base); d != g_rts.end() && !d->second.depth && d->second.guest == VK_FORMAT_UNDEFINED &&
-                                            nativeplus::note_copy(src_base, dst_base, d->second.width, d->second.height, d->second.format)) {
+        if (const RtImage* d = find_render_target(dst_base); d && !d->snapshot && !d->depth && d->guest == VK_FORMAT_UNDEFINED &&
+                                                             nativeplus::note_copy(src_base, dst_base, d->width, d->height, d->format)) {
             ++g_rt_gen;
         }
     }
@@ -18411,57 +17984,32 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         note_copy_refused_locked(kCopyRefusedSmaller, via, src_base, dst_base, bytes);
         return false;
     }
-    // If a render target already lives at the destination, copy into *it*.
-    // find_render_target() - and so every sampler - prefers g_rts over
-    // g_snapshots, so writing a parallel snapshot here would leave the copy
-    // where nothing reads it: the game ping-pongs its full-screen blur between
-    // a target it renders into and one it copies into, and the copied half
-    // stayed at whatever the render half last left, which is how the composited
-    // frame went black once the world started using that chain.
-    RtImage* into = nullptr;
+    // Into the image that stands at the destination when it is of the source's
+    // shape, else into a new snapshot in its place: what stood there is stale,
+    // the copy overwrites the memory it stands for. (The game ping-pongs its
+    // full-screen blur between a target it renders into and one it copies
+    // into: a copy that went anywhere but into that second target's own image
+    // left it at whatever its draws last left, and the composited frame black
+    // once the world started using that chain.)
     // A Native+ chain target and the game's own 8-bit image of it hold the same thing: a copy
     // between them is made into the target there, converting (RtImage::guest).
-    if (auto rt = g_rts.find(dst_base);
-        rt != g_rts.end() && !rt->second.depth &&
-        (rt->second.format == snap_format || (!from_depth && rt_guest_format(rt->second) == rt_guest_format(src))) &&
-        rt->second.width == src.width && rt->second.height == src.height) {
-        into = &rt->second;
+    RtImage* into = nullptr;
+    if (RtImage* there = find_render_target(dst_base);
+        there && !there->depth && there->width == src.width && there->height == src.height &&
+        (there->format == snap_format || (!there->snapshot && !from_depth && rt_guest_format(*there) == rt_guest_format(src)))) {
+        into = there;
     }
-    RtImage* snap = nullptr;
     if (!into) {
-        auto st = g_snapshots.find(dst_base);
-        if (st != g_snapshots.end() &&
-            (st->second.format != snap_format || st->second.width != src.width || st->second.height != src.height)) {
-            g.rt_replacements.fetch_add(1);
-            destroy_rt_image(st->second);
-            g_snapshots.erase(st);
-            ++g_rt_gen;
-            bump_view_epoch();
-            st = g_snapshots.end();
-        }
-        snap = st != g_snapshots.end() ? &st->second
-                                       : make_copy_snapshot_locked(src_base, dst_base, snap_format, src.width, src.height, from_depth);
-        if (!snap) {
+        into = make_copy_snapshot_locked(src_base, dst_base, snap_format, src.width, src.height, from_depth);
+        if (!into) {
             note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
             return false;
         }
-        if (!from_depth) snap->guest = src.guest;  // a copy of a Native+ chain target is one too
-        // A render target at the destination that did not match is now stale -
-        // the copy overwrote the memory it stands for - and samplers would
-        // still prefer it over the snapshot. Drop it.
-        if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-            g.rt_replacements.fetch_add(1);
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-            destroy_rt_image(rt->second);
-            rt_bury_locked(rt);
-            ++g_rt_gen;
-            bump_view_epoch();
-        }
     }
+    if (!from_depth && into->snapshot) into->guest = src.guest;  // a copy of a Native+ chain target is one too
     // BBHOST_COPY_ELIDE: left unmade while nothing needs it made (copy_elide_defer_locked).
-    if (copy_elide_defer_locked(src, into ? *into : *snap, src.width, src.height)) return true;
-    if (!record_target_copy_locked(src, into ? *into : *snap, src.width, src.height)) {
+    if (copy_elide_defer_locked(src, *into, src.width, src.height)) return true;
+    if (!record_target_copy_locked(src, *into, src.width, src.height)) {
         note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
         return false;
     }
@@ -18675,68 +18223,6 @@ void prefetch_stage_images(const gcn::TranslateResult& meta, const std::uint32_t
     }
 }
 
-// Stage 4b.1a's pool (host/gxvk_lists.h): a stored GX-native draw's lookups
-// as the command processor's draw will make them, through the reader paths -
-// its programs, fetch shader, translations, the key stages' plans, and the
-// views and samplers its records bind through them - with the keys the
-// command processor's answers are noted by. The caller holds cache_rw::Read.
-// A tessellated draw, or one that binds a geometry shader, takes other paths
-// on the command processor and is left out; so are bindings that fall back
-// to user data (the register file at the token, which the pool has not got).
-void lists_look_draw(const GpuDrawInputs& in, const GxDrawObjects& o, gxvk_lists::LookSink& out) {
-    using namespace gxvk_lists;
-    if (in.tess || in.gs) return;
-    const std::uint64_t vs_va = (static_cast<std::uint64_t>(in.vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(in.vs_pgm[0]) << 8);
-    const std::uint64_t ps_va = (static_cast<std::uint64_t>(in.ps_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(in.ps_pgm[0]) << 8);
-    const CachedProgram* vs = program_find(vs_va);
-    out.add(kLookProgram, vs_va, vs ? vs->hash : 0);
-    const CachedProgram* ps = ps_va ? program_find(ps_va) : nullptr;
-    if (ps_va) out.add(kLookProgram, ps_va, ps ? ps->hash : 0);
-    if (o.geometry && o.fetch_va) {
-        const FetchProgram* f = fetch_find(o.fetch_va);
-        out.add(kLookFetch, o.fetch_va, f ? f->hash : 0);
-    }
-    const CachedProgram* const programs[2] = {vs, ps};
-    const GxDrawRecords* rec = o.records;
-    for (int k = 0; k < 2; ++k) {
-        if (!programs[k]) continue;
-        const gcn::TranslateResult* paths = paths_find(programs[k]->hash);
-        out.add(kLookPaths, programs[k]->hash, reinterpret_cast<std::uintptr_t>(paths));
-        if (!paths || !rec || !g_binding_plans) continue;
-        const GxStageRecords& st = rec->stage[k];
-        const GxStagePlan* plan = stage_plan_find(*paths, st);
-        out.add(kLookPlan, stage_plan_key(*paths, st), reinterpret_cast<std::uintptr_t>(plan));
-        if (!plan) continue;
-        if (g_view_by_id) {
-            for (std::size_t i = 0; i < paths->images.size() && i < plan->images.size(); ++i) {
-                const GxBindingPlan& bp = plan->images[i];
-                if (bp.source != GxBindingPlan::kTex || !((st.obj_tex_set >> bp.slot) & 1)) continue;
-                const gcn::ImageBinding& b = paths->images[i];
-                const std::uint32_t id = st.obj_tex_id[bp.slot];
-                if (!id) continue;
-                const std::uint8_t flags = texture_view_flags(b.storage, b.da, b.r128);
-                out.add(kLookView, id | static_cast<std::uint64_t>(flags) << 32, reinterpret_cast<std::uint64_t>(texture_view_find(id, flags)));
-            }
-        }
-        for (std::size_t i = 0; i < paths->samplers.size() && i < plan->samplers.size(); ++i) {
-            const GxBindingPlan& bp = plan->samplers[i];
-            const std::uint8_t* r = nullptr;
-            if (bp.source == GxBindingPlan::kSmp && ((st.obj_smp_set >> bp.slot) & 1)) {
-                r = st.obj_smp + static_cast<std::size_t>(bp.slot) * 32;
-            } else if (bp.source == GxBindingPlan::kSmpCache && (((st.obj_smp_set | st.obj_smp_default) >> bp.slot) & 1)) {
-                r = st.obj_smp + static_cast<std::size_t>(bp.slot) * 32;
-            }
-            if (!r) continue;
-            std::uint32_t w[4] = {};
-            copy_record_dwords(w, r, 4);
-            const bool compare = paths->samplers[i].compare;
-            std::uint64_t key = fnv1a(w, 16);
-            key = fnv1a(&compare, 1, key);
-            out.add(kLookSampler, key, reinterpret_cast<std::uint64_t>(sampler_find(w, compare)));
-        }
-    }
-}
-
 // The view each image binding of a stage gets: its texture's, or a dummy of
 // the shape the shader declares; null for none at all (left unwritten).
 void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre, const char* pipeline_name,
@@ -18776,13 +18262,12 @@ void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre,
             // target compares natively; anything in R32F (a colour target, a
             // snapshot of a depth target, a texture) does not on every driver.
             // Every bind counted by kind for the exit report.
-            static std::set<std::uint64_t> said;
+            static SeenOnce<64, 16> said;
             const std::uint64_t base = image_base(im);
-            const auto rt = g_rts.find(base);
-            const auto sn = rt == g_rts.end() ? g_snapshots.find(base) : g_snapshots.end();
-            const int kind = rt != g_rts.end() ? (rt->second.depth ? 0 : 1) : sn != g_snapshots.end() ? 2 : 3;
+            const RtImage* rt = find_render_target(base);
+            const int kind = !rt ? 3 : rt->snapshot ? 2 : rt->depth ? 0 : 1;
             g_compare_binds[kind].fetch_add(1, std::memory_order_relaxed);
-            if (said.size() < 16 && said.insert(base).second) {
+            if (said.first(base)) {
                 static const char* const kinds[4] = {"a depth target", "a colour target", "a snapshot of a target", "a texture"};
                 host_log("render: %s binding %u compares against 0x%llx: %s", pipeline_name ? pipeline_name : "?", b.binding,
                          static_cast<unsigned long long>(base), kinds[kind]);
@@ -18797,10 +18282,18 @@ void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre,
         if (!view) {
             // A binding the shader reads that resolves to nothing is a black
             // texture in the output; say which pipeline and why, once each.
-            static std::set<std::string> seen;
-            char key[160];
-            std::snprintf(key, sizeof(key), "%s|%s|%u", pipeline_name ? pipeline_name : "?", b.path.str().c_str(), b.binding);
-            if (seen.size() < 60 && seen.insert(key).second) {
+            // Asked first by where its name and its binding lie (both stay): a binding met before makes no string.
+            static SeenOnce<4096, 2048> met;
+            static std::mutex seen_mu;
+            static std::set<std::string> seen;  // under seen_mu
+            const auto tell = [&] {
+                if (!met.first(reinterpret_cast<std::uintptr_t>(pipeline_name) * 0x9e3779b97f4a7c15ull ^ reinterpret_cast<std::uintptr_t>(&b))) return false;
+                char key[160];
+                std::snprintf(key, sizeof(key), "%s|%s|%u", pipeline_name ? pipeline_name : "?", b.path.str().c_str(), b.binding);
+                std::lock_guard<std::mutex> lk(seen_mu);
+                return seen.size() < 60 && seen.insert(key).second;
+            };
+            if (tell()) {
                 const std::uint64_t tbase = (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32)) << 8;
                 host_log("render: %s binding %u (%s) has no texture: %s, want dim %u%s, got dim %u%s",
                          pipeline_name ? pipeline_name : "?", b.binding, b.path.str().c_str(),
@@ -18925,34 +18418,21 @@ void render_pipeline_time_us(std::uint64_t out[5]) {
 
 bool render_pass_open_locked() { return g_pass.active; }
 
-std::string render_barriers_report() {
-    if (!g_lazy_barriers) return "";
-    char b[200];
-    std::snprintf(b, sizeof(b), "pass barriers (lazy): %llu paid, %llu left out, %llu of the paid in the middle of a pass",
-                  static_cast<unsigned long long>(g_barriers_paid.load()), static_cast<unsigned long long>(g_barriers_skipped.load()),
-                  static_cast<unsigned long long>(g_barriers_mid_pass.load()));
-    return b;
-}
-
 bool render_target_newer_overlapping_locked(std::uint64_t va, std::size_t bytes, std::uint64_t after_flip, const RtImage* self) {
-    const auto scan = [&](const std::map<std::uint64_t, RtImage>& m) {
-        auto it = m.lower_bound(va + bytes);
-        while (it != m.begin()) {
-            --it;
-            const RtImage& r = it->second;
-            if (r.base + g_max_rt_bytes <= va) break;
-            if (&r != self && r.created_flip > after_flip && ranges_overlap(va, bytes, r.base, std::max<std::size_t>(rt_size_bytes(r), 1))) {
-                return true;
-            }
-        }
-        return false;
-    };
-    return scan(g_rts) || scan(g_snapshots);
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        const RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (&r != self && r.created_flip > after_flip && ranges_overlap(va, bytes, r.base, std::max<std::size_t>(rt_size_bytes(r), 1))) return true;
+    }
+    return false;
 }
 
 std::uint64_t g_gen_retired_targets = 0, g_gen_retired_bytes = 0, g_gen_kept_written = 0, g_gen_adopted = 0;  // under g.mu
 std::uint64_t g_gen_dead_marked = 0;  // under g.mu: targets and snapshots whose resource died, waiting out the idle time
 std::uint64_t g_gen_taken_next = 0;   // under g.mu: taken by the texture made over their memory without data (gx_successor_gen)
+std::uint64_t g_gen_other_kind = 0;   // under g.mu: not taken by it, a depth image under a colour texture or the other way round
 std::uint64_t g_gen_rebuild_n = 0, g_gen_rebuild_bytes = 0;  // under g.mu: of the retired, at once at a size change's rebuild
 
 // A target or snapshot whose GX resource died goes once it has been idle for
@@ -18964,23 +18444,22 @@ std::uint64_t g_gen_rebuild_n = 0, g_gen_rebuild_bytes = 0;  // under g.mu: of t
 // is), rather than each being retired and made again cleared. Retired under
 // a texture that only fills and copies, the fills fell to the textures and
 // the copies to the memory underneath, which the fills never reach.
-void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it, bool snapshot) {
+void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it) {
     RtImage& r = it->second;
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 8) {
-        host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired with its GX resource (generation %llu)",
-                 snapshot ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width, r.height,
-                 static_cast<int>(r.format), static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>(r.gx_gen));
+        host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired with its GX resource (generation %llu)", rt_kind(r),
+                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format),
+                 static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>(r.gx_gen));
     }
     ++g_gen_retired_targets;
     g_gen_retired_bytes += r.memory.size;
-    if (!snapshot) {
+    if (!r.snapshot) {
         if (g_gen_retired_at.size() > 65536) g_gen_retired_at.clear();
         g_gen_retired_at[r.base] = steady_ms();
     }
-    tex_event(r.base, rt_size_bytes(r), "%s 0x%llx %ux%u format %d retired with its GX resource (generation %llu)",
-              snapshot ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width, r.height,
-              static_cast<int>(r.format), static_cast<unsigned long long>(r.gx_gen));
+    tex_event(r.base, rt_size_bytes(r), "%s 0x%llx %ux%u format %d retired with its GX resource (generation %llu)", rt_kind(r),
+              static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), static_cast<unsigned long long>(r.gx_gen));
     // The unpadded extent learned at the address stays: a view-less pass
     // (YEBIS's, the wrapper's) that makes a target there again sizes it by it.
     textures_drop_rt_regions_locked(it->first);
@@ -19000,54 +18479,56 @@ void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it, bool sn
 // ones - at 2560x1600, 200-360 MiB of them for ten seconds after each change,
 // while the new size's targets took a new image heap block: a 6 GB card that
 // had 400 MiB to spare went past the driver's budget at the first change.
-std::uint64_t rebuild_successor_gen(std::uint64_t dead_memory, std::size_t dead_bytes, std::uint64_t image_base) {
+std::uint64_t rebuild_successor_gen(std::uint64_t dead_memory, std::size_t dead_bytes, std::uint64_t image_base, bool depth) {
     GxResourceInfo live;
-    if (gx_resource_at(image_base, 1, &live) && live.memory == image_base && live.type >= 2 && !live.initial_data) return live.gen;
-    if (gx_resource_at(dead_memory, 1, &live) && live.memory == dead_memory && live.bytes == dead_bytes && live.type >= 2 && !live.initial_data)
-        return live.gen;
+    const auto takes_it = [&] { return live.type >= 2 && !live.initial_data && gx_bound_as_depth(live) == depth; };
+    if (gx_resource_at(image_base, 1, &live) && live.memory == image_base && takes_it()) return live.gen;
+    if (gx_resource_at(dead_memory, 1, &live) && live.memory == dead_memory && live.bytes == dead_bytes && takes_it()) return live.gen;
     return 0;
 }
 
 void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std::uint64_t gen, std::uint64_t after_submitted, bool rebuild) {
+    // Clears of it that nothing came to use go with it: every submission that could is walked. Not on to the memory's
+    // next resource, as an image is below: that one is cleared, written or drawn whole before it is read.
+    g_kept_n.gone += g_kept.drop(base, bytes, static_cast<std::uint32_t>(gen));
     bool gone = false;
-    for (int k = 0; k < 2; ++k) {
-        std::map<std::uint64_t, RtImage>& m = k ? g_snapshots : g_rts;
-        for (auto it = m.lower_bound(base); it != m.end() && it->first < base + bytes;) {
-            RtImage& r = it->second;
-            if (r.gx_gen != gen) {
-                ++it;
-                continue;
-            }
-            if (r.written_seq > after_submitted) {
-                // Drawn into by a submission made after its resource died: the
-                // memory's newer resource took it over (same base and shape).
-                r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
-                ++g_gen_kept_written;
-                ++it;
-                continue;
-            }
-            if (const std::uint64_t next = rebuild ? rebuild_successor_gen(base, bytes, r.base) : gx_successor_gen(base, r.base, rt_size_bytes(r))) {
-                r.gx_gen = next;
-                ++g_gen_taken_next;
-                ++it;
-                continue;
-            }
-            if (rebuild) {
-                // The old size's alone: it goes now (destroyed once the work in
-                // flight has run), not after the idle time.
-                ++g_gen_rebuild_n;
-                g_gen_rebuild_bytes += r.memory.size;
-                retire_target_locked(it, k == 1);
-                it = m.erase(it);
-                gone = true;
-                continue;
-            }
-            r.dead_ms = steady_ms();
-            r.dead_after = after_submitted;
-            r.dead_memory = base;
-            ++g_gen_dead_marked;
+    for (auto it = g_rts.lower_bound(base); it != g_rts.end() && it->first < base + bytes;) {
+        RtImage& r = it->second;
+        if (r.gx_gen != gen) {
             ++it;
+            continue;
         }
+        if (r.written_seq > after_submitted) {
+            // Drawn into by a submission made after its resource died: the
+            // memory's newer resource took it over (same base and shape).
+            r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
+            ++g_gen_kept_written;
+            ++it;
+            continue;
+        }
+        if (const std::uint64_t next = rebuild ? rebuild_successor_gen(base, bytes, r.base, r.depth) : gx_successor_gen(base, r.base, rt_size_bytes(r), r.depth)) {
+            r.gx_gen = next;
+            ++g_gen_taken_next;
+            ++it;
+            continue;
+        }
+        g_gen_other_kind += !rebuild && gx_successor_gen(base, r.base, rt_size_bytes(r), !r.depth);
+        if (rebuild) {
+            // The old size's alone: it goes now (destroyed once the work in
+            // flight has run), not after the idle time.
+            ++g_gen_rebuild_n;
+            g_gen_rebuild_bytes += r.memory.size;
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+            retire_target_locked(it);
+            it = rt_unlink_locked(it);
+            gone = true;
+            continue;
+        }
+        r.dead_ms = steady_ms();
+        r.dead_after = after_submitted;
+        r.dead_memory = base;
+        ++g_gen_dead_marked;
+        ++it;
     }
     if (gone) {
         ++g_rt_gen;
@@ -19057,36 +18538,33 @@ void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std:
 
 std::uint64_t dead_targets_waiting_locked() {
     std::uint64_t n = 0;
-    for (const auto* m : {&g_rts, &g_snapshots}) {
-        for (const auto& [base, r] : *m) n += r.dead_ms != 0;
-    }
+    for (const auto& [base, r] : g_rts) n += r.dead_ms != 0;
     return n;
 }
 
 void render_orphans_locked(OrphanImages out[2]) {
     out[0] = out[1] = OrphanImages{};
-    for (int k = 0; k < 2; ++k) {
-        for (const auto& [base, r] : k ? g_snapshots : g_rts) {
-            if (!r.image) continue;
-            if (r.gx_gen) {
-                GxResourceInfo live;
-                if (!gx_resource_at(base, 1, &live) || live.gen != r.gx_gen) {
-                    ++out[k].gone;
-                    out[k].gone_bytes += r.memory.size;
-                }
+    for (const auto& [base, r] : g_rts) {
+        if (!r.image) continue;
+        OrphanImages& o = out[r.snapshot ? 1 : 0];
+        if (r.gx_gen) {
+            GxResourceInfo live;
+            if (!gx_resource_at(base, 1, &live) || live.gen != r.gx_gen) {
+                ++o.gone;
+                o.gone_bytes += r.memory.size;
             }
-            const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
-            if (gx_resource_at(base, span, nullptr)) continue;
-            if (gx_resource_overlapping(base, span, nullptr)) {
-                ++out[k].partial;
-                out[k].partial_bytes += r.memory.size;
-            } else {
-                ++out[k].n;
-                out[k].bytes += r.memory.size;
-                if (const int mw = gx_middleware_at(base, span)) {
-                    ++(mw == 1 ? out[k].yebis : out[k].scaleform);
-                    (mw == 1 ? out[k].yebis_bytes : out[k].scaleform_bytes) += r.memory.size;
-                }
+        }
+        const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
+        if (gx_resource_at(base, span, nullptr)) continue;
+        if (gx_resource_overlapping(base, span, nullptr)) {
+            ++o.partial;
+            o.partial_bytes += r.memory.size;
+        } else {
+            ++o.n;
+            o.bytes += r.memory.size;
+            if (const int mw = gx_middleware_at(base, span)) {
+                ++(mw == 1 ? o.yebis : o.scaleform);
+                (mw == 1 ? o.yebis_bytes : o.scaleform_bytes) += r.memory.size;
             }
         }
     }
@@ -19095,71 +18573,63 @@ void render_orphans_locked(OrphanImages out[2]) {
 ReuseRetired render_retire_reused_locked(std::uint64_t now_ms, std::uint64_t idle_ms, std::chrono::steady_clock::time_point deadline,
                                          bool address_rule) {
     ReuseRetired out;
-    static std::uint64_t cursor_rts = 0, cursor_snapshots = 0;  // the next base each scan looks at
-    bool stopped = false;
-    const auto sweep = [&](std::map<std::uint64_t, RtImage>& m, bool snapshots, std::uint64_t& cursor) {
-        if (stopped) return;
-        int k = 0;
-        for (auto it = m.lower_bound(cursor); it != m.end();) {
-            if ((++k & 15) == 0 && std::chrono::steady_clock::now() >= deadline) {
-                cursor = it->first;
-                stopped = true;
-                return;
-            }
-            RtImage& r = it->second;
-            if (r.dead_ms && res_identity_on()) {
-                // Its GX resource died (render_retire_generation_locked).
-                if (r.written_seq > r.dead_after) {
-                    // Drawn into since by the memory's next resource: its now.
-                    r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
-                    r.dead_ms = 0;
-                    ++g_gen_adopted;
-                    ++it;
-                    continue;
-                }
-                if (const std::uint64_t next = gx_successor_gen(r.dead_memory, r.base, rt_size_bytes(r))) {
-                    // Made over its memory without data since: that texture's.
-                    r.gx_gen = next;
-                    r.dead_ms = 0;
-                    ++g_gen_taken_next;
-                    ++it;
-                    continue;
-                }
-                if (r.dead_ms + idle_ms <= now_ms) {
-                    retire_target_locked(it, snapshots);
-                    it = m.erase(it);
-                    out.dead_n += 1;
-                    continue;
-                }
+    static std::uint64_t cursor = 0;  // the next base the scan looks at
+    int k = 0;
+    auto it = g_rts.lower_bound(cursor);
+    while (it != g_rts.end()) {
+        if ((++k & 15) == 0 && std::chrono::steady_clock::now() >= deadline) break;
+        RtImage& r = it->second;
+        if (r.dead_ms && res_identity_on()) {
+            // Its GX resource died (render_retire_generation_locked).
+            if (r.written_seq > r.dead_after) {
+                // Drawn into since by the memory's next resource: its now.
+                r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
+                r.dead_ms = 0;
+                ++g_gen_adopted;
                 ++it;
                 continue;
             }
-            const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
-            if (!address_rule || r.written_ms + idle_ms > now_ms || gx_resource_at(r.base, span, nullptr) ||
-                (!gx_resource_newer_overlapping(r.base, span, r.written_flip) &&
-                 !render_target_newer_overlapping_locked(r.base, span, r.written_flip, &r))) {
+            if (const std::uint64_t next = gx_successor_gen(r.dead_memory, r.base, rt_size_bytes(r), r.depth)) {
+                // Made over its memory without data since: that texture's.
+                r.gx_gen = next;
+                r.dead_ms = 0;
+                ++g_gen_taken_next;
                 ++it;
                 continue;
             }
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 8) {
-                host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired: a newer object holds its memory, last written %llu s ago",
-                         snapshots ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width,
-                         r.height, static_cast<int>(r.format), static_cast<unsigned long long>(r.memory.size >> 20),
-                         static_cast<unsigned long long>((now_ms - r.written_ms) / 1000));
+            if (r.dead_ms + idle_ms <= now_ms) {
+                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+                retire_target_locked(it);
+                it = rt_unlink_locked(it);
+                out.dead_n += 1;
+                continue;
             }
-            ++out.n;
-            out.bytes += r.memory.size;
-            if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
-            g_reuse_retired_at[it->first] = now_ms;
-            textures_drop_rt_regions_locked(it->first);
-            destroy_rt_image(r);
-            it = m.erase(it);
+            ++it;
+            continue;
         }
-        cursor = 0;  // the scan reached the end: the next one starts over
-    };
-    sweep(g_rts, false, cursor_rts);
-    sweep(g_snapshots, true, cursor_snapshots);
+        const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
+        if (!address_rule || r.written_ms + idle_ms > now_ms || gx_resource_at(r.base, span, nullptr) ||
+            (!gx_resource_newer_overlapping(r.base, span, r.written_flip) &&
+             !render_target_newer_overlapping_locked(r.base, span, r.written_flip, &r))) {
+            ++it;
+            continue;
+        }
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 8) {
+            host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired: a newer object holds its memory, last written %llu s ago",
+                     rt_kind(r), static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format),
+                     static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>((now_ms - r.written_ms) / 1000));
+        }
+        ++out.n;
+        out.bytes += r.memory.size;
+        if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
+        g_reuse_retired_at[it->first] = now_ms;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        textures_drop_rt_regions_locked(it->first);
+        destroy_rt_image(r);
+        it = rt_unlink_locked(it);
+    }
+    cursor = it == g_rts.end() ? 0 : it->first;  // (at the end: the next scan starts over)
     if (out.n || out.dead_n) {
         ++g_rt_gen;
         bump_view_epoch();
@@ -19210,26 +18680,28 @@ void image_reuse_sweep_locked() {
 
 std::string draw_gen_report_locked() {
     using ull = unsigned long long;
-    char buf[640];
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
                   "targets by the generation of the resource their view was made of%s: found that resource's %llu, taken from no resource "
-                  "%llu, from a dead resource %llu, from another live resource %llu; made for it %llu (the registry's guess another %llu); "
-                  "lookups with no generation: native draws whose view was not seen made %llu, YEBIS's %llu, Scaleform's %llu, packet "
-                  "draws %llu, clears whose view was not seen made %llu",
+                  "%llu, from a dead resource %llu, from one whose end was on its way %llu, from another live resource %llu; made for it %llu "
+                  "(the registry's guess another %llu); "
+                  "lookups with no generation: native draws whose view was not seen made %llu, YEBIS's %llu, Scaleform's and the wrapper's "
+                  "%llu, packet draws %llu, clears whose view was not seen made %llu; the display's own buffers, no resource's, %llu",
                   g_rt_draw_gen ? "" : " (BBHOST_RT_DRAW_GEN=0: counted only)", static_cast<ull>(g_draw_gen_same),
                   static_cast<ull>(g_draw_gen_taken[0]), static_cast<ull>(g_draw_gen_taken[1]), static_cast<ull>(g_draw_gen_taken[2]),
-                  static_cast<ull>(g_draw_gen_made), static_cast<ull>(g_draw_gen_made_other), static_cast<ull>(g_draw_gen_none[0]),
+                  static_cast<ull>(g_draw_gen_taken[3]), static_cast<ull>(g_draw_gen_made), static_cast<ull>(g_draw_gen_made_other), static_cast<ull>(g_draw_gen_none[0]),
                   static_cast<ull>(g_draw_gen_none[1]), static_cast<ull>(g_draw_gen_none[2]), static_cast<ull>(g_draw_gen_none[3]),
-                  static_cast<ull>(g_draw_gen_none[4]));
+                  static_cast<ull>(g_draw_gen_none[4]), static_cast<ull>(g_draw_gen_display));
     return buf;
 }
 
 std::string image_reuse_report_locked() {
-    char buf[768];
+    char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "targets and snapshots retired with their GX resource %llu (%llu MiB; %llu of them, %llu MiB, at once at a resolution or "
                   "render-size change, the rest once idle), kept as drawn after it died %llu (by the "
-                  "time it died %llu, later %llu), taken by a texture made over their memory without data %llu, waiting %llu, targets made "
+                  "time it died %llu, later %llu), taken by a texture made over their memory without data %llu (depth under colour or colour "
+                  "under depth, not taken, %llu), waiting %llu, targets made "
                   "again there within the idle time %llu; "
                   "images retired as their memory went to newer objects: targets and snapshots %llu (%llu MiB), shader-written textures %llu "
                   "(%llu MiB); targets made again within the idle time %llu; %llu sweeps, %llu us on average, the longest %llu us",
@@ -19237,6 +18709,7 @@ std::string image_reuse_report_locked() {
                   static_cast<unsigned long long>(g_gen_rebuild_n), static_cast<unsigned long long>(g_gen_rebuild_bytes >> 20),
                   static_cast<unsigned long long>(g_gen_kept_written + g_gen_adopted), static_cast<unsigned long long>(g_gen_kept_written),
                   static_cast<unsigned long long>(g_gen_adopted), static_cast<unsigned long long>(g_gen_taken_next),
+                  static_cast<unsigned long long>(g_gen_other_kind),
                   static_cast<unsigned long long>(dead_targets_waiting_locked()),
                   static_cast<unsigned long long>(g_gen_remade),
                   static_cast<unsigned long long>(g_reuse_targets.n), static_cast<unsigned long long>(g_reuse_targets.bytes >> 20),
@@ -19265,15 +18738,14 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok || hi <= lo) return;
     std::uint64_t n = 0, bytes = 0;
-    for (int k = 0; k < 2; ++k) {
-        std::map<std::uint64_t, RtImage>& m = k ? g_snapshots : g_rts;
-        for (auto it = m.lower_bound(lo); it != m.end() && it->first < hi;) {
-            ++n;
-            bytes += it->second.memory.size;
-            retire_target_locked(it, k == 1);
-            it = m.erase(it);
-        }
+    for (auto it = g_rts.lower_bound(lo); it != g_rts.end() && it->first < hi;) {
+        ++n;
+        bytes += it->second.memory.size;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        retire_target_locked(it);
+        it = rt_unlink_locked(it);
     }
+    if (n) ++g_rt_gen;  // (as with every other one gone: what was looked up among them is looked up again)
     // And the texture images made from that memory, the shader-written ones
     // among them (nothing new is made there until the next YEBIS starts).
     const std::uint64_t images = textures_forget_region_locked(lo, hi);
@@ -19282,7 +18754,6 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
              static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(images));
 }
 
-std::string host_gpu_fill_stats() { return render_fill_stats(); }
 std::string host_gpu_target_copy_report() {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (g.ok && copy_census::on()) copy_census::report_locked();
@@ -19335,47 +18806,8 @@ thread_local RecordedState t_part_recorded;
 // draws in order: what its state says is bound is the run's first draw's, not
 // what the last packet appended bound - the next draw records it all again.
 void run_forget_recorded_locked() { g_recorded = RecordedState{}; }
-// The images a run part's draws sample (the lazy barriers' g_hazards.sampled),
-// by part, added at the join.
-std::vector<std::uint64_t> g_run_sampled[kRunMostParts];
-void run_note_sampled(const RunDraw& r, std::uint64_t base) { g_run_sampled[r.part_index].push_back(base); }
 
 namespace {
-
-// BBHOST_ARENA_MONITOR=1: which GPU reads land in the game's command-arena
-// chunks. Storage-buffer
-// constants, index buffers and indirect arguments are read when the GPU
-// executes the draw, so a chunk freed when the CP walks its retirement could be
-// rewritten under a queued draw. Counts per kind, the first examples, and a
-// summary every 200,000 bindings.
-enum ArenaReadKind { kArenaConstants, kArenaIndex, kArenaIndirect, kArenaKinds };
-
-void note_arena_read(ArenaReadKind kind, std::uint64_t va, std::uint64_t bytes) {
-    static const bool on = hle_gnm_arena_monitor();
-    if (!on) return;
-    static std::atomic<std::uint64_t> total[kArenaKinds]{}, hits[kArenaKinds]{}, hit_bytes[kArenaKinds]{};
-    static std::atomic<std::uint64_t> checked{0};
-    static const char* const names[kArenaKinds] = {"constants", "index buffer", "indirect args"};
-    total[kind].fetch_add(1);
-    std::uint64_t chunk = 0;
-    if (hle_gx_arena_overlap(va, bytes, &chunk)) {
-        hits[kind].fetch_add(1);
-        hit_bytes[kind].fetch_add(bytes);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 24) {
-            host_log("render: arena read: %s at 0x%llx (%llu bytes) in chunk 0x%llx", names[kind], static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(chunk));
-        }
-    }
-    if (checked.fetch_add(1) % 200000 == 199999) {
-        host_log("render: arena reads: constants %llu of %llu (%llu KiB), index buffers %llu of %llu (%llu KiB), indirect %llu of %llu",
-                 static_cast<unsigned long long>(hits[kArenaConstants].load()), static_cast<unsigned long long>(total[kArenaConstants].load()),
-                 static_cast<unsigned long long>(hit_bytes[kArenaConstants].load() / 1024),
-                 static_cast<unsigned long long>(hits[kArenaIndex].load()), static_cast<unsigned long long>(total[kArenaIndex].load()),
-                 static_cast<unsigned long long>(hit_bytes[kArenaIndex].load() / 1024),
-                 static_cast<unsigned long long>(hits[kArenaIndirect].load()), static_cast<unsigned long long>(total[kArenaIndirect].load()));
-    }
-}
 
 // YEBIS's constant windows (host_gpu_draw_window): given at a draw's token,
 // before the draw, on the command processor's thread. The CPU writes each into
@@ -19658,7 +19090,7 @@ void run_digest_ring_cb(std::size_t slot, std::uint64_t at, std::uint64_t base, 
 }
 }  // namespace
 
-// Stage 4b.1b (BBHOST_GXVK_LISTS=splice): the constant-buffer copies of
+// Stage 4b.1b (the pool's commits, host/gxvk_lists.h): the constant-buffer copies of
 // list-mode draws (lists_commit), apart from the command processor's ones,
 // whose segments are stamped with the recording that copies into them - which
 // a commit ahead of its splice does not know. The last kBytes of the
@@ -19667,12 +19099,14 @@ void run_digest_ring_cb(std::size_t slot, std::uint64_t at, std::uint64_t base, 
 // are in video memory where the ring is - in a buffer of their own they were in
 // host memory on a card whose window of video memory the CPU writes the rings
 // fill, and the GPU read them across the bus - and a whole-ring binding is the
-// ring's own. 1 MiB segments: a pool thread takes a segment whole and copies into
-// it; a segment is taken again only once every commit made in it is too old to
-// splice (kListMaxAge flips) and every recording one was spliced into has
-// completed. The splice stamps the segments a commit used and refuses one taken
-// again.
+// ring's own. 1 MiB segments: a pool thread takes one whole and copies into it
+// until it takes the next; one its thread left is taken again only once every
+// commit made in it is too old to splice (kListMaxAge flips) and every recording
+// one was spliced into has completed (host/list_segments.h). The splice stamps
+// the segments a commit used, then refuses one taken again. (The pool's threads
+// run until bbhost ends: none leaves a segment behind.)
 constexpr std::uint64_t kListMaxAge = 4;  // flips a commit may wait for its splice
+static_assert(kListMaxAge <= import_linger::kCommitAge);  // an import a commit names is freed after its last splice
 // S5 (BBHOST_GXVK_LISTS_VERTEX): the pool's copies of the vertex records its
 // draws read from GX's upload heap go into the same arena, twice the size then
 // (32 MiB, the ring's last half), the ring made with vertex and index usage -
@@ -19688,14 +19122,8 @@ struct ListCbArena {
     VkDeviceSize base = 0;      // where the arena begins in it
     std::atomic<bool> made{false};
     bool vtx_ok = false;  // S5: the vertex copies made here (set before `made`)
-    std::mutex mu;                                        // the pool threads' segment takes
-    // Its last commit's flip: stored by the thread that copies into it (once a flip, no lock), read under mu by a
-    // take looking for a segment old enough to take again.
-    std::atomic<std::uint64_t> last_flip[kSegments] = {};
-    std::atomic<std::uint64_t> max_serial[kSegments] = {};  // the newest recording a commit of it was spliced into
-    std::atomic<std::uint64_t> lap[kSegments] = {};         // its takes so far
-    std::uint32_t next = 0;                               // where the next take looks first (under mu)
-    std::atomic<std::uint64_t> takes{0}, full{0}, shared{0};
+    list_segments::Arena<kSegments> segs;   // whose each is, and when one may be taken again
+    std::atomic<std::uint64_t> shared{0};   // copies bound again by a later draw of the frame
     std::atomic<std::uint64_t> changed{0};  // copies of the same address and flip not shared: the guest's bytes had changed
     std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0}, vtx_shared{0};  // S5's (shared: records another's copy held)
     std::atomic<std::uint64_t> idx_copies{0}, idx_bytes{0};  // vertex data as recorded: index ranges of GX's upload heap
@@ -19707,24 +19135,13 @@ ListCbArena g_list_arena;
 VkBuffer list_arena_buffer() {
     return g_list_arena.made.load(std::memory_order_acquire) && g_list_arena.ring ? g_list_arena.ring->buffer : VK_NULL_HANDLE;
 }
-using ListCbCursor = list_segments::Cursor<VkDeviceSize>;  // a pool thread's segment (host/list_segments.h)
-thread_local ListCbCursor t_list_cb;
-// Segment `seg` used at `flip` by this thread: its last flip stored when it moved (a take sees a segment in use as
-// recent, and leaves it).
-inline void list_cb_used(std::uint32_t seg, std::uint64_t flip) {
-    std::atomic<std::uint64_t>& f = g_list_arena.last_flip[seg];
-    if (f.load(std::memory_order_relaxed) != flip) f.store(flip, std::memory_order_relaxed);
-}
+thread_local list_segments::Cursor t_list_cb;  // this pool thread's segment, and where its next copy goes
 // A copy an earlier commit of this thread made in segment `seg` (lap `lap`)
 // bound again: the segment kept from being taken again meanwhile and noted for
-// the splice. False when it was taken again since. (No lock: the copy is of
-// this flip's call, so its segment was used within the flip and no take finds
-// it old.)
+// the splice. False when it was taken again since: the thread may have left it.
 // `end`: where the copy ends in the arena (staged rings: the splice takes the segment across that far).
 bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, std::uint64_t end, ListNotes& notes) {
-    ListCbArena& a = g_list_arena;
-    if (a.lap[seg].load(std::memory_order_acquire) != lap) return false;
-    list_cb_used(seg, hle_video_flip_count());
+    if (!g_list_arena.segs.keep(seg, lap, hle_video_flip_count())) return false;
     notes.note_seg(seg, lap, end - static_cast<std::uint64_t>(seg) * ListCbArena::kSegment);
     return true;
 }
@@ -19735,17 +19152,11 @@ bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, std::uint64_t end, ListN
 bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
     ListCbArena& a = g_list_arena;
     if (!a.made.load(std::memory_order_acquire) || bytes > ListCbArena::kSegment) return false;
-    ListCbCursor& c = t_list_cb;
-    // Its own segment, or a new one: none yet, too little room left, or taken by another meanwhile (this thread left it
-    // unused long enough to look old, as a rest leaves every segment); a thread's first copy of a flip claims its
-    // segment for the flip under the takes' lock (host/list_segments.h).
-    const VkDeviceSize off = list_segments::cb_take(
-        a, a.nsegs, ListCbArena::kSegment, c, (c.next + 255) & ~VkDeviceSize{255}, bytes, hle_video_flip_count(), kListMaxAge,
-        [] { return g_completed_submits_seen.load(std::memory_order_acquire); }, [] {});
-    if (off == list_segments::kNoRoom) {
-        a.full.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
+    list_segments::Cursor& c = t_list_cb;
+    // In its own segment, or a new one: none yet, or too little room left.
+    const std::uint64_t off = a.segs.take(c, a.nsegs, ListCbArena::kSegment, (c.next + 255) & ~std::uint64_t{255}, bytes,
+                                          hle_video_flip_count(), kListMaxAge, g_completed_submits_seen.load(std::memory_order_acquire));
+    if (off == list_segments::kNoRoom) return false;
     at = static_cast<VkDeviceSize>(c.seg) * ListCbArena::kSegment + off;
     notes.note_seg(c.seg, c.lap, off + bytes);
     notes.arena_bytes += bytes;
@@ -19910,8 +19321,7 @@ std::atomic<std::uint64_t> g_pool_mirror_stops[kOwners] = {};  // the pool's 'mi
 // and untripped: no GPU write, copy version or twin over it, its memory mapped).
 bool recorded_in_heap(std::uint64_t va, std::uint64_t bytes) {
     std::uint64_t lo = 0, hi = 0;
-    return gxvk::heap_snap_mode() != gxvk::HeapSnap::kOff && gxvk::upload_heap(&lo, &hi) && va >= lo && va < hi && bytes <= hi - va &&
-           !gxvk::heap_snap_tripped();
+    return gxvk::upload_heap(&lo, &hi) && va >= lo && va < hi && bytes <= hi - va && !gxvk::heap_snap_tripped();
 }
 // A GX draw's vertex slot `slot` whose record starts at `va`: vtx_recorded::Class, -1 when it is not GX's changing data.
 int recorded_class(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va) {
@@ -19940,95 +19350,6 @@ int vertex_owner(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va, i
     return kOwnStatic;
 }
 
-// BBHOST_VERTEX_RECORDED=compare: each record or index range the switch would copy, its bytes as the switch would have
-// copied them (guest memory, with the copy-backs the switch makes laid over it: their model, gpu.cpp) against the bytes
-// the old path gives the draw - at once where those are on the CPU (a copy version's, a snapshot's, guest memory with
-// no GPU write over it still to land), else once the draw's submission has run, from guest memory then, unless a
-// copy-back or a Map of the buffer came after the draw.
-enum RecCmp : int { kRcSame, kRcDiffer, kRcSameLater, kRcDifferLater, kRcLong, kRcNoModel, kRcNotServed, kRcAfter, kRcGpuWrite, kRcOutcomes };
-const char* const kRecCmpName[kRcOutcomes] = {"the same",
-                                              "DIFFERING",
-                                              "the same once their submission ran",
-                                              "DIFFERING once their submission ran",
-                                              "not compared: over 1 MiB",
-                                              "not compared: a copy-back the old path left to the GPU still to land",
-                                              "not compared: the old path's bytes are not guest memory's (a window)",
-                                              "not compared: a copy-back or a Map of the buffer after the draw",
-                                              "not compared: a GPU write over it still to land (the switch reads it in place)"};
-std::atomic<std::uint64_t> g_rcmp[2][vtx_recorded::kClasses][kRcOutcomes] = {};
-int g_rcmp_logged = 0;  // under g.mu
-struct RecCmpLater {
-    std::uint64_t va, bytes, hash, serial, seq;
-    int cls;
-    bool index;
-    std::vector<std::uint8_t> mine;  // the copy the switch would make, as the draw recorded it
-};
-std::vector<RecCmpLater> g_rcmp_later;  // under g.mu
-std::uint64_t g_rcmp_seq = 0;           // under g.mu: copy-backs and Maps of a buffer's own memory, in stream order
-struct RecCmpEvent {
-    std::uint64_t lo, hi, seq;
-};
-std::vector<RecCmpEvent> g_rcmp_events;  // under g.mu: those of them a later compare may meet
-void recorded_compare_log_locked(const char* what, int cls, bool index, std::uint64_t va, std::uint64_t bytes, const std::uint8_t* a,
-                                 const std::uint8_t* b, int served) {
-    if (g_rcmp_logged++ >= 12) return;
-    std::uint64_t at = 0, differ = 0;
-    while (a && b && at < bytes && a[at] == b[at]) ++at;
-    for (std::uint64_t k = at; a && b && k < bytes; ++k) differ += a[k] != b[k];
-    // What stood over the range then: the copy-backs' model, a copy version, GPU writes still to land, the mirrors' page class.
-    std::vector<std::uint8_t> probe(bytes, 0);
-    bool unmodelled = false;
-    const bool modelled = cls == vtx_recorded::kClassDynamic && copyback_model_locked(va, bytes, probe.data(), &unmodelled);
-    // A copy version holding the whole range: whether this side's bytes are that version's (the old path's own copy of the
-    // copy-back) - then the old path bound something other than its version.
-    const auto* version = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
-    const int same_as_version = !version || !a ? -1 : std::memcmp(a, version, bytes) == 0 ? 1 : 0;
-    host_log("vertex data as recorded: compare: %s %s %s at 0x%llx, %llu bytes (the old path's: %s), first differing byte +%llu, %llu differ; "
-             "the model covers it %d (a copy-back left to the GPU over it %d), a copy version over it %d, GPU writes over it need %llu "
-             "(%llu run), the mirrors' page class %d, this side's bytes those of a copy version holding the whole range %d%s%s",
-             what, cls == vtx_recorded::kClassHeap ? "an upload-heap" : "a dynamic buffer's", index ? "index range" : "vertex record",
-             static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), vertex_served_name(served),
-             static_cast<unsigned long long>(at), static_cast<unsigned long long>(differ), modelled ? 1 : 0, unmodelled ? 1 : 0,
-             copy_versions_overlap_locked(va, va + bytes) ? 1 : 0, static_cast<unsigned long long>(gpu_writes_need_locked(va, bytes)),
-             static_cast<unsigned long long>(g.completed_submits), shadow_place_class_locked(va, bytes), same_as_version,
-             t_draw_pipeline ? "; pipeline " : "",
-             t_draw_pipeline ? t_draw_pipeline : "");
-}
-// The compares whose submission has run, against guest memory now.
-void recorded_compare_retire_locked() {
-    if (g_rcmp_later.empty()) return;
-    std::size_t keep = 0;
-    static std::vector<std::uint8_t> now;
-    for (RecCmpLater& e : g_rcmp_later) {
-        if (e.serial >= g.completed_submits) {
-            if (&g_rcmp_later[keep] != &e) g_rcmp_later[keep] = std::move(e);
-            ++keep;
-            continue;
-        }
-        bool after = false;
-        for (const RecCmpEvent& v : g_rcmp_events) after |= v.seq > e.seq && v.lo < e.va + e.bytes && e.va < v.hi;
-        if (after) {
-            bump(g_rcmp[e.index][e.cls][kRcAfter]);
-            continue;
-        }
-        // Memory as it stands, taken once and compared from the copy (a writer racing the compare changes neither).
-        now.resize(e.bytes);
-        std::memcpy(now.data(), recorded_source(e.va, e.bytes), e.bytes);
-        const bool same = e.mine.size() == e.bytes ? std::memcmp(now.data(), e.mine.data(), e.bytes) == 0 : fnv1a(now.data(), e.bytes) == e.hash;
-        bump(g_rcmp[e.index][e.cls][same ? kRcSameLater : kRcDifferLater]);
-        if (!same)
-            recorded_compare_log_locked("once its submission ran (the switch's copy at the draw against memory then):", e.cls, e.index, e.va,
-                                        e.bytes, e.mine.size() == e.bytes ? e.mine.data() : nullptr, now.data(), kServedInPlace);
-    }
-    g_rcmp_later.resize(keep);
-    // The events no compare still waiting can meet: older than every one of them.
-    std::uint64_t oldest = g_rcmp_seq;
-    for (const RecCmpLater& e : g_rcmp_later) oldest = std::min(oldest, e.seq);
-    g_rcmp_events.erase(std::remove_if(g_rcmp_events.begin(), g_rcmp_events.end(), [&](const RecCmpEvent& v) { return v.seq <= oldest; }),
-                        g_rcmp_events.end());
-}
-// [va, va + bytes) of class `cls`, which the old path served as `served` at `old` (its location's bytes on the CPU where
-// they are: a snapshot's, a copy version's).
 // A middleware's vertex record copied as known memory (host/mw_native.h): the library's promise - its bytes final at
 // the draw's call, kept until the draw has run - checked where a run asks. BBHOST_VB_RACE: the range hashed again just
 // before its submission's labels land (a change: the library wrote over bytes a queued draw's copy was taken from);
@@ -20037,129 +19358,6 @@ void mw_known_watch_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t 
     if (vb_race_on() && t_vb_race_n < 8) t_vb_race_ranges[t_vb_race_n++] = {va, bytes, false, kLocKnown, holder};
     if (access_watch_known_on()) watch_window_open_locked(va, bytes, 0);
 }
-
-// BBHOST_SF_KNOWN_VERTEX=2, BBHOST_WRAPPER_KNOWN=2 (compare): a Scaleform vertex record or the wrapper's own draw's the
-// old way binds - its mirror, a snapshot, in place -
-// against the copy =1 makes: the bytes the draw reads [va, va + bytes) as they stand at its call, checked against what
-// the old way binds them from (a snapshot's copy in its ring; otherwise guest memory, which the mirror copies), and
-// the range against the draw's highest vertex read again from all its indices (the copy holds no vertex past it).
-enum McKind : int { kMcSnapSame, kMcSnapDiffer, kMcGuestSame, kMcGuestDiffer, kMcWithin, kMcPast, kMcLong, kMcKinds };
-std::atomic<std::uint64_t> g_mcmp[kMcKinds] = {};
-void mw_known_compare_locked(std::uint64_t va, std::uint64_t bytes, std::uint32_t stride, int served, const Located& old) {
-    if (!bytes) return;
-    if (bytes > (1u << 20)) {
-        bump(g_mcmp[kMcLong]);
-        return;
-    }
-    static std::vector<std::uint8_t> mine;
-    mine.resize(bytes);
-    std::memcpy(mine.data(), recorded_source(va, bytes), bytes);
-    const bool snap = served == kServedSnapshot && old.buffer == shadow_snap_buffer() && shadow_snap_map();
-    const std::uint8_t* old_bytes = snap ? shadow_snap_map() + old.offset : recorded_source(va, bytes);
-    const bool same = std::memcmp(mine.data(), old_bytes, bytes) == 0;
-    bump(g_mcmp[snap ? (same ? kMcSnapSame : kMcSnapDiffer) : (same ? kMcGuestSame : kMcGuestDiffer)]);
-    if (!same) {
-        static int said = 0;
-        if (said++ < 8) {
-            std::uint64_t k = 0;
-            while (k < bytes && mine[k] == old_bytes[k]) ++k;
-            host_log("render: known vertex compare: a %llu-byte record at 0x%llx DIFFERS from the old way's bytes (%s) at +%llu",
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(va), vertex_served_name(served),
-                     static_cast<unsigned long long>(k));
-        }
-    }
-    // The draw's highest vertex again, from every index, not the draw's worked-out answer.
-    const DrawVertexSpan& v = t_vertex_span;
-    std::int64_t last = 0;
-    if (v.known && v.count && stride && draw_last_vertex(last)) {
-        std::int64_t again = v.base + v.count - 1;
-        if (v.index_va) {
-            std::uint32_t hi = 0;
-            const std::uint64_t ib = static_cast<std::uint64_t>(v.count) * (v.index_type ? 4u : 2u);
-            const std::uint8_t* ix = recorded_source(v.index_va, ib);
-            for (std::uint32_t i = 0; i < v.count; ++i) {
-                std::uint32_t x = 0;
-                if (v.index_type) std::memcpy(&x, ix + 4ull * i, 4);
-                else x = static_cast<std::uint32_t>(ix[2ull * i]) | static_cast<std::uint32_t>(ix[2ull * i + 1]) << 8;
-                hi = std::max(hi, x);
-            }
-            again = v.base + hi;
-        }
-        bump(g_mcmp[again <= last ? kMcWithin : kMcPast]);
-        if (again > last) {
-            static int said_past = 0;
-            if (said_past++ < 8)
-                host_log("render: known vertex compare: the draw's indices reach vertex %lld, past the %lld its copy holds (record 0x%llx)",
-                         static_cast<long long>(again), static_cast<long long>(last), static_cast<unsigned long long>(va));
-        }
-    }
-}
-std::string mw_known_compare_text() {
-    std::uint64_t any = 0;
-    for (const auto& c : g_mcmp) any += c.load();
-    if (!any) return {};
-    using ull = unsigned long long;
-    char b[512];
-    std::snprintf(b, sizeof(b),
-                  "known memory's vertex records against the copies the default makes (BBHOST_SF_KNOWN_VERTEX=2: Scaleform's, "
-                  "BBHOST_WRAPPER_KNOWN=2: the wrapper's own): against a snapshot's copy the same %llu, DIFFERING %llu; against guest "
-                  "memory (the mirror's source) the same %llu, DIFFERING %llu; the draw's highest vertex read again from every index: "
-                  "within the copy %llu, PAST it %llu; over 1 MiB, not compared %llu",
-                  static_cast<ull>(g_mcmp[kMcSnapSame].load()), static_cast<ull>(g_mcmp[kMcSnapDiffer].load()),
-                  static_cast<ull>(g_mcmp[kMcGuestSame].load()), static_cast<ull>(g_mcmp[kMcGuestDiffer].load()),
-                  static_cast<ull>(g_mcmp[kMcWithin].load()), static_cast<ull>(g_mcmp[kMcPast].load()), static_cast<ull>(g_mcmp[kMcLong].load()));
-    return b;
-}
-
-void recorded_compare_locked(int cls, bool index, std::uint64_t va, std::uint64_t bytes, int served, const Located& old) {
-    recorded_compare_retire_locked();
-    if (!bytes) return;
-    if (bytes > (1u << 20)) {
-        bump(g_rcmp[index][cls][kRcLong]);
-        return;
-    }
-    static std::vector<std::uint8_t> mine, theirs;
-    mine.resize(bytes);
-    std::memcpy(mine.data(), recorded_source(va, bytes), bytes);
-    if (cls == vtx_recorded::kClassDynamic) {
-        bool unmodelled = false;
-        copyback_model_locked(va, bytes, mine.data(), &unmodelled);
-        if (unmodelled) {
-            bump(g_rcmp[index][cls][kRcNoModel]);
-            return;
-        }
-    }
-    const std::uint8_t* old_bytes = nullptr;
-    if (served == kServedSnapshot && old.buffer == shadow_snap_buffer() && shadow_snap_map()) {
-        old_bytes = shadow_snap_map() + old.offset;
-    } else if (served == kServedVersion) {
-        old_bytes = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
-    } else if (served == kServedWindow || served == kServedHandle) {
-        bump(g_rcmp[index][cls][kRcNotServed]);
-        return;
-    }
-    if (!old_bytes) {
-        // A GPU write over the bytes still to land: the switch leaves such a dynamic buffer's record to the old path (it is
-        // read in place, after the write) - not a copy it would make.
-        if (cls == vtx_recorded::kClassDynamic && gpu_writes_exact_pending_locked(va, bytes)) {
-            bump(g_rcmp[index][cls][kRcGpuWrite]);
-            return;
-        }
-        if (gpu_writes_pending_locked(va, bytes)) {  // what the GPU reads lands first: compared once it has
-            g_rcmp_later.push_back({va, bytes, fnv1a(mine.data(), bytes), g.flushes, g_rcmp_seq, cls, index,
-                                    std::vector<std::uint8_t>(mine.begin(), mine.begin() + static_cast<std::ptrdiff_t>(bytes))});
-            return;
-        }
-        theirs.resize(bytes);
-        std::memcpy(theirs.data(), recorded_source(va, bytes), bytes);
-        old_bytes = theirs.data();
-    }
-    const bool same = std::memcmp(mine.data(), old_bytes, bytes) == 0;
-    bump(g_rcmp[index][cls][same ? kRcSame : kRcDiffer]);
-    if (!same) recorded_compare_log_locked("as recorded:", cls, index, va, bytes, mine.data(), old_bytes, served);
-}
-
-
 
 // BBHOST_GXVK_LISTS_TIMES: a list-mode draw's constant buffer that stopped it for its lookups ('a constant
 // buffer's lookups'), by why it took no home: no GX records, no binding plan, a pointer pair, a binding that is no
@@ -20354,14 +19552,17 @@ void report() {
 // draw to the stage's translation (the draw path's lean choice).
 // A uniform candidate left without its uniform form (the lean variant then gives way to the translation): why, for the
 // first ones - the first byte's place on the step, the binding's buffer (where it lies: guest memory imported, the
-// sink, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
+// zeros of one that is not bound, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
 __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateResult& meta, std::uint32_t i, const VkDescriptorBufferInfo& in,
                                                            std::uint32_t bias_dw, VkDeviceSize first, VkDeviceSize bytes, VkDeviceSize end) {
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) >= 12) return;
     std::uint64_t va = 0;
-    const bool imported = imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
-    const char* where = in.buffer == g.sink.buffer ? "the sink" : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
+    // (The imports are the submitting thread's to look up: one of the pool's draws says so.)
+    const bool ahead = list_draw();
+    const bool imported = !ahead && imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
+    const char* where = null_buffer(in.buffer) ? "not bound (zeros)" : ahead ? "not looked up (a draw made ahead)"
+                        : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
     char range[24] = "whole", at[24] = "";
     if (in.range != VK_WHOLE_SIZE) std::snprintf(range, sizeof(range), "%llu", static_cast<unsigned long long>(in.range));
     if (imported) std::snprintf(at, sizeof(at), " 0x%llx", static_cast<unsigned long long>(va));
@@ -20393,8 +19594,9 @@ __attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& me
                  meta.buffers[i].max_dw, range_dw);
     if (named.size() >= 32) all.store(true, std::memory_order_relaxed);
 }
+// `padded`: the buffers bound where zeros follow the V#'s range as far as the stage reads.
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
-                           std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
+                           std::uint32_t uniform, std::uint32_t padded, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
     for (std::uint32_t m = uniform & params.cb_valid & ((1u << n) - 1u); m; m &= m - 1) {
         const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(m));
@@ -20407,8 +19609,9 @@ void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StagePar
             note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
             continue;
         }
-        // Read with no range check in the shader: only where the V# holds every dword the stage reads.
-        if (params.cb_stride[i] < meta.buffers[i].max_dw && !gcn::cb_uniform_range_check()) {
+        // Read with no range check in the shader: only where the V# holds every dword the stage reads, or zeros follow what it
+        // holds. One that is not bound holds none and reads 0 everywhere, as the zeros bound for it do.
+        if (params.cb_stride[i] < meta.buffers[i].max_dw && in.buffer != g.zeros.buffer && !((padded >> i) & 1) && !gcn::cb_uniform_range_check()) {
             note_uniform_short(meta, i, params.cb_stride[i]);
             continue;
         }
@@ -20420,20 +19623,28 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
                            std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr, std::uint32_t uniform = 0,
                            VkDescriptorBufferInfo* uniform_infos = nullptr, std::uint32_t* uniform_ok = nullptr,
-                           std::uint64_t* uniform_bases = nullptr) {
+                           std::uint64_t* uniform_bases = nullptr, draw_runs::Source* sources = nullptr) {
     const std::size_t infos_first = infos.size();
+    // `sources` (draw_runs::kMostBuffers of them): where the CPU has the bytes each buffer is bound with, for a draw that may
+    // leave out what of its mesh is off the screen. A buffer nothing is said of is one whose bytes it cannot have.
+    const auto source = [&](std::size_t i, draw_runs::Source::Kind kind, VkDeviceSize bytes, std::uint32_t home, std::uint64_t base) {
+        if (sources && i < draw_runs::kMostBuffers) sources[i] = {kind, static_cast<std::uint32_t>(std::min<VkDeviceSize>(bytes, ~0u)), home, base};
+    };
+    std::uint32_t padded = 0;  // the uniform candidates copied with zeros after a V# shorter than what the stage reads
     struct UniformForms {  // (filled once the loop is done - also past a `continue`)
         const gcn::TranslateResult& meta;
         const gcn::StageParams& params;
         std::vector<VkDescriptorBufferInfo>& infos;
         std::size_t first;
         std::uint32_t uniform;
+        const std::uint32_t& padded;
         VkDescriptorBufferInfo* out;
         std::uint32_t* ok;
         ~UniformForms() {
-            if (uniform && out && ok && infos.size() == first + meta.buffers.size()) resolve_uniform_forms(meta, params, infos.data() + first, uniform, out, ok);
+            if (uniform && out && ok && infos.size() == first + meta.buffers.size())
+                resolve_uniform_forms(meta, params, infos.data() + first, uniform, padded, out, ok);
         }
-    } uniform_forms{meta, params, infos, infos_first, uniform, uniform_infos, uniform_ok};
+    } uniform_forms{meta, params, infos, infos_first, uniform, padded, uniform_infos, uniform_ok};
     if (uniform_ok) *uniform_ok = 0;
     // Why V#s end up on the page-table path, logged every 200,000 resolves.
     enum { kBound, kNoBase, kUnaligned, kUnmapped, kTooLong, kOutcomes };
@@ -20462,6 +19673,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
     for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
         const gcn::BufferBinding& b = meta.buffers[i];
         VkDescriptorBufferInfo info{g.dummy_ssbo, 0, VK_WHOLE_SIZE};
+        source(i, draw_runs::Source::kUnknown, 0, 0, 0);
         if (b.unread) {  // nothing is reached through it (gs_es_unread_ring): the stand-in, which the layout asks for
             infos.push_back(info);
             params.cb_valid |= 1u << i;
@@ -20475,6 +19687,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
                                         : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx,
                                                            b.indexed || b.ranged || uniform_one || cb_census::on() ? 4 : 2, words);
+        if (!resolved && run_part_stopped()) return;  // (its table read in order: read_guest_for_draw)
         // The V#'s range in dwords: whether a uniform buffer may be bound there, and what the storage lean variant's lift
         // checks each dword against (gcn::cb_uniform_mask, TranslateOptions::cb_ranged_dwords).
         if (uniform_one) params.cb_stride[i] = resolved ? static_cast<std::uint32_t>(std::min<std::uint64_t>(gcn::vsharp_range_dwords(words[1], words[2]), 0xffffffffu)) : 0;
@@ -20519,10 +19732,17 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const std::uint64_t base = resolved ? static_cast<std::uint64_t>(words[0]) | (hi << 32) : 0;
         if (bases) bases[i] = base;
         if (uniform_one && uniform_bases) uniform_bases[i] = base;
+        // A buffer of fewer bytes than the stage reads (16 of 20: the pixel stages bb10e440 and 1c3953c6 were compiled with a
+        // longer block than the game binds). What lies past its V#'s range reads 0 on the console. A storage buffer's lift
+        // checks the range; a uniform buffer's does not, so such a buffer is copied - its own copy, shared with no other
+        // binding - with zeros after its bytes. (None is bound from a home or where a GPU write is still to land over a whole
+        // tour of the game: one that is keeps its storage binding.)
+        const VkDeviceSize real = uniform_one ? std::min<VkDeviceSize>(bytes, VkDeviceSize{params.cb_stride[i]} * 4) : bytes;
+        const bool cut_short = real < bytes;
         // The run batching: the copy an earlier draw of this run took of the buffer (CbRunEntry). Its compare mode
         // resolves the binding as before and checks it against that copy (`run_at`).
         std::uint64_t run_at = ~0ull;
-        if (run_share && !b.pointer && !b.written && base && !(base & 3) && shape && bytes && bytes <= (1u << 20) &&
+        if (run_share && !b.pointer && !b.written && base && !(base & 3) && shape && bytes && bytes <= (1u << 20) && !cut_short &&
             (exact || g.ssbo_max_range >= kCbRingBytes) && !t_snapshot_cbs && t_draw_windows.empty() && !glitch_watching_draw()) {
             const CbRunEntry& e = cb_run_for(base);
             const SnapMemo& m = snap_memo_for(base);
@@ -20626,7 +19846,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 }
                 return false;
             }();
-            if (bound) continue;
+            if (bound) {
+                source(i, draw_runs::Source::kHome, bytes, home_handle, base);  // (with the copy still pending in it, if there is one)
+                continue;
+            }
         }
         int outcome = !base ? kNoBase : (base & 3) || !shape ? kUnaligned : kUnmapped;
         // Past the longest binding the range takes the page table: no one buffer need hold it.
@@ -20644,27 +19867,18 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         bool in_heap = false;
         if (outcome == kUnmapped && arena_here() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
             in_heap = heap_located_locked(base, bytes, loc);  // (one it does not bind is counted there)
-        // The rest of GX's upload heap (stage 1d.1, BBHOST_GXVK_HEAP_SNAP=1): a
-        // renamed copy is snapshotted below with the lookups' answers known - no
-        // copy version (the heap is a copy-back's source, never its
-        // destination), no twin, no GPU write still to land, mapped - which
-        // host/gxvk_heapsnap.cpp watches at the writers instead. `known`: those
-        // answers taken; `check` (=compare): the lookups asked, and checked
-        // against them.
+        // The rest of GX's upload heap (stage 1d.1): a renamed copy is
+        // snapshotted below with the lookups' answers known - no copy version
+        // (the heap is a copy-back's source, never its destination), no twin,
+        // no GPU write still to land, mapped - which host/gxvk_heapsnap.cpp
+        // watches at the writers instead. `known`: those answers taken.
         static const bool snapshots_on = [] {
             const char* e = std::getenv("BBHOST_CB_SNAPSHOT");
             return !(e && e[0] == '0');
         }();
-        static const bool heap_snap = gxvk::heap_snap_wanted();
-        bool known = false, check = false;
-        std::uint64_t copy_from = base;  // where a snapshot's bytes are read: the binding's, or a heap version's source (1d.2a)
-        bool from_heap = false;          // (that source: the snapshot below takes it, ahead of any window)
-        if (!in_heap && outcome == kUnmapped && heap_snap &&
-            gxvk::heap_snap_binding(base, bytes, b.written, !t_draw_windows.empty(), snapshots_on, cb_proof::g_on || glitch_watching_draw(),
-                                    g_cb_ring_made)) {
-            known = gxvk::heap_snap_mode() == gxvk::HeapSnap::kOn;
-            check = !known;
-        }
+        bool known = !in_heap && outcome == kUnmapped &&
+                     gxvk::heap_snap_binding(base, bytes, b.written, !t_draw_windows.empty(), snapshots_on,
+                                             cb_proof::g_on || glitch_watching_draw(), g_cb_ring_made);
         // A table in GX's ring (gx_ring_place) - read through a pointer pair
         // when the pipeline's lean variant is not built yet and the draw builds
         // all of its user data's tables - holds bytes this draw's own build
@@ -20705,35 +19919,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             if (copy_version_lookup_locked(base, bytes, &loc) != kCopyVersionNone) copy_versions_put_in_place_locked(kCvWalks);
             loc = Located{};
         } else if (!in_heap && outcome == kUnmapped && !known) {
-            std::uint64_t heap_src = 0;
-            version = copy_version_lookup_locked(base, bytes, &loc, &heap_src);
-            if (check && version != kCopyVersionNone) gxvk::heap_snap_disagree(gxvk::kHeapDiffCopyVersion, base, bytes);
+            version = copy_version_lookup_locked(base, bytes, &loc);
             if (version != kCopyVersionNone) gxvk_lists::note_order(gxvk_lists::kOrderCbVersion);
-            // A home whose copy-back is pending as its source in GX's upload heap
-            // (stage 1d.2a, BBHOST_GXVK_HEAP_COPY=1): the version is that range, so
-            // the draw takes the source's bytes through the heap's snapshot (1d.1,
-            // with its answers for the source) - a copy in the ring, so no shader
-            // reads a renamed constant buffer in place - ahead of a YEBIS window,
-            // as the version is. One over the snapshots' 1 MiB puts the copy-backs
-            // in place first and binds the home as any other. (=compare counts
-            // what 1 would do, and binds today's version.)
-            if (version == kCopyVersionInside && heap_src) {
-                [&]() __attribute__((noinline)) {  // (out of line: off by default)
-                    const bool snap = bytes <= (1u << 20);
-                    gxvk::heap_copy_bound(snap);
-                    if (gxvk::heap_copy_mode() == gxvk::HeapCopy::kOn) {
-                        if (snap) {
-                            copy_from = heap_src;
-                            from_heap = known = true;
-                            check = false;
-                        } else {
-                            copy_versions_put_in_place_locked(kCvHeapWide);
-                        }
-                        version = kCopyVersionNone;
-                        loc = Located{};
-                    }
-                }();
-            }
         }
         if (version == kCopyVersionStraddles) {
             if (run_part_stop(kRunStopOrder)) return;
@@ -20756,11 +19943,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
             return pending_known == 1;
         };
-        if (check) {  // =compare: today's lookups, against the heap's answers
-            if (gpu_pending()) gxvk::heap_snap_disagree(gxvk::kHeapDiffGpuWrite, base, bytes);
-            if (!hle_kernel_va_mapped(base, bytes)) gxvk::heap_snap_disagree(gxvk::kHeapDiffUnmapped, base, bytes);
-            if (twin_covers_locked(base, bytes)) gxvk::heap_snap_disagree(gxvk::kHeapDiffTwin, base, bytes);
-        }
         // BBHOST_GXVK_HOMES=compare: the bytes today's path binds - a copy version's, else guest memory's when nothing is
         // still to land on it - against what the home would hold here.
         if (home_handle && !gxvk_homes::bind_on() && gxvk_homes::made_on() && outcome == kUnmapped && !b.written && !in_window) {
@@ -20772,7 +19954,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         }
         bool copy_only = false;
         if (!in_heap && outcome == kUnmapped && version == kCopyVersionNone &&
-            (b.written || from_heap || t_draw_windows.empty() || !(in_window = draw_window_locked(base, bytes, loc)))) {
+            (b.written || t_draw_windows.empty() || !(in_window = draw_window_locked(base, bytes, loc)))) {
             // (A twin is asked about before a GPU write still to land on it: a twin is bound where it is, in stream
             // order, whatever is still to land - stage 4b.3a(i)'s homes read no answer of the order.)
             copy_only = snapshots_on && !b.written && bytes && bytes <= (1u << 20) &&
@@ -20788,15 +19970,16 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
         }
         if (g_import_audit && base) audit_range(base, bytes, loc.buffer && loc.avail >= bytes ? kUseBound : kUsePageTable);
-        if (resolved && !base && bytes <= g.sink.size) {  // a null V#'s stride does not matter: every read lands in the sink page
+        if (resolved && !base && bytes <= g.zeros.size) {  // a null V#'s stride does not matter: every read is of a zero
             // A null table (no slots bound) or a null V# (an unbound constant
             // buffer, which vertex shaders without an inlined fetch shader now
-            // bind) reads the sink page through the page table, so reading the
-            // sink buffer is the same.
-            put_place(info, g.sink.buffer, 0, bytes);
+            // bind) has no records: a read gives 0, a store is lost - in the page
+            // table's sink, where a walk would have taken it.
+            put_place(info, b.written ? g.sink.buffer : g.zeros.buffer, 0, bytes);
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
+            if (!b.written) source(i, draw_runs::Source::kZero, bytes, 0, 0);
         } else if (loc.buffer || copy_only) {
             // (copy_only: no import - the snapshot below copies the guest bytes;
             // the base's place in an alignment step is the binding's would-be bias.)
@@ -20909,8 +20092,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // integrated GPU - is copied into the ring as a realigned one is (the bytes as the draw records them, bound at
             // bias 0 on the ring's 256-byte step), where a copy may be taken: not a YEBIS window, no GPU write pending, not
             // a GPU-written version. The rest - memory a GPU write is still to land on, a window, a version - keep their
-            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant).
-            if (!realign && uniform_one && g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0 && !in_window &&
+            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant). So with one
+            // that is cut short.
+            if (!realign && uniform_one && (cut_short || (g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0)) && !in_window &&
                 version == kCopyVersionNone && (in_heap || !gpu_pending())) {
                 realign = true;
                 if (host_tooling()) bump(g_uniform_realigned);
@@ -20949,7 +20133,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     g_cb_ring = scratch.buffer;
                     g_cb_ring_map = static_cast<const std::uint8_t*>(scratch.map);
                     g_cb_ring_made = scratch.map != nullptr;  // (stage 1d.1 takes the heap's answers only once there is a ring to copy into)
-                    if (g_cb_ring_made) gxvk::heap_copy_ring_made();  // (and 1d.2a's versions from the heap need it for their homes' bindings)
                     if (g_cb_ring_made && gxvk_lists::splice()) {  // stage 4b.1b/4b.2: the pool's copies in its last 16 MiB (S5: 32)
                         g_list_arena.ring = &scratch;
                         g_list_arena.vtx_ok = vertex && (in_vram || g.integrated);
@@ -20990,15 +20173,15 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // buffer anyway: the snapshot is bound where it is.
                 const bool whole_ring = !exact && snapshot && g.ssbo_max_range >= kScratch;
                 const bool list = t_run_draw && t_run_draw->list;
-                if (dedupe && snapshot && (whole_ring || exact) && scratch.map && !list) {
-                    memo = draw_ctx() ? &draw_ctx()->cb_memo_for(copy_from) : &snap_memo_for(copy_from);
-                    bool share = memo->base == copy_from && memo->serial == g.record_serial && memo->lap == scratch_lap && memo->bytes >= bytes;
+                if (dedupe && snapshot && (whole_ring || exact) && scratch.map && !list && !cut_short) {
+                    memo = draw_ctx() ? &draw_ctx()->cb_memo_for(base) : &snap_memo_for(base);
+                    bool share = memo->base == base && memo->serial == g.record_serial && memo->lap == scratch_lap && memo->bytes >= bytes;
                     // A run part's draw (BBHOST_RUN_COMMIT) binds the copy the
                     // command processor made of the buffer in this recording,
                     // as it would in order; its own memo only otherwise.
                     if (!share && run_part()) {
-                        const SnapMemo& cp = snap_memo_for(copy_from);
-                        if (cp.base == copy_from && cp.serial == g.record_serial && cp.lap == scratch_lap && cp.bytes >= bytes) {
+                        const SnapMemo& cp = snap_memo_for(base);
+                        if (cp.base == base && cp.serial == g.record_serial && cp.lap == scratch_lap && cp.bytes >= bytes) {
                             static thread_local SnapMemo cp_copy;
                             cp_copy = cp;
                             memo = &cp_copy;
@@ -21007,7 +20190,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     }
                     if (share && dedupe >= kDedupeCheck) {
                         const bool same = std::memcmp(static_cast<const std::uint8_t*>(scratch.map) + memo->at,
-                                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), bytes) == 0;
+                                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), bytes) == 0;
                         bump(g_cb_snapshots_compared);
                         if (!same) {
                             bump(g_cb_snapshots_changed);
@@ -21033,11 +20216,24 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         params.cb_bias_dw[i] = whole_ring ? static_cast<std::uint32_t>(memo->at / 4) : 0;
                         if (whole_ring && run_digest_on()) run_digest_ring_cb(i, memo->at, base, bytes);
                         outcome = kBound;
-                        if (!whole_ring) note_copy_binding_locked(info, copy_from);
+                        if (!whole_ring) note_copy_binding_locked(info, base);
                         if (host_tooling()) bump(g_cb_snapshots_shared);
                         if (draw_ctx()) list_resolve::count(list_resolve::kCtxCbShared);
                     }
                 }
+                // The buffer's bytes into its copy, `n` of them (run on to the end of a line: below) - of one cut short its
+                // own, then zeros.
+                const auto copy_in = [&](std::uint8_t* to, VkDeviceSize n) {
+                    const void* const from = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base));
+                    if (!cut_short) {
+                        std::memcpy(to, from, n);
+                        return;
+                    }
+                    std::memcpy(to, from, real);
+                    std::memset(to + real, 0, n - real);
+                    padded |= 1u << i;
+                    if (host_tooling()) bump(g_uniform_padded);
+                };
                 if (list && scratch.map && outcome != kBound) {
                     // Stage 4b.1b's list mode (out of line: the pool's draws only): into the
                     // list arena (list_cb_take), bound as the ring is; false: the draw stops.
@@ -21049,7 +20245,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         VkDeviceSize copy_bytes = bytes;
                         if (g_wc_whole_lines) {
                             const VkDeviceSize lines = (bytes + 63) & ~VkDeviceSize{63};
-                            if (((copy_from + bytes - 1) >> 12) == ((copy_from + lines - 1) >> 12)) copy_bytes = lines;
+                            if (cut_short || ((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
                         }
                         VkDeviceSize at = 0;
                         // A buffer copied again for a draw of the same frame (its GX
@@ -21064,10 +20260,12 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         // shares turned away.
                         static thread_local list_cb_memo::Entry memo_tab[512];
                         ListNotes& ln = *t_run_draw->list;
-                        list_cb_memo::Entry& am = memo_tab[((copy_from >> 4) ^ (copy_from >> 13)) & 511];
+                        list_cb_memo::Entry& am = memo_tab[((base >> 4) ^ (base >> 13)) & 511];
                         const list_cb_memo::Share share =
-                            list_cb_memo::shares(am, copy_from, bytes, copy_bytes, ln.call_flip,
-                                                 [](std::uint32_t seg) { return g_list_arena.lap[seg].load(std::memory_order_acquire); });
+                            cut_short ? list_cb_memo::Share::kNo
+                                      : list_cb_memo::shares(am, base, bytes, copy_bytes, ln.call_flip, [](std::uint32_t seg) {
+                                            return g_list_arena.segs.lap[seg].load(std::memory_order_acquire);
+                                        });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
                         if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, am.at + am.bytes, ln)) {
                             at = am.at;
@@ -21077,9 +20275,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                 run_part_stop(kRunStopRing);
                                 return false;
                             }
-                            std::memcpy(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at,
-                                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), copy_bytes);
-                            am = list_cb_memo::make(copy_from, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
+                            copy_in(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at, copy_bytes);
+                            if (!cut_short) am = list_cb_memo::make(base, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
                         }
                         const bool whole = whole_ring;
                         const VkDeviceSize in_ring = g_list_arena.base + at;  // (the arena lies in the ring's buffer)
@@ -21103,7 +20300,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     VkDeviceSize copy_bytes = bytes;
                     if (g_wc_whole_lines) {
                         const VkDeviceSize lines = (bytes + 63) & ~VkDeviceSize{63};
-                        if (((copy_from + bytes - 1) >> 12) == ((copy_from + lines - 1) >> 12)) copy_bytes = lines;
+                        if (cut_short || ((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
                     }
                     // The ring's next `n` bytes, round it when it runs out.
                     // A run part's draw (BBHOST_RUN_COMMIT): under the parts'
@@ -21168,17 +20365,16 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         at = take(copy_bytes);
                         staged_note(kStagedCb, at, copy_bytes);
                     }
-                    std::memcpy(static_cast<std::uint8_t*>(scratch.map) + at,
-                                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), copy_bytes);
+                    copy_in(static_cast<std::uint8_t*>(scratch.map) + at, copy_bytes);
                     // (A snapshot's range holds no copy-back: the lookup above said so.)
-                    if (!snapshot && !known) copy_versions_overlay_locked(base, bytes, static_cast<std::uint8_t*>(scratch.map) + at);
+                    if (!snapshot && !known && real) copy_versions_overlay_locked(base, real, static_cast<std::uint8_t*>(scratch.map) + at);
                     // A snapshot binds the whole ring and is found by its
                     // dword bias: one descriptor for all of them. Bound at its
                     // own offset, every snapshot was a descriptor set never
                     // seen before - written for each draw, 17% of the frame
                     // rate GPU-bound.
                     const bool whole = whole_ring;
-                    if (memo) *memo = SnapMemo{copy_from, bytes, at, g.record_serial, scratch_lap};
+                    if (memo) *memo = SnapMemo{base, bytes, at, g.record_serial, scratch_lap};
                     put_place(info, scratch.buffer, whole ? 0 : at, whole ? kScratch : bytes);
                     params.cb_valid |= 1u << i;
                     params.cb_bias_dw[i] = whole ? static_cast<std::uint32_t>(at / 4) : 0;
@@ -21189,7 +20385,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     // the lookup before it said).
                     if (!whole && version == kCopyVersionNone &&
                         (snapshot || known || copy_version_lookup_locked(base, bytes, nullptr) == kCopyVersionNone))
-                        note_copy_binding_locked(info, copy_from);
+                        note_copy_binding_locked(info, base);
                     // Not locked adds (bump): one right after the copy waited for
                     // its writes to the ring - write-combined memory - to drain,
                     // 8.6% of the command processor in Kyo's hall.
@@ -21201,7 +20397,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // The run batching: a later binding in this draw's run takes this copy without the lookups (CbRunEntry) -
                 // GX's upload heap's and ring's too, whose answers were known (their later bindings ask the GPU writes
                 // and the mapping again all the same).
-                if (run_share && memo && outcome == kBound && copy_from == base && !draw_ctx())
+                if (run_share && memo && outcome == kBound && !draw_ctx())
                     cb_run_for(base) = CbRunEntry{base, bytes, g_cb_run_epoch, twins_shape_locked()};
             }
             if (outcome == kBound) {
@@ -21248,7 +20444,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     std::snprintf(tag, sizeof(tag), "c:%s", t_draw_pipeline ? t_draw_pipeline : "constants");
                     vb_race_note_locked(tag, base, bytes);
                 }
-                note_arena_read(kArenaConstants, base, bytes);
                 // The draw writes this memory as it runs: no mirror copy made in
                 // this recording serves it as vertex or index data before that.
                 // (A live twin takes the stores: guest memory is not written.)
@@ -21270,10 +20465,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // remembered by the binding, not by a string built each time.
             static std::mutex fail_mu;
             static std::set<std::string> fail_seen;
-            static std::unordered_set<std::uint64_t> fail_known;  // under g.mu: binding address and outcome
+            static SeenOnce<8192, 4096> fail_known;  // binding address and outcome
             const std::uint64_t known_key = reinterpret_cast<std::uintptr_t>(&b) ^ static_cast<std::uint64_t>(outcome);
             const char* why = outcome == kNoBase ? "no base" : outcome == kUnaligned ? "unaligned" : outcome == kUnmapped ? "not imported" : "too long";
-            const bool first = fail_known.size() < 4096 && fail_known.insert(known_key).second;
+            const bool first = fail_known.first(known_key);
             std::unique_lock<std::mutex> lk(fail_mu, std::defer_lock);
             if (first) lk.lock();
             const std::string what = first ? b.path.str() + " " + why : std::string();
@@ -21284,6 +20479,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
         }
         if (!run_part()) ++outcomes[outcome];
+        // GX's renamed copies, its ring's tables and the middleware's known memory hold these bytes until the GPU is done with
+        // them. (Of other memory the recording's first copy may be what is bound, and the copies' ring is not one to read.)
+        if (outcome == kBound && base && !b.written && !b.pointer && (known || in_heap)) source(i, draw_runs::Source::kMemory, real, 0, base);
         if (run_digest_on()) {
             // One in the GX ring (a table GX built, placed apart by a part and
             // in order) by its bytes.
@@ -21316,7 +20514,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         }
         if (cb_census::on()) {
             const int source = info.buffer == g.dummy_ssbo                ? cb_census::kDummy
-                               : info.buffer == g.sink.buffer              ? cb_census::kSink
+                               : null_buffer(info.buffer)                  ? cb_census::kSink
                                : info.buffer == g_cb_ring && g_cb_ring     ? cb_census::kRingCopy
                                : in_heap                                   ? cb_census::kHeap
                                : version != kCopyVersionNone               ? cb_census::kVersion
@@ -21361,6 +20559,24 @@ DrawScissor draw_scissor(const GpuDrawInputs& in, bool vport) {
     return s;
 }
 
+// The ring's memory (host/gx_tables_ring.h). BBHOST_GX_RING_MB=<1-128>: the command processor's part, in place of its
+// rule's 16, or 112 where draws take chunks of it (128, with BBHOST_GX_RING_FILE=0, is what a Steam Deck had to
+// v0.2.41). BBHOST_GX_RING_FILE=0: anonymous memory imported as a host pointer also where the game's own memory is
+// imported as dma-bufs. Asked once, as the ring is made at the first draw: the run commit is decided by then.
+std::uint64_t gx_ring_cursor_bytes() {
+    const char* e = std::getenv("BBHOST_GX_RING_MB");
+    if (const unsigned long mb = e ? std::strtoul(e, nullptr, 10) : 0; mb)
+        return std::min(static_cast<std::uint64_t>(mb) << 20, gx_ring::Guard::kMostBytes);
+    return list_resolve::g_draw_ctx || list_resolve::commit_draws() ? gx_ring::Guard::kChunkedBytes : gx_ring::Guard::kBytes;
+}
+bool gx_ring_by_file() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_RING_FILE");
+        return !(e && e[0] == '0');
+    }();
+    return on && g.dmem_dmabuf;
+}
+
 // Reserves bytes in the ring (8-byte aligned), copies them there and returns
 // their address; 0 when no ring could be mapped, or for a run part's or a
 // pool thread's draw that stopped instead (the guard, host/gx_tables_ring.h).
@@ -21382,16 +20598,16 @@ std::uint64_t gx_ring_place(const std::uint8_t* data, std::uint64_t bytes, std::
         const std::uint64_t take = ctx ? std::max<std::uint64_t>(kGxCtxChunk, bytes + align) : bytes;
         std::lock_guard<std::mutex> lk(ring.mu);
         if (!ring.base && !ring.failed) {
-            ring.size = gx_ring::kRingBytes;
-            ring.base = hle_kernel_map_host(ring.size);
-            ring.failed = ring.base == 0;
-            if (ring.failed) host_log("render: no host mapping for GX tables; they stay on the command stream");
             // Stage 4b.1b's pool places its draws' tables in the ring's last 16 MiB (its arena), the command processor
             // in the rest.
-            if (ring.base && gxvk_lists::splice()) {
-                ring.guard.end = ring.size - gx_ring::Arena::kBytes;
-                g_list_gx_base.store(ring.base + ring.guard.end, std::memory_order_release);
-            }
+            const bool pool = gxvk_lists::splice();
+            ring.guard.end = gx_ring_cursor_bytes();
+            ring.size = ring.guard.end + (pool ? gx_ring::Arena::kBytes : 0);
+            if (gx_ring_by_file()) ring.base = hle_kernel_map_host(ring.size, true);
+            if (!ring.base) ring.base = hle_kernel_map_host(ring.size);
+            ring.failed = ring.base == 0;
+            if (ring.failed) host_log("render: no host mapping for GX tables; they stay on the command stream");
+            if (ring.base && pool) g_list_gx_base.store(ring.base + ring.guard.end, std::memory_order_release);
         }
         if (!ring.base || !bytes) return 0;
         // A segment entered in a new lap: the recording that last placed there has run, or is waited for (a run
@@ -21616,11 +20832,12 @@ void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::ui
 }
 
 bool vertex_format_usable(VkFormat f) {
-    static std::int8_t core[256];  // under g.mu: 0 not asked yet, 1 usable, -1 not
-    static std::unordered_map<int, bool> usable;
+    static std::atomic<std::int8_t> core[256] = {};  // 0 not asked yet, 1 usable, -1 not
+    static std::unordered_map<int, bool> usable;     // (changed under the readers' lock)
     const bool is_core = static_cast<std::uint32_t>(f) < 256;
-    if (is_core && core[f]) return core[f] > 0;
-    if (!is_core) {
+    if (is_core) {
+        if (const std::int8_t known = core[f].load(std::memory_order_relaxed)) return known > 0;
+    } else {
         const auto it = usable.find(f);
         if (it != usable.end()) return it->second;
     }
@@ -21628,8 +20845,12 @@ bool vertex_format_usable(VkFormat f) {
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(g.phys, f, &fp);
     const bool ok = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
-    if (is_core) core[f] = ok ? 1 : -1;
-    else usable[f] = ok;
+    if (is_core) {
+        core[f].store(ok ? 1 : -1, std::memory_order_relaxed);
+    } else {
+        cache_rw::Write cw(cache_rw::kFetch);
+        usable[f] = ok;
+    }
     return ok;
 }
 
@@ -21699,6 +20920,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
         }
         if (!ok) l = Loads{};
         if (run_part_stop(kRunStopProgram)) return false;  // kept in order (BBHOST_RUN_COMMIT)
+        cache_rw::Write cw(cache_rw::kFetch);  // stage 4b.1b's readers find it whole
         it = by_fetch.emplace(fetch_hash, l).first;
     }
     const Loads& l = it->second;
@@ -21713,7 +20935,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
         if (!((l.slots >> slot) & 1)) continue;
         const std::uint64_t at = table + 16ull * slot;
         if (!hle_kernel_va_mapped(at, 16)) return false;
-        read_guest_locked(at, 16, out.vtx_rec[slot]);
+        if (!read_guest_for_draw(at, 16, out.vtx_rec[slot])) return false;
         out.vtx_valid |= static_cast<std::uint16_t>(1u << slot);
     }
     bump(g_vertex_tables_read);
@@ -21812,7 +21034,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint8_t served = kServedUnknown;  // how its bytes reach the GPU (VertexServed)
     } shadows[16];
     // Vertex data as recorded (host/vertex_recorded.h): on, compare or off for this draw.
-    const vtx_recorded::Mode rec_mode = vertex_recorded_mode();
+    const bool rec_on = vertex_recorded_on();
     std::size_t n_shadows = 0;
     // Stage 4b.1b's list mode (S5): the copies of GX's upload heap this draw's records were given (list_vertex_record).
     ListVertexCopy list_copies[8];
@@ -21905,6 +21127,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 p.elements.push_back(ve);
                 // (bound after its buffer's end, the copy holds what the draw recorded and guest memory may be another's)
                 p.served[e] = ended_el[e] ? kServedUnknown : kServedHandle;
+                p.handle[e] = h;
                 bump(g_vtx_by_handle[0]);
                 placed[e] = {gxvk_plan_buffer(va), va, stride, fmt, va};
                 p.el_va[e] = va;
@@ -21976,15 +21199,15 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         } else if (!listed && known_copies_draw()) {
             bump(g_mw_vertex_unknown[mw_lib_index()]);
         }
-        // Vertex data as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): a record of GX's data that changes -
+        // Vertex data as recorded (host/vertex_recorded.h): a record of GX's data that changes -
         // its buffer's renamed copy in the upload heap, or a dynamic buffer's own memory - copied into the vertex stream
         // as the draw records, the bytes it reads, the record's other elements sharing the copy: no copy version,
         // mirror, staging or import. One the copy refuses goes the old way (counted); a dynamic buffer's then keeps
         // a copy-back into it to the GPU until this recording has run (it is read in place).
         int rec_cls = -1;
         bool recorded = false;
-        if (!listed && !snapped && rec_mode != vtx_recorded::Mode::kOff) rec_cls = recorded_class(o, fe.slot, va - fe.offset);
-        if (rec_cls >= 0 && rec_mode == vtx_recorded::Mode::kOn) {
+        if (!listed && !snapped && rec_on) rec_cls = recorded_class(o, fe.slot, va - fe.offset);
+        if (rec_cls >= 0) {
             const std::uint64_t rec_va = va - fe.offset, rec_bytes = w[2] ? static_cast<std::uint64_t>(w[2]) * stride : fe.offset + bytes;
             const RecordShadow* had = nullptr;
             for (std::size_t k = 0; k < n_shadows; ++k) {
@@ -22318,14 +21541,6 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             // The census of what holds the record and how it was served (vertex_owner_report_locked).
             const std::uint8_t served_now = version == kCopyVersionInside && ns.served == kServedInPlace ? kServedVersion : ns.served;
             if (!run_part()) bump(g_vtx_owner[0][vertex_owner(o, fe.slot, record_va, handle_result)][served_now]);
-            // BBHOST_VERTEX_RECORDED=compare: the bytes the switch would copy against the old path's (recorded_compare_locked).
-            if (rec_mode == vtx_recorded::Mode::kCompare && rec_cls >= 0 && !run_part() && !listed && record_bytes >= fe.offset + bytes)
-                recorded_compare_locked(rec_cls, false, record_va, read_bytes(), served_now, ns.whole.buffer ? ns.whole : loc);
-            // BBHOST_SF_KNOWN_VERTEX=2: a Scaleform record the old way binds, against the copy =1 would make of it.
-            if (known_copies_draw() && !run_part() && !listed && record_bytes >= fe.offset + bytes &&
-                ((t_mw_lib == mw_native::kScaleform && mw_native::sf_known_vertex() == 2) ||
-                 (t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 2)))
-                mw_known_compare_locked(record_va, read_bytes(), stride, served_now, ns.whole.buffer ? ns.whole : loc);
             rs = &ns;
         }
         if (rs->whole.buffer) {
@@ -22759,7 +21974,6 @@ GxUserResult build_gx_user_data(const GxStageRecords& st, GxUserData& out, std::
 }
 
 }  // namespace
-std::string mw_known_compare_report() { return mw_known_compare_text(); }  // (declared at the top: the exit report's)
 
 
 // BBHOST_CB_UNIFORM=compare: every 16th draw that binds uniform buffers, each of them checked as it is pushed - its
@@ -22804,7 +22018,9 @@ __attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta,
             g_ucmp_not.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        if (std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
+        // (One cut short: zeros after its bytes, as far as the stage reads.)
+        const bool rest_zero = std::all_of(g_cb_ring_map + u.offset + n, g_cb_ring_map + u.offset + bytes, [](std::uint8_t c) { return c == 0; });
+        if (rest_zero && std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
             g_ucmp_same.fetch_add(1, std::memory_order_relaxed);
         } else if (g_ucmp_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
             host_log("render: uniform compare: %s buffer %zu at 0x%llx: the ring's copy differs from the guest's bytes (flip %llu)",
@@ -22815,38 +22031,8 @@ __attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta,
 }
 
 namespace gpu {
-// Vertex data as recorded (host/vertex_recorded.h): the compare's events and the report lines (gpu_internal.h).
-void recorded_compare_event_locked(std::uint64_t va, std::uint64_t bytes) {
-    if (!vertex_recorded_compare()) return;
-    g_rcmp_events.push_back({va, va + bytes, ++g_rcmp_seq});
-}
-
-std::string recorded_compare_report_locked() {
-    if (!vertex_recorded_compare()) return {};
-    recorded_compare_retire_locked();
-    std::string out = "vertex data as recorded, compare (each copy the switch would make against the old path's bytes at the draw):";
-    for (int i = 0; i < 2; ++i) {
-        for (int c = 0; c < vtx_recorded::kClasses; ++c) {
-            out += i == 0 ? (c == 0 ? " heap vertex records:" : "; dynamic vertex records:") : (c == 0 ? "; heap index ranges:" : "; dynamic index ranges:");
-            bool any = false;
-            for (int k = 0; k < kRcOutcomes; ++k) {
-                if (const std::uint64_t n = g_rcmp[i][c][k].load()) {
-                    char t[128];
-                    std::snprintf(t, sizeof(t), "%s %s %llu", any ? "," : "", kRecCmpName[k], static_cast<unsigned long long>(n));
-                    out += t;
-                    any = true;
-                }
-            }
-            if (!any) out += " none";
-        }
-    }
-    char t[64];
-    std::snprintf(t, sizeof(t), "; waiting for their submission %zu", g_rcmp_later.size());
-    return out + t;
-}
-
 std::string vertex_owner_report_locked() {
-    if (!buffer_shadow_on() && vertex_recorded_mode() == vtx_recorded::Mode::kOff) return {};
+    if (!buffer_shadow_on() && !vertex_recorded_on()) return {};
     std::string out = "vertex data not bound by handle, by what holds it and how it reached the GPU (the pool's 'mirrors' stops by it:";
     for (int w = 0; w < kOwners; ++w) {
         char t[80];
@@ -22891,39 +22077,21 @@ void gpu::resolve_dispatch_buffers(const gcn::TranslateResult& meta, const char*
     windows.swap(t_draw_windows);
 }
 
-void host_gpu_depth_clear(std::uint64_t base, std::uint32_t word, std::uint32_t stencil) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    bool any = false;
-    for (auto& kv : g_rts) {
-        RtImage& r = kv.second;
-        if (!r.depth || r.base != base) continue;
-        r.htile_clear_pending = true;
-        if (copy_census::on()) copy_census::touch(r.base, copy_census::kTouchClear, "depth clear");
-        const float depth = htile_word_depth(word);
-        std::memcpy(&r.htile_clear_depth, &depth, 4);
-        r.htile_clear_stencil = stencil;
-        ccheck_note(&r, false, 0, r.layers, nullptr, depth, stencil);
-        any = true;
-    }
-    if (!any) {
-        ccheck_note(nullptr, false, 0, 0, nullptr, htile_word_depth(word), stencil);
-        g_pending_htile[base] = PendingHtile{word, stencil};
-        ++g_pending_htile_gen;
-    }
-}
-
 // ---- clear tokens: GX's Clear*View in the view's own terms ----------------
 namespace {
 // The clear's view's resource generation for its target lookup, counted when
 // not known (rt_take_generation).
 std::uint32_t clear_gen(const GpuClearView& c) {
-    if (!c.gen) ++g_draw_gen_none[4];
+    if (!c.gen) count_no_generation(kAskClear, c.depth ? static_cast<std::uint64_t>(c.z_read_base) << 8 : static_cast<std::uint64_t>(c.color[0]) << 8);
     return c.gen;
 }
 // What a clear token resolves to: the image a draw binding the view would
 // draw into, found exactly as the draw finds it (target_image, from the same
-// words), and the layers the view covers. `create` false only looks.
-RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint32_t* first, std::uint32_t* count) {
+// words), and the layers the view covers. `create` false only looks; true
+// makes it, with `least_layers` at least (a cube's faces cleared one by one
+// before it had an image: made with all of them, not grown a face at a time).
+RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint32_t* first, std::uint32_t* count,
+                                  std::uint32_t least_layers = 0) {
     if (!c.depth) {
         const std::uint32_t* w = c.color;
         const CbInfo info = CbInfo::from(w[4]);
@@ -22943,10 +22111,10 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         *first = slice_start;
         *count = layers - slice_start;
         if (!create) {
-            RtImage* r = pick_rt(base);
+            RtImage* r = find_render_target(base);
             return r && !r->depth ? r : nullptr;
         }
-        return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, layers,
+        return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, std::max(layers, least_layers),
                             static_cast<std::uint64_t>(pitch) * padded_h * format_bytes_per_pixel(fmt), c.extent, clear_gen(c), kAskClear);
     }
     const VkFormat df = db_format(c.z_info, c.stencil_info);
@@ -22963,16 +22131,8 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         return it != g_rts.end() && it->second.depth ? &it->second : nullptr;
     }
     const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
-    RtImage* r = target_image(9, dbase, df, w, h, 0, 0, true, layers, static_cast<std::uint64_t>(w) * h * bpp, c.extent, clear_gen(c), kAskClear);
-    if (r) {
-        // What a draw binding the view learns about its HTILE, so fills of
-        // that HTILE from anywhere else still find the target.
-        const std::uint64_t htile = static_cast<std::uint64_t>(c.htile_base) << 8;
-        r->htile = htile;
-        if (htile) g_htile_bases.insert(htile);
-        if (!g_pending_htile.empty()) take_pending_htile(htile, *r);
-    }
-    return r;
+    return target_image(9, dbase, df, w, h, 0, 0, true, std::max(layers, least_layers), static_cast<std::uint64_t>(w) * h * bpp, c.extent, clear_gen(c),
+                        kAskClear);
 }
 
 // Depth and stencil cleared over layers [first, first + count).
@@ -23067,12 +22227,15 @@ void view_clear_apply_barrier_locked(RtImage& r, bool barrier, int why) {
                      r.view_clear_first, r.view_clear_count, static_cast<unsigned long long>(hle_video_flip_count()));
     }
     r.view_clear = r.view_clear_load = false;
+    const clear_parts::Parts parts = std::exchange(r.view_clear_parts, {});
     ++g_vc_transfer;
     why = why >= 0 && why < kVcwCount ? why : kVcwOther;
     ++g_vc_why[why];
     {
         const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(r);
-        const std::uint64_t bytes = static_cast<std::uint64_t>(r.width) * r.height * bpp * std::max(1u, r.view_clear_count);
+        std::uint64_t texels = parts.n ? 0 : static_cast<std::uint64_t>(r.width) * r.height * std::max(1u, r.view_clear_count);
+        for (int i = 0; i < parts.n; ++i) texels += static_cast<std::uint64_t>(parts.rect[i][2]) * parts.rect[i][3];
+        const std::uint64_t bytes = texels * bpp;
         g_vc_why_bytes[why] += bytes;
         ViewClearImage& vi = g_vc_by_image[r.base];
         ++vi.transfer;
@@ -23089,6 +22252,12 @@ void view_clear_apply_barrier_locked(RtImage& r, bool barrier, int why) {
         float rgba[4];
         std::memcpy(rgba, r.view_clear_value.color.float32, sizeof(rgba));
         clear_image_locked(r, rgba, r.view_clear_first, r.view_clear_count, barrier);
+    } else if (parts.n) {
+        for (int i = 0; i < parts.n; ++i) {
+            clear_depth_rect_locked(r, (r.view_clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0,
+                                    (r.view_clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0, r.view_clear_value.depthStencil.depth,
+                                    r.view_clear_value.depthStencil.stencil, parts.rect[i].data());
+        }
     } else {
         clear_depth_layers_locked(r, (r.view_clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0,
                                   (r.view_clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0, r.view_clear_value.depthStencil.depth,
@@ -23104,21 +22273,18 @@ void view_clears_flush_locked(int why) {
     if (g_in_view_flush) return;
     // A dump or capture reads targets' images as they are: every copy left unmade is made first (BBHOST_COPY_ELIDE).
     if (why == kVcwDump) copy_elide_flush_locked();
-    std::vector<std::uint64_t> list;
-    list.swap(g_view_clear_list);
-    ++g_view_clear_list_gen;
-    std::vector<std::uint64_t> kept;
     bool made = false;
-    for (const std::uint64_t base : list) {
-        auto it = g_rts.find(base);
-        if (it == g_rts.end() || !it->second.view_clear) continue;
-        if (it->second.view_clear_load) {
-            kept.push_back(base);
-            continue;
-        }
+    for (std::size_t i = 0; i < g_view_clear_list.size(); ++i) {
+        const auto it = g_rts.find(g_view_clear_list[i]);
+        if (it == g_rts.end() || !it->second.view_clear || it->second.view_clear_load) continue;  // (some went along with an earlier one)
         view_clear_apply_barrier_locked(it->second, false, why);
         made = true;
     }
+    std::erase_if(g_view_clear_list, [](std::uint64_t base) {  // the ones the pass being begun takes stay
+        const auto it = g_rts.find(base);
+        return it == g_rts.end() || !it->second.view_clear;
+    });
+    ++g_view_clear_list_gen;
     if (made) {
         ++g_vc_flushes;
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -23126,7 +22292,6 @@ void view_clears_flush_locked(int why) {
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    for (const std::uint64_t base : kept) g_view_clear_list.push_back(base);
 }
 }  // namespace gpu
 
@@ -23170,10 +22335,55 @@ DepthClearPlanes depth_clear_planes(const GpuClearView& c) {
     p.stencil_value &= 0xff;
     return p;
 }
+bool clear_parts_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+// A clear token's clear of a part of a depth target's first layer (GpuClearView::rect), owed as one of all of it is and
+// joined with the parts owed before it that are cleared to the same: the clear is of all of the image once they are
+// (host/clear_parts.h: the shadow atlas' four quadrants, which its first pass then takes as its load op). False where
+// parts are not owed (BBHOST_GX_CLEAR_PARTS=0): the caller makes it now.
+std::uint64_t g_vc_parts = 0, g_vc_parts_joined = 0;  // parts owed, and times they came to be all of an image; under g.mu
+bool clear_part_owed_locked(RtImage& r, const DepthClearPlanes& p, const std::uint16_t at[4]) {
+    if (!clear_parts_on()) return false;
+    VkImageAspectFlags aspects = p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
+    if (p.stencil && r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D16_UNORM) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    // What of it lies in the image, as clear_depth_rect_locked takes it.
+    const std::uint32_t x = std::min<std::uint32_t>(at[0], r.width), y = std::min<std::uint32_t>(at[1], r.height);
+    const std::uint32_t w = std::min<std::uint32_t>(at[2], r.width - x), h = std::min<std::uint32_t>(at[3], r.height - y);
+    if (!aspects || !w || !h) return true;
+    const clear_parts::Rect part{static_cast<std::uint16_t>(x), static_cast<std::uint16_t>(y), static_cast<std::uint16_t>(w), static_cast<std::uint16_t>(h)};
+    const VkClearDepthStencilValue v{p.depth_value, p.stencil_value};
+    const bool same = r.view_clear && r.view_clear_aspects == aspects && r.view_clear_first == 0 &&
+                      std::memcmp(&r.view_clear_value.depthStencil, &v, sizeof(v)) == 0;
+    ++g_vc_parts;
+    if (same && !r.view_clear_parts.n) return true;  // the layer is owed that whole
+    if (!same || !r.view_clear_parts.add(part)) {
+        if (r.view_clear) view_clear_apply_locked(r, kVcwOlder);
+        g_view_clear_list.push_back(r.base);
+        r.view_clear = true;
+        r.view_clear_load = false;
+        r.view_clear_aspects = aspects;
+        r.view_clear_first = 0;
+        r.view_clear_count = 1;
+        r.view_clear_value.depthStencil = v;
+        r.view_clear_parts = {};
+        r.view_clear_parts.add(part);
+        ++g_vc_set;
+    }
+    if (r.view_clear_parts.all_of(r.width, r.height)) {
+        r.view_clear_parts = {};
+        ++g_vc_parts_joined;
+    }
+    return true;
+}
 // Depth clear tokens whose planes are not their flags': the stencil cleared
 // with the depth by HTILE, the depth by HTILE on a stencil-only clear; and the
-// depth-only clears of HTILE words without the stencil state, whose stencil
-// the fill path cleared too (it cleared both planes at every HTILE fill).
+// depth-only clears of HTILE words without the stencil state, which leave the
+// stencil as it is.
 std::uint64_t g_cv_stencil_by_htile = 0, g_cv_depth_by_htile = 0, g_cv_stencil_kept = 0;  // under g.mu
 // What the clears cost: the bytes they write, the passes they had to end, and
 // the clears of an image no draw had bound since its last clear; by image.
@@ -23185,91 +22395,7 @@ struct ClearCost {
 };
 std::unordered_map<std::uint64_t, ClearCost> g_cv_by_image;  // by base, under g.mu
 
-// BBHOST_GX_CLEAR_VIEWS=1: the fill path's clear checked against the token.
-// The token resolves (without making an image) and the fill token the
-// method writes next reports here what it did with the same clear.
-enum ClearCheckOutcome {
-    kCoSame,             // the same image, layers and value
-    kCoSameLayers,       // the same image and value, other layers
-    kCoSameValue,        // the same image, another value
-    kCoBothNone,         // no image yet either way (the fill waits for one)
-    kCoFillMissed,       // the token's image exists; the fill path left it as it was
-    kCoFillOther,        // the fill path cleared or marked another image
-    kCoViewNone,         // no image for the view; the fill path found one
-    kCoNoFill,           // no fill followed the token
-    kCoOutcomes
-};
-const char* const kClearCheckName[kCoOutcomes] = {"same image, layers and value", "same image and value, other layers", "same image, other value",
-                                                  "no image either way", "fill path left the image as it was", "fill path cleared another image",
-                                                  "no image for the view, the fill path found one", "no fill followed"};
-struct ClearCheck {
-    bool active = false;
-    GpuClearView view;
-    GpuClearViewResult expect;
-};
-ClearCheck g_ccheck;                                     // under g.mu
-std::uint64_t g_ccheck_counts[kCvKinds][kCoOutcomes] = {};  // under g.mu
-std::uint64_t g_ccheck_logged_by[kCvKinds][kCoOutcomes] = {};  // under g.mu
-
-// Depth views cleared while no image held them, for the report: whether one
-// was made there later (a draw bound the view) or never.
-std::map<std::uint64_t, std::pair<std::uint64_t, GpuClearView>> g_ccheck_imageless;  // base -> (clears, the view), under g.mu
-
-void ccheck_count(int outcome, const char* what) {
-    const int kind = clear_view_kind(g_ccheck.view);
-    ++g_ccheck_counts[kind][outcome];
-    if (outcome == kCoBothNone && g_ccheck.view.depth) {
-        const std::uint64_t base = static_cast<std::uint64_t>(g_ccheck.view.z_read_base) << 8;
-        if (g_ccheck_imageless.size() < 64 || g_ccheck_imageless.count(base)) {
-            auto& e = g_ccheck_imageless[base];
-            ++e.first;
-            e.second = g_ccheck.view;
-        }
-    }
-    if (outcome != kCoSame && outcome != kCoBothNone && g_ccheck_logged_by[kind][outcome]++ < 6) {
-        const GpuClearView& c = g_ccheck.view;
-        host_log("render: clear check (%s, view %u): %s - %s; token image %p layers %u+%u; %s", kClearViewKindName[kind], c.view_id,
-                 kClearCheckName[outcome], what, g_ccheck.expect.image, g_ccheck.expect.first_layer, g_ccheck.expect.layers,
-                 c.depth ? ("depth " + std::to_string(c.depth_value) + " (output merger " + std::to_string(c.om_depth) + ") stencil " +
-                            std::to_string(c.stencil) + " flags " + std::to_string(c.flags))
-                               .c_str()
-                         : ("rgba " + std::to_string(c.rgba[0]) + " " + std::to_string(c.rgba[1]) + " " + std::to_string(c.rgba[2]) + " " +
-                            std::to_string(c.rgba[3]))
-                               .c_str());
-    }
-}
-
 }  // namespace
-
-namespace gpu {
-// The fill path's outcome for the clear being checked: `r` the image it
-// cleared now (`cleared`) or marked to clear at its next draw, null when it
-// left the fill pending; the layers and the value it used.
-void ccheck_note(const RtImage* r, bool cleared, std::uint32_t first, std::uint32_t count, const float* rgba, float depth, std::uint32_t stencil) {
-    if (!g_ccheck.active) return;
-    g_ccheck.active = false;
-    const void* want = g_ccheck.expect.image;
-    char what[160];
-    std::snprintf(what, sizeof(what), "fill path image %p %s, layers %u+%u", static_cast<const void*>(r),
-                  !r ? "none (pending)" : cleared ? "cleared" : "marked for its next draw", first, count);
-    if (!want && !r) return ccheck_count(kCoBothNone, what);
-    if (!want) return ccheck_count(kCoViewNone, what);
-    if (!r) return ccheck_count(kCoFillMissed, what);
-    if (r != want) return ccheck_count(kCoFillOther, what);
-    const GpuClearView& c = g_ccheck.view;
-    bool same_value;
-    if (c.depth) {
-        // The fill path's depth is the HTILE word's 14 bits; exact for 0 and 1.
-        const DepthClearPlanes p = depth_clear_planes(c);
-        same_value = std::fabs(depth - p.depth_value) <= 1.0f / 16383.0f && (!p.stencil || (stencil & 0xff) == p.stencil_value);
-    } else {
-        same_value = rgba && std::memcmp(rgba, c.rgba, sizeof(c.rgba)) == 0;
-    }
-    if (!same_value) return ccheck_count(kCoSameValue, what);
-    const bool same_layers = c.depth || (first == g_ccheck.expect.first_layer && count == g_ccheck.expect.layers);
-    ccheck_count(same_layers ? kCoSame : kCoSameLayers, what);
-}
-}  // namespace gpu
 
 bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
     if (c.depth) {
@@ -23284,62 +22410,23 @@ bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
     return true;
 }
 
-bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    if (!g.ok) return false;
-    const copy_census::As census_as(copy_census::kTouchClear);
+namespace {
+// A clear on the image its view names, layers [first, first + count): owed to
+// it until its next use (lazy clears).
+bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t first, std::uint32_t count) {
     const int kind = clear_view_kind(c);
-    std::uint32_t first = 0, count = 0;
-    const std::size_t before = g_rts.size();
-    // Only an image that is already there is cleared: a view no draw has
-    // bound yet keeps its clear the fill path's way (below) - the textures
-    // over its memory take it and it waits there for the first draw that
-    // makes the image - instead of an image made now, which samplers would
-    // then read in place of those textures. (Views the game clears and
-    // never draws into stay that way: two 64x64 depth views ~200 times a
-    // second in the world.)
-    RtImage* r = clear_view_target_locked(c, false, &first, &count);
-    if (r && apply) r = clear_view_target_locked(c, true, &first, &count);
-    if (out) {
-        out->image = r;
-        out->first_layer = first;
-        out->layers = count;
-        out->created = apply && g_rts.size() > before;
-    }
-    if (!apply) return r != nullptr;
-    if (!r) {
-        // No image for the view yet: the fill path's way, by address - a fill
-        // of the view's slices (the textures there take it; a target made
-        // there later starts with it), or for a depth view the depth clear
-        // its first draw makes.
-        ++g_cv_none[kind];
-        if (!c.depth) {
-            const std::uint32_t pitch = ((c.color[1] & 0x7ff) + 1) * 8;
-            const std::uint32_t slice_px = ((c.color[2] & 0x3fffff) + 1) * 64;
-            const VkFormat fmt = cb_format(CbInfo::from(c.color[4]));
-            const std::uint64_t slice_bytes = static_cast<std::uint64_t>(slice_px) * format_bytes_per_pixel(fmt);
-            const std::uint64_t base = static_cast<std::uint64_t>(c.color[0]) << 8;
-            (void)pitch;
-            render_handle_fill_locked(base + slice_bytes * first, slice_bytes * std::max(1u, count), c.rgba, 0, 0);
-        } else {
-            const DepthClearPlanes p = depth_clear_planes(c);
-            const auto scaled = static_cast<std::uint32_t>(std::floor(p.depth_value * 16383.0f));
-            g_pending_htile[static_cast<std::uint64_t>(c.z_read_base) << 8] = PendingHtile{scaled << 18, p.stencil_value};
-            ++g_pending_htile_gen;
-        }
-        return true;
-    }
-    ++g_cv_run[kind];
-    if (g_rts.size() > before) ++g_cv_made[kind];
+    const bool part = c.depth && c.rect[2] && c.rect[3];  // of the view (GpuClearView::rect)
     {
         const std::size_t bpp = r->depth ? (r->format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(*r);
-        const std::uint64_t bytes = static_cast<std::uint64_t>(r->width) * r->height * bpp * std::max(1u, std::min(count, r->layers));
+        const std::uint64_t texels = part ? static_cast<std::uint64_t>(c.rect[2]) * c.rect[3]
+                                          : static_cast<std::uint64_t>(r->width) * r->height * std::max(1u, std::min(count, r->layers));
+        const std::uint64_t bytes = texels * bpp;
         g_cv_bytes[kind] += bytes;
         if (g_pass.active) ++g_cv_pass_ends[kind];
         ClearCost& cc = g_cv_by_image[r->base];
         // rt_written stamps an image at every draw that binds it (target_image)
         // and at this clear: unchanged since the last clear, no draw came between.
-        if (cc.clears && cc.last_write == r->last_write) {
+        if (!part && cc.clears && cc.last_write == r->last_write) {
             ++cc.again;
             ++g_cv_again[kind];
         }
@@ -23350,135 +22437,259 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
         cc.layers = r->layers;
         cc.kind = kind;
     }
-    if (c.depth && c.rect[2] && c.rect[3]) {
-        // A part of the view (GpuClearView::rect): made now, an older clear first.
-        if (r->htile_clear_pending) {
-            r->htile_clear_pending = false;
-            float dval;
-            std::memcpy(&dval, &r->htile_clear_depth, 4);
-            clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
-        }
+    if (part) {
         const DepthClearPlanes planes = depth_clear_planes(c);
         if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);
-        clear_depth_rect_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, c.rect);
+        if (!clear_part_owed_locked(*r, planes, c.rect))
+            clear_depth_rect_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, c.rect);
         const copy_census::As census_part(copy_census::kTouchClearPart);
         rt_written(*r);
         g_cv_by_image[r->base].last_write = r->last_write;
         return true;
     }
-    static const bool lazy = [] {
-        const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");
-        return !(e && e[0] == '0');
-    }();
-    if (lazy) {
-        // Owed until the image is next used (render.cpp, lazy clears): an
-        // older clear of it that this one does not cover is made first.
-        VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
-        DepthClearPlanes planes;
-        if (c.depth) {
-            planes = depth_clear_planes(c);
-            const bool has_stencil = r->format != VK_FORMAT_D32_SFLOAT && r->format != VK_FORMAT_D16_UNORM;
-            aspects = 0;
-            if (planes.depth) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
-            if (planes.stencil && has_stencil) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
-            if (planes.depth && !(c.flags & 1)) ++g_cv_depth_by_htile;
-            if (planes.stencil && has_stencil && !(c.flags & 2)) ++g_cv_stencil_by_htile;
-            if (c.htile && has_stencil && !planes.stencil) ++g_cv_stencil_kept;
-            if (aspects != (has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT)) ++g_cv_aspects[kind];
-            if (!aspects) return true;
-            if (r->htile_clear_pending) {  // an older HTILE clear from the fill path goes first
-                r->htile_clear_pending = false;
-                float dval;
-                std::memcpy(&dval, &r->htile_clear_depth, 4);
-                clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
-            }
-        }
-        first = std::min(first, r->layers - 1);
-        count = std::min(std::max(count, 1u), r->layers - first);
-        // A depth clear of the same layers as the owed one, of other planes
-        // (the depth alone after both): one clear of both planes, each to
-        // the value its newest clear gave it.
-        VkClearDepthStencilValue ds{planes.depth_value, planes.stencil_value};
-        if (r->view_clear) {
-            const bool layers_cover = first <= r->view_clear_first && first + count >= r->view_clear_first + r->view_clear_count;
-            const bool covers = (aspects & r->view_clear_aspects) == r->view_clear_aspects && layers_cover;
-            if (covers) {
-                ++g_vc_merged;
-            } else if (c.depth && first == r->view_clear_first && count == r->view_clear_count) {
-                if (!(aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) ds.depth = r->view_clear_value.depthStencil.depth;
-                if (!(aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ds.stencil = r->view_clear_value.depthStencil.stencil;
-                aspects |= r->view_clear_aspects;
-                ++g_vc_merged_planes;
-            } else {
-                view_clear_apply_locked(*r, kVcwOlder);
-            }
-        }
-        // Copies left unmade (BBHOST_COPY_ELIDE): the clear owed from here overwrites the
-        // image whole (every layer) or in part.
-        if (copy_elide_live()) copy_elide_touch_locked(r->base, first == 0 && count >= r->layers ? copy_elide::kOverwrite : copy_elide::kWrite);
-        if (!r->view_clear) g_view_clear_list.push_back(r->base);
-        r->view_clear = true;
-        r->view_clear_load = false;
-        r->view_clear_aspects = aspects;
-        r->view_clear_first = first;
-        r->view_clear_count = count;
-        if (c.depth) {
-            r->view_clear_value.depthStencil = ds;
-        } else {
-            std::memcpy(r->view_clear_value.color.float32, c.rgba, sizeof(c.rgba));
-            note_fill_last(*r, r->base, rt_size_bytes(*r), c.rgba);
-        }
-        ++g_vc_set;
-        {
-            const copy_census::As census_part(first == 0 && count >= r->layers ? copy_census::kTouchClear : copy_census::kTouchClearPart);
-            rt_written(*r);
-        }
-        g_cv_by_image[r->base].last_write = r->last_write;
-        return true;
+    // Owed until the image is next used (lazy clears, above): an older clear of
+    // it that this one does not cover is made first.
+    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    DepthClearPlanes planes;
+    if (c.depth) {
+        planes = depth_clear_planes(c);
+        const bool has_stencil = r->format != VK_FORMAT_D32_SFLOAT && r->format != VK_FORMAT_D16_UNORM;
+        aspects = 0;
+        if (planes.depth) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (planes.stencil && has_stencil) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (planes.depth && !(c.flags & 1)) ++g_cv_depth_by_htile;
+        if (planes.stencil && has_stencil && !(c.flags & 2)) ++g_cv_stencil_by_htile;
+        if (c.htile && has_stencil && !planes.stencil) ++g_cv_stencil_kept;
+        if (aspects != (has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT)) ++g_cv_aspects[kind];
+        if (!aspects) return true;
     }
-    if (!c.depth) {
-        if (copy_elide_live()) copy_elide_touch_locked(r->base, first == 0 && count >= r->layers ? copy_elide::kOverwrite : copy_elide::kWrite);
-        clear_image_locked(*r, c.rgba, first, count);
-        note_fill_last(*r, r->base, rt_size_bytes(*r), c.rgba);
+    first = std::min(first, r->layers - 1);
+    count = std::min(std::max(count, 1u), r->layers - first);
+    // A depth clear of the same layers as the owed one, of other planes (the
+    // depth alone after both): one clear of both planes, each to the value its
+    // newest clear gave it.
+    VkClearDepthStencilValue ds{planes.depth_value, planes.stencil_value};
+    if (r->view_clear) {
+        const bool layers_cover = first <= r->view_clear_first && first + count >= r->view_clear_first + r->view_clear_count;
+        const bool covers = (aspects & r->view_clear_aspects) == r->view_clear_aspects && layers_cover;
+        if (covers) {
+            ++g_vc_merged;
+        } else if (c.depth && first == r->view_clear_first && count == r->view_clear_count && !r->view_clear_parts.n) {
+            if (!(aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) ds.depth = r->view_clear_value.depthStencil.depth;
+            if (!(aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ds.stencil = r->view_clear_value.depthStencil.stencil;
+            aspects |= r->view_clear_aspects;
+            ++g_vc_merged_planes;
+        } else {
+            view_clear_apply_locked(*r, kVcwOlder);
+        }
+    }
+    // Copies left unmade (BBHOST_COPY_ELIDE): the clear owed from here overwrites
+    // the image whole (every layer) or in part.
+    if (copy_elide_live()) copy_elide_touch_locked(r->base, first == 0 && count >= r->layers ? copy_elide::kOverwrite : copy_elide::kWrite);
+    if (!r->view_clear) g_view_clear_list.push_back(r->base);
+    r->view_clear = true;
+    r->view_clear_load = false;
+    r->view_clear_aspects = aspects;
+    r->view_clear_first = first;
+    r->view_clear_count = count;
+    r->view_clear_parts = {};
+    if (c.depth) {
+        r->view_clear_value.depthStencil = ds;
+    } else {
+        std::memcpy(r->view_clear_value.color.float32, c.rgba, sizeof(c.rgba));
+    }
+    ++g_vc_set;
+    {
         const copy_census::As census_part(first == 0 && count >= r->layers ? copy_census::kTouchClear : copy_census::kTouchClearPart);
         rt_written(*r);
-        g_cv_by_image[r->base].last_write = r->last_write;
-        return true;
     }
-    // An HTILE clear an earlier fill left for this target's next draw is
-    // older than this one: it goes first.
-    if (r->htile_clear_pending) {
-        r->htile_clear_pending = false;
-        float dval;
-        std::memcpy(&dval, &r->htile_clear_depth, 4);
-        clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
-    }
-    const DepthClearPlanes planes = depth_clear_planes(c);
-    const bool has_stencil = r->format != VK_FORMAT_D32_SFLOAT && r->format != VK_FORMAT_D16_UNORM;
-    if (planes.depth && !(c.flags & 1)) ++g_cv_depth_by_htile;
-    if (planes.stencil && has_stencil && !(c.flags & 2)) ++g_cv_stencil_by_htile;
-    if (c.htile && has_stencil && !planes.stencil) ++g_cv_stencil_kept;
-    if (!planes.depth || (has_stencil && !planes.stencil)) ++g_cv_aspects[kind];
-    if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);  // (no copy of a depth target is left unmade)
-    clear_depth_layers_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, first, count);
-    const copy_census::As census_part(first == 0 && count >= r->layers ? copy_census::kTouchClear : copy_census::kTouchClearPart);
-    rt_written(*r);
     g_cv_by_image[r->base].last_write = r->last_write;
     return true;
 }
 
-void host_gpu_clear_view_check_begin(const GpuClearView& c, const GpuClearViewResult& expect) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    if (g_ccheck.active) ccheck_count(kCoNoFill, "another clear token came first");
-    g_ccheck.active = true;
-    g_ccheck.view = c;
-    g_ccheck.expect = expect;
+// ---- kept clears (host/kept_clears.h) ----
+// The planes a target's format holds, as a clear's Part has them.
+std::uint32_t planes_of(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT ? 3 : 1;
 }
 
-void host_gpu_clear_view_check_end() {
+// Where a clear's view begins in memory - its image's base, as a draw that
+// binds the view finds it (clear_view_target_locked) - and what of that image
+// it covers.
+std::uint64_t clear_view_base(const GpuClearView& c) {
+    if (c.depth) return static_cast<std::uint64_t>(c.z_read_base) << 8;
+    const bool linear_general = ((c.color[4] >> 7) & 1) != 0;
+    return (static_cast<std::uint64_t>(c.color[0]) << 8) | (linear_general ? (c.color[3] & 0xff) : 0u);
+}
+std::uint32_t clear_view_layers(const GpuClearView& c) { return (((c.depth ? c.depth_view : c.color[3]) >> 13) & 0x7ff) + 1; }
+kept_clears::Part clear_view_part(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    kept_clears::Part p;
+    p.first = first;
+    p.count = count;
+    if (!c.depth) {
+        p.image = {c.color[1], c.color[2], c.color[4], c.extent, 0};
+        p.bytes = (static_cast<std::uint64_t>(c.color[2] & 0x3fffff) + 1) * 64 * format_bytes_per_pixel(cb_format(CbInfo::from(c.color[4]))) *
+                  clear_view_layers(c);
+        return p;
+    }
+    p.image = {c.z_info, c.stencil_info, c.depth_size, c.extent, 1};
+    const VkFormat df = db_format(c.z_info, c.stencil_info);
+    const DepthClearPlanes planes = depth_clear_planes(c);
+    p.planes = ((planes.depth ? 1u : 0u) | (planes.stencil ? 2u : 0u)) & planes_of(df);
+    p.bytes = static_cast<std::uint64_t>((c.depth_size & 0x7ff) + 1) * 8 * (((c.depth_size >> 11) & 0x7ff) + 1) * 8 * (df == VK_FORMAT_D16_UNORM ? 2 : 4) *
+              clear_view_layers(c);
+    if (c.rect[2] && c.rect[3]) {  // of layer 0 (clear_depth_rect_locked)
+        std::copy(std::begin(c.rect), std::end(c.rect), p.rect.begin());
+        p.first = 0;
+        p.count = 1;
+    }
+    return p;
+}
+
+// Past these a clear makes its image at once: one resource's clears that never
+// cover each other (parts at ever new places), and places whose resources'
+// ends are never told.
+constexpr std::size_t kKeptMostThere = 64, kKeptMostPlaces = 4096;
+
+// A clear whose view has no image: kept with its resource.
+bool keep_clear_locked(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    const std::uint64_t base = clear_view_base(c);
+    const std::uint32_t gen = c.gen ? c.gen : static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    const kept_clears::Part part = clear_view_part(c, first, count);
+    if (!part.planes) return true;  // of a plane its format does not have: nothing to clear
+    ++g_kept_n.kept;
+    if (g_kept.add(base, gen, part, c, g_kept_n.covered)) {
+        ++g_kept_n.resources;
+        // What the memos of its views remember - the texture's own image, or none - is not what a view of it finds
+        // from here on (texture_view_uncached).
+        bump_view_epoch();
+        tex_event(base, part.bytes, "a clear of 0x%llx (generation %u) kept: no image yet", static_cast<unsigned long long>(base), gen);
+    }
+    if (g_kept.count(base, gen) > kKeptMostThere || g_kept.places() > kKeptMostPlaces) kept_clears_make_locked(base, gen, kKeptMany);
+    return true;
+}
+}  // namespace
+
+namespace gpu {
+bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use) {
+    if (!g_kept.any(base)) return false;
+    if (!gen) gen = static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    const std::vector<kept_clears::Table<GpuClearView>::Kept> kept = g_kept.take(base, gen);  // (first: the look-ups below come here again)
+    if (kept.empty()) return false;
+    const copy_census::As census_as(copy_census::kTouchClear);
+    // The look-ups are the clears', not the attachments of the draw that asks.
+    const bool attachments = t_elide_lookup, memo_hit = g_target_memo_hit;
+    t_elide_lookup = false;
+    std::uint32_t layers = 1;
+    for (const auto& k : kept) layers = std::max(layers, clear_view_layers(k.clear));
+    RtImage* r = nullptr;
+    std::size_t ran = 0;
+    for (const auto& k : kept) {
+        const GpuClearView& c = k.clear;
+        std::uint32_t first = 0, count = 0;
+        r = clear_view_target_locked(c, true, &first, &count, layers);
+        if (!r) {
+            ++g_kept_n.no_image;
+            continue;
+        }
+        if (!ran && c.depth && !(k.part.whole_slices() && !k.part.first && k.part.count >= r->layers && k.part.planes == planes_of(r->format))) {
+            // What none of them reaches of a new depth image starts at the first one's values (a new colour image starts
+            // at zero, rt_image).
+            const DepthClearPlanes p = depth_clear_planes(c);
+            clear_depth_layers_locked(*r, true, true, p.depth_value, p.stencil_value, 0, r->layers);
+        }
+        clear_view_run_locked(c, r, first, count);
+        ++ran;
+    }
+    r = find_render_target(base);
+    if (ran && r) {
+        g_kept_n.ran[use] += ran;
+        ++g_kept_n.images[use];
+        // A sampled view and a copy take an image as it is; a draw's pass takes the clear as its load op.
+        if (r->view_clear && (use == kKeptTexture || use == kKeptCopy)) view_clear_apply_locked(*r, use == kKeptTexture ? kVcwTexture : kVcwCopy);
+        static const char* const kUse[kKeptUses] = {"a draw", "a texture", "a copy", "more clears than are kept"};
+        tex_event(base, rt_size_bytes(*r), "0x%llx %ux%u x%u format %d made for %s: %zu clears kept for generation %u run on it",
+                  static_cast<unsigned long long>(base), r->width, r->height, r->layers, static_cast<int>(r->format), kUse[use], ran, gen);
+        static int logs = 0;  // under g.mu
+        if (logs++ < 16) {
+            host_log("render: %s target 0x%llx %ux%u x%u format %d first used by %s: %zu clears kept for generation %u run on its new image",
+                     r->depth ? "depth" : "colour", static_cast<unsigned long long>(base), r->width, r->height, r->layers,
+                     static_cast<int>(r->format), kUse[use], ran, gen);
+        }
+    }
+    t_elide_lookup = attachments;
+    g_target_memo_hit = memo_hit;
+    return ran != 0;
+}
+
+std::vector<KeptColour> kept_clears_for_own_image_locked(std::uint64_t base, std::uint64_t bytes, std::uint32_t gen) {
+    std::vector<KeptColour> out;
+    if (!g_kept.places()) return out;
+    const std::vector<std::uint64_t> places = g_kept.places(base, std::max<std::uint64_t>(bytes, 1));
+    if (places.empty()) return out;
+    if (!gen) gen = static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    for (const std::uint64_t place : places) {
+        for (const auto& k : g_kept.take(place, gen)) {
+            if (k.clear.depth) {
+                ++g_kept_n.no_image;
+                continue;
+            }
+            ++g_kept_n.own_image;
+            KeptColour c;
+            c.place = place;
+            c.format = cb_format(CbInfo::from(k.clear.color[4]));
+            c.first = k.part.first;
+            c.count = k.part.count;
+            std::copy(std::begin(k.clear.rgba), std::end(k.clear.rgba), std::begin(c.rgba));
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen) {
+    if (!g_kept.places()) return;
+    for (const std::uint64_t base : g_kept.places(src, bytes)) kept_clears_make_locked(base, src_gen, kKeptCopy);
+    if (g_kept.places(dst, bytes).empty()) return;
+    if (!dst_gen) dst_gen = static_cast<std::uint32_t>(rt_resource_gen(dst, 1));
+    g_kept_n.copied_over += g_kept.overwrite(dst, bytes, dst_gen);
+    for (const std::uint64_t base : g_kept.places(dst, bytes)) kept_clears_make_locked(base, dst_gen, kKeptCopy);
+}
+}  // namespace gpu
+
+namespace {
+bool clear_view_locked(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
+    const copy_census::As census_as(copy_census::kTouchClear);
+    const int kind = clear_view_kind(c);
+    std::uint32_t first = 0, count = 0;
+    const std::size_t before = g_rts.size();
+    // Only an image that is already there is cleared. A resource nothing has
+    // used yet keeps the clear, and its first use makes the image by it
+    // (keep_clear_locked): what is cleared and never used - most of YEBIS's
+    // targets, once each; two 64x64 depth views ~200 times a second in the
+    // world - gets none.
+    RtImage* r = clear_view_target_locked(c, false, &first, &count);
+    if (r && apply) r = clear_view_target_locked(c, true, &first, &count);
+    if (out) {
+        out->image = r;
+        out->first_layer = first;
+        out->layers = count;
+        out->created = apply && g_rts.size() > before;
+    }
+    if (!apply) return r != nullptr;
+    if (!r) {
+        ++g_cv_none[kind];
+        return !count || keep_clear_locked(c, first, count);  // (no slices: a view the host cannot clear, whose token is never written)
+    }
+    ++g_cv_run[kind];
+    if (g_rts.size() > before) ++g_cv_made[kind];
+    return clear_view_run_locked(c, r, first, count);
+}
+}  // namespace
+
+bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
     std::lock_guard<GpuMutex> lk(g.mu);
-    if (g_ccheck.active) ccheck_count(kCoNoFill, "the walk moved on");
-    g_ccheck.active = false;
+    return g.ok && clear_view_locked(c, apply, out);
 }
 
 std::string host_gpu_clear_view_report() {
@@ -23487,24 +22698,28 @@ std::string host_gpu_clear_view_report() {
     for (int k = 0; k < kCvKinds; ++k) {
         if (!g_cv_run[k] && !g_cv_none[k]) continue;
         char buf[200];
-        std::snprintf(buf, sizeof(buf), " %s %llu (images made %llu, no image yet so by address %llu, one aspect only %llu);", kClearViewKindName[k],
+        std::snprintf(buf, sizeof(buf), " %s %llu (images made %llu, no image yet %llu, one aspect only %llu);", kClearViewKindName[k],
                       static_cast<unsigned long long>(g_cv_run[k]), static_cast<unsigned long long>(g_cv_made[k]),
                       static_cast<unsigned long long>(g_cv_none[k]), static_cast<unsigned long long>(g_cv_aspects[k]));
         out += buf;
     }
-    std::string checks;
-    for (int k = 0; k < kCvKinds; ++k) {
-        std::string row;
-        for (int o = 0; o < kCoOutcomes; ++o) {
-            if (!g_ccheck_counts[k][o]) continue;
-            row += " " + std::string(kClearCheckName[o]) + " " + std::to_string(g_ccheck_counts[k][o]) + ",";
-        }
-        if (!row.empty()) checks += " [" + std::string(kClearViewKindName[k]) + ":" + row + "]";
+    if (g_kept_n.kept || g_kept_n.no_image) {
+        const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        const KeptCounts& k = g_kept_n;
+        const std::uint64_t ran = std::accumulate(std::begin(k.ran), std::end(k.ran), std::uint64_t{0});
+        const std::uint64_t still = g_kept.clears(), told = k.covered + ran + k.copied_over + k.gone + k.own_image + k.no_image + still;
+        host_log("render: clears with no image yet: %llu kept for %llu resources: covered by a later one %llu; run at the first use %llu, "
+                 "making %llu images for a draw, %llu for a texture, %llu for a copy, %llu for more clears than are kept; under a copy of the "
+                 "whole image %llu; gone with their resource %llu; for the texture's own image, a shader's store or an upload coming "
+                 "%llu; no image to be had %llu; still kept %llu at %zu places%s",
+                 n(k.kept), n(k.resources), n(k.covered), n(ran), n(k.images[kKeptDraw]), n(k.images[kKeptTexture]), n(k.images[kKeptCopy]),
+                 n(k.images[kKeptMany]), n(k.copied_over), n(k.gone), n(k.own_image), n(k.no_image), n(still), g_kept.places(),
+                 told == k.kept ? "" : (" - AND " + std::to_string(static_cast<std::int64_t>(k.kept - told)) + " NOT ACCOUNTED FOR").c_str());
     }
     if (g_cv_run[kCvDsvHtile] || g_cv_run[kCvDsv]) {
         host_log("render: depth clear tokens as GX leaves them (HTILE's fill whatever the flags): %llu cleared the stencil with the depth "
                  "(HTILE words with the stencil state, a depth-only clear), %llu the depth on a stencil-only clear; %llu depth-only "
-                 "clears of HTILE words without the stencil state kept a stencil the fill path cleared",
+                 "clears of HTILE words without the stencil state kept the stencil",
                  static_cast<unsigned long long>(g_cv_stencil_by_htile), static_cast<unsigned long long>(g_cv_depth_by_htile),
                  static_cast<unsigned long long>(g_cv_stencil_kept));
     }
@@ -23527,6 +22742,12 @@ std::string host_gpu_clear_view_report() {
                  static_cast<unsigned long long>(g_vc_transfer), static_cast<unsigned long long>(g_vc_sampled),
                  static_cast<unsigned long long>(g_vc_flushes), static_cast<unsigned long long>(g_vc_merged),
                  static_cast<unsigned long long>(g_vc_merged_planes), static_cast<unsigned long long>(g_vc_dropped));
+        if (const std::uint64_t made = g_rect_clears.load(); g_vc_parts || made) {
+            host_log("render: depth clears of a part of an image: %llu owed, %llu times all of it together and so one clear "
+                     "(BBHOST_GX_CLEAR_PARTS=0: none), %llu made by themselves",
+                     static_cast<unsigned long long>(g_vc_parts), static_cast<unsigned long long>(g_vc_parts_joined),
+                     static_cast<unsigned long long>(made));
+        }
         std::string why;
         for (int w = 0; w < kVcwCount; ++w) {
             if (!g_vc_why[w]) continue;
@@ -23553,6 +22774,13 @@ std::string host_gpu_clear_view_report() {
             images += buf + whys + ");";
         }
         host_log("render: lazy clears by image, the most made by transfer:%s", images.c_str());
+        if (g_cp_passes) {
+            host_log("render: colour clears by a pass of their own (BBHOST_CLEAR_PASS): %llu images in %llu passes (%llu of them along with "
+                     "another's), %.1f million pixels not drawn a flip",
+                     static_cast<unsigned long long>(g_cp_images), static_cast<unsigned long long>(g_cp_passes),
+                     static_cast<unsigned long long>(g_cp_along),
+                     static_cast<double>(g_cp_texels) / 1e6 / static_cast<double>(std::max<std::uint64_t>(hle_video_flip_count(), 1)));
+        }
     }
     if (g_cv_by_image.size()) {
         std::string cost;
@@ -23578,19 +22806,7 @@ std::string host_gpu_clear_view_report() {
         }
         host_log("render: clear tokens' cost:%s largest by bytes:%s", cost.c_str(), images.c_str());
     }
-    std::string imageless;
-    for (const auto& [base, e] : g_ccheck_imageless) {
-        const GpuClearView& c = e.second;
-        auto it = g_rts.find(base);
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), " 0x%llx x%llu (z_info %08x stencil_info %08x size %08x view %08x extent %ux%u: %s);",
-                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(e.first), c.z_info, c.stencil_info, c.depth_size,
-                      c.depth_view, c.extent >> 16, c.extent & 0xffff,
-                      it == g_rts.end() ? "no image now" : it->second.depth ? "a depth image now" : "a colour image now");
-        imageless += buf;
-    }
-    if (!imageless.empty()) host_log("render: depth views cleared with no image there:%s", imageless.c_str());
-    return "clear tokens:" + (out.empty() ? std::string(" none;") : out) + (checks.empty() ? "" : " checked against the fill path:" + checks);
+    return "clear tokens:" + (out.empty() ? std::string(" none;") : out);
 }
 
 std::uint64_t host_gpu_ring_place(const void* data, std::size_t bytes, std::size_t align) {
@@ -23746,100 +22962,58 @@ static void log_draw_state(const GpuDraw& d, const GpuDrawInputs& in) {
 namespace {
 }  // namespace
 
-// Tessellated draws. The game's
-// particles - fire, item glints, the lamp's travel light, blood mist - are
-// patches of one control point: the LS writes the particle to LDS, the HS
-// writes constant tessellation factors, and the domain shader reads the
-// particle back and places one corner of a camera-facing quad per domain
-// coordinate. Vulkan's tessellation stages would need the LDS traffic turned
-// into patch variables; the shape is simple enough to emulate instead:
-//   1. the LS runs as a compute pass over the control points, its LDS a
-//      buffer (TessRole::LsCompute), and
-//   2. the draw runs as a triangle list of domain_level x domain_level quads a
-//      patch, the domain shader its vertex shader (TessRole::Domain) reading
-//      that buffer; the HS is not run - its factors are VGT_HOS_MAX_TESS_LEVEL.
-// Other shapes (several control points, other domains, indirect draws) still
-// fail, logged once each.
+// Tessellated draws, on the host's tessellator (Vulkan's tessellation stages).
+// The game's particles - fire, item glints, the lamp's travel light, blood
+// mist - are patches of one control point: the LS writes the particle to LDS,
+// the HS writes constant tessellation factors, and the domain shader reads
+// the particle back and places one corner of a camera-facing quad per domain
+// coordinate. The LS is the pipeline's vertex stage and its control point
+// travels as stage attributes, the control stage is made for the hull
+// shader's constant factors, the domain shader is the evaluation stage. The
+// game's own hull draws (several control points: the Forbidden Woods' meshes)
+// run its hull shader as the control stage (tess_prepare_locked, the native
+// hull pipelines). Other shapes (other domains, indirect draws), a device
+// without a tessellator and factors that are not constants are refused,
+// logged once each.
 namespace {
-// The LDS ring the tessellation LS pass writes (tess_ls_pass_locked): a
-// region for each recording with tessellated draws in it, 16 regions of
-// 16 MiB.
-constexpr std::uint64_t kTessRegions = 16;
-constexpr std::uint64_t kTessRegionBytes = 16ull << 20;
-constexpr std::uint64_t kTessRingBytes = kTessRegions * kTessRegionBytes;
-
-// Where the ring is and the LDS of the last tessellated draws in it, for the
-// device-fault report (gpu::tess_lds_describe, host/tess_lds.h): which draw's
-// LDS a faulting address is in or just past. Its own lock: the report can come
-// while the renderer's is held.
-std::mutex g_tess_lds_mu;
-std::uint64_t g_tess_ring_address = 0;
-// A ring that grows (tess_ring_grows): each region a buffer of its own, made
-// when no region made so far is free; their addresses, for the same report.
-std::uint64_t g_tess_region_address[kTessRegions] = {};
-std::uint32_t g_tess_regions_made = 0;
-constexpr std::size_t kTessLdsUses = 32;
-TessLdsUse g_tess_lds_uses[kTessLdsUses];
-std::uint64_t g_tess_lds_next = 0;
-
 struct TessDraw {
     std::uint32_t count = 0, level = 1;
-    // The LS pass tess_ls_pass_locked ran for it (the compute pipeline's
-    // inputs), for the recipe of the pipeline that draws it; lsp_cp_built:
-    // the command processor built its compute pipeline for this draw.
-    bool lsp_used = false, lsp_cp_built = false;
-    const CachedProgram* lsp_ls = nullptr;
-    const FetchProgram* lsp_fetch = nullptr;
-    std::uint32_t lsp_rsrc1 = 0, lsp_rsrc2 = 0;
-    // Drawn by the host's tessellator, with the hull shader's own
-    // factors, instead of the topology the domain prologue invents.
+    // Drawn by the host's tessellator, with the hull shader's own factors.
     bool hw = false;
     std::uint32_t control_points = 1;
     float outer[4] = {1, 1, 1, 1}, inner[2] = {1, 1};
-    // BBHOST_TESS_HW=2: and the LS is the pipeline's own vertex stage, so
-    // there is no compute pass and no buffer between them.
+    // The LS is the pipeline's own vertex stage, so there is no compute pass
+    // and no buffer between them (the particles: not the game's own hull).
     bool attrs = false;
     std::uint32_t attr_vec4s = 8;
     std::uint64_t ls_va = 0, ls_fetch_va = 0;
     std::uint32_t ls_rsrc1 = 0, ls_rsrc2 = 0;
     std::uint32_t ls_user[16] = {};
-    std::uint64_t lds_address = 0, hs_va = 0;
-    // The bytes of the ring from lds_address this draw was given: the end
-    // its stages' LDS accesses are checked against (StageParams::lds_bytes).
-    std::uint32_t lds_bytes = 0;
+    std::uint64_t hs_va = 0;
     float clamp_lo = 1.0f, clamp_hi = 1.0f;  // VGT_HOS_MIN/MAX_TESS_LEVEL
-    // What the domain prologue needs to leave a patch out (tess_patch_cull):
-    // the row of the projection in the domain shader's own constants that
-    // gives clip w, and where a patch sits in the region.
-    float cull_w[4] = {0, 0, 0, 0};
-    std::uint32_t patch_stride = 0, patch_base = 0;
     // The game's own hull shader as the control stage (gx_hull_layout): the
     // Forbidden Woods' meshes. `count` is then control points, not patches.
     // Every patch has an LDS window of its own, and the tessellation
     // constants describe one patch; the hull and domain shaders read them
     // through a constant-buffer descriptor (slot 0x13) no GX object fills,
-    // so the LS pass places them in the ring and puts their V# there.
+    // so the native pipeline's lifts fold them where each stage reads them.
     bool hull = false;
     std::uint32_t window = 0, hs_rsrc1 = 0, hs_rsrc2 = 0;
     // The draw's instances: the trees are instanced, and the LS reads each
-    // one's transform by its instance id. The LS pass runs the points once
-    // per instance and the draw is one patch list of all of them, so
-    // gl_PrimitiveID still names a window.
+    // one's transform by its instance id.
     std::uint32_t instances = 1, first_instance = 0;
-    std::uint32_t first_point = 0;  // the chunk's first point (index-buffer position), a whole number of patches in
+    std::uint32_t first_point = 0;  // the draw's first point (index-buffer position)
     bool quads = true, cw = true;
     int spacing = 0;
     std::uint32_t tess_constants[12] = {};
     std::uint32_t tess_vsharp[4] = {};
     std::uint32_t hs_user[16] = {};
-    // The game's hull as a native pipeline (DrawState::tess_native): no LS
-    // pass, the draw is the game's patch list.
+    // The game's hull as a native pipeline (DrawState::tess_native): the draw
+    // is the game's patch list.
     bool native = false;
     std::uint32_t tess_cb[2] = {};  // DrawState::tess_cb: the domain shader's and the hull's
-    // For draw captures: the ring lds_address is in, and the game's own draw
-    // (its index buffer and base vertex; count, instances and first point above).
-    VkBuffer lds_buffer = VK_NULL_HANDLE;
-    std::uint64_t lds_ring_address = 0;
+    // For draw captures: the game's own draw (its index buffer and base
+    // vertex; count, instances and first point above).
     std::uint64_t index_va = 0;
     std::uint32_t index_type = 0;
     std::int32_t base_vertex = 0;
@@ -23847,16 +23021,15 @@ struct TessDraw {
 thread_local const TessDraw* t_tess = nullptr;
 
 // Native hull pipelines (TessDraw::native). The programs a native pipeline was
-// refused for, by tess_native_signature - their draws keep the LS pass - and
-// the single draws refused (kTessNativeMisses of those refuse the programs
-// too); and draw_impl's answer to the attempt it was given, nothing of which
-// it recorded: why it refused, and whether only for that draw.
-constexpr std::uint32_t kTessNativeRefused = 0x80000000u, kTessNativeMisses = 64;
+// refused for, by tess_native_signature - their draws are not drawn; a single
+// draw's refusal (a constant buffer that did not bind, no descriptor set) is
+// never held against them, and their next draw is tried again - and draw_impl's
+// answer to the attempt it was given, nothing of which it recorded: why it
+// refused, and whether only for that draw.
 std::mutex g_tess_native_mu;
-std::unordered_map<std::uint64_t, std::uint32_t> g_tess_native_misses;  // under g_tess_native_mu
+std::unordered_set<std::uint64_t> g_tess_native_refused;  // under g_tess_native_mu
 thread_local const char* t_tess_native_refusal = nullptr;
 thread_local bool t_tess_native_this_draw = false;
-thread_local bool t_tess_native_pending = false;  // ... because a worker is still building its pipeline
 // Every constant buffer a stage's translation binds resolved to a buffer.
 bool every_buffer_bound(const gcn::StageParams& p, const gcn::TranslateResult& meta) {
     return meta.buffers.empty() || p.cb_valid == (1u << meta.buffers.size()) - 1;
@@ -23864,11 +23037,8 @@ bool every_buffer_bound(const gcn::StageParams& p, const gcn::TranslateResult& m
 bool tess_native_refuse(const char* why, bool this_draw_only = false) {
     t_tess_native_refusal = why;
     t_tess_native_this_draw = this_draw_only;
-    t_tess_native_pending = false;
     return false;
 }
-// Its native pipeline is being built (queue_native_pipeline): this draw
-// takes the LS pass, and the programs are not held against it.
 // Geometry-shader draws (gs_draw): draw_impl is drawing one as its own
 // pipeline, and its answer - why it refused, nothing of the draw recorded.
 thread_local bool t_gs_draw = false;
@@ -23896,11 +23066,6 @@ std::string gs_program_name(const GxDrawObjects& o, const GpuDrawInputs* in) {
     return b;
 }
 
-bool tess_native_wait() {
-    tess_native_refuse("its native pipeline is being built", true);
-    t_tess_native_pending = true;
-    return false;
-}
 const GpuDrawInputs* tess_gx(const GpuDraw& d);
 // The programs a hull draw runs: its LS, hull and domain shader, and its window.
 std::uint64_t tess_native_signature(const GpuDraw& d, const TessDraw& t) {
@@ -24010,7 +23175,7 @@ std::vector<std::string> shader_passes(const std::string& ps) {
     return out;
 }
 struct ContentTess {
-    std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native, domain_level;
+    std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native;
     float outer[4], inner[2];
     std::uint32_t constants[12], cb[2];
     std::uint64_t ls, hs, fetch;
@@ -24070,7 +23235,6 @@ ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxF
     t.window = s.tess_window;
     t.shape = (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2;
     t.native = s.tess_native;
-    t.domain_level = s.domain_level;
     std::memcpy(t.outer, s.tess_outer, sizeof(t.outer));
     std::memcpy(t.inner, s.tess_inner, sizeof(t.inner));
     std::memcpy(t.constants, s.tess_constants, sizeof(t.constants));
@@ -24110,7 +23274,7 @@ std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
         d += std::string(d.empty() ? "" : ", ") + "depth/stencil/cull (" + what + ")";
     }
     const ContentTess &x = a.tess, &y = b.tess;
-    add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.domain_level != y.domain_level || x.attrs != y.attrs, "tess flags");
+    add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.attrs != y.attrs, "tess flags");
     add(x.control_points != y.control_points, "control points");
     add(x.attr_vec4s != y.attr_vec4s, "attr vec4s");
     add(x.ls_rsrc1 != y.ls_rsrc1 || x.ls_rsrc2 != y.ls_rsrc2, "LS rsrc");
@@ -24271,7 +23435,6 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     // then the control points, patch constants, stride and first edge factor).
     s.prim = 9;
     primitive_topology(s.prim, s.topo, s.rect);
-    s.domain_level = 0;
     s.tess_hw = true;
     s.tess_hull = true;
     s.tess_native = true;
@@ -24936,14 +24099,6 @@ namespace {
 // from the patch's centre to the points around its edge (gcn/translate.cpp).
 std::uint32_t tess_vertices_a_patch(std::uint32_t level) { return level <= 1 ? 6u : 12u * level; }
 
-// How fine a patch may be drawn: one quad, which is what a hull shader that
-// writes factors of 1 asks for exactly. BBHOST_TESS_LEVEL raises it, to work
-// on the freeze the finer levels bring.
-const std::uint32_t kTessLevelCap = [] {
-    const char* e = std::getenv("BBHOST_TESS_LEVEL");
-    return e ? static_cast<std::uint32_t>(std::clamp(std::atoi(e), 1, 8)) : 1u;
-}();
-
 // How finely a patch is tessellated is the hull shader's business: it writes
 // the factors to the tessellation-factor ring, and VGT_HOS_MAX/MIN_TESS_LEVEL
 // only clamp them. The hull shaders behind these patches write one constant
@@ -25148,7 +24303,6 @@ bool gx_hull_layout(const GpuDraw& d, const GpuDrawInputs& gi, TessDraw& t) {
     const std::uint32_t ls_stride = ls[7], cp_stride = hs[12], npc = hs[11];
     if (hs[9] != in_cp || hs[10] != out_cp || in_cp != out_cp || in_cp < 1 || in_cp > 32) return false;
     if (!ls_stride || ls_stride % 16 || ls_stride > 0x400 || cp_stride % 16 || cp_stride > 0x400 || npc > 64) return false;
-    if (!(g.subgroup_stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) return false;  // exec is a ballot
     const std::uint32_t inputs = in_cp * ls_stride, outputs = out_cp * cp_stride, consts = npc * 16;
     // TessellationDataConstantBuffer for a threadgroup of one patch.
     const std::uint32_t tc[9] = {ls_stride, cp_stride, 1, inputs, consts, inputs + outputs, outputs, 0, hs[15]};
@@ -25177,7 +24331,7 @@ bool gx_hull_layout(const GpuDraw& d, const GpuDrawInputs& gi, TessDraw& t) {
 // tess_plan's checks and the fields they give, nothing counted or logged: null
 // when the draw is planned, else why not (kTessNoPoints: no whole patch, which
 // is refused without a word). `hull`: the game's own hull may be planned
-// (gx_hull_layout) - the draw pool's commits plan none (tess_list_prepare).
+// (gx_hull_layout).
 const char kTessNoPoints[] = "no control points";
 const char* tess_plan_why(const GpuDraw& d, TessDraw& t, bool hull) {
     const GpuDrawInputs* gi = tess_gx(d);
@@ -25240,11 +24394,10 @@ bool tess_plan(const GpuDraw& d, TessDraw& t) {
 
 // The host tessellator's answers by hull shader (its program's hash): the
 // factors it writes as constants (hs_constant_factors: tess_hw_locked; all 0
-// where they are not constants) and the outer and inner factor the emulation
-// draws by (hs_constant_factor: tess_level_locked). Made by the command
-// processor's draws, each part once, under the programs' write lock; the draw
-// pool's commits read them under the readers' lock (tess_list_prepare), and a
-// part not made yet stops the commit - the draw in order makes it.
+// where they are not constants) and the outer and inner factor
+// (hs_constant_factor: tess_level_locked, for the counts). Made by the command
+// processor's draws, each part once (the command processor's alone: the draw
+// pool commits no tessellated draw).
 struct TessHsAnswers {
     std::array<float, 6> hw{};
     std::pair<float, float> level{};
@@ -25262,7 +24415,7 @@ std::uint32_t tess_level_of(const TessDraw& t, const std::pair<float, float>& f)
     return static_cast<std::uint32_t>(std::clamp(std::ceil(c), 1.0f, 8.0f));
 }
 // The host tessellator's factors `f` for `t` (tess_hw_locked): false where they
-// are not constants (the emulated path).
+// are not constants (the draw refused).
 bool tess_hw_of(TessDraw& t, const std::array<float, 6>& f) {
     if (f[0] <= 0.0f) return false;
     // The hardware clamps what the hull shader asks for.
@@ -25271,62 +24424,38 @@ bool tess_hw_of(TessDraw& t, const std::array<float, 6>& f) {
     for (int k = 0; k < 2; ++k) t.inner[k] = std::clamp(f[4 + k], lo, hi);
     return true;
 }
-// BBHOST_TESS_HW (tess_hw_locked): 0 the emulation, 1 the LS in its own
-// compute pass, 2 (the default) the LS as the pipeline's vertex stage.
-int tess_hw_want() {
-    static const int want = [] {
-        const char* e = std::getenv("BBHOST_TESS_HW");
-        return e ? std::atoi(e) : 2;
-    }();
-    return want;
-}
 
-// Pass 1: the LS over the draw's control points, into a region of the LDS ring.
 // Cells a side for this draw's patches: the hull shader's constant factor,
-// clamped as the hardware clamps it. BBHOST_TESS_LEVEL=<n> overrides it.
+// clamped as the hardware clamps it (the counts' and logs').
 std::uint32_t tess_level_locked(const TessDraw& t) {
-    static const std::uint32_t level_env = [] {
-        const char* e = std::getenv("BBHOST_TESS_LEVEL");
-        return e ? static_cast<std::uint32_t>(std::clamp(std::atoi(e), 1, 8)) : 0u;
-    }();
-    if (level_env) return level_env;
     CachedProgram* hs = program_at(t.hs_va);
     if (!hs) return 1;
     TessHsAnswers* a = nullptr;
     if (const auto it = g_tess_hs.find(hs->hash); it != g_tess_hs.end() && it->second.has_level) a = &it->second;
     if (!a) {
         const std::pair<float, float> f = hs_constant_factor(gcn::decode(hs->words.data(), hs->words.size()));
-        {
-            cache_rw::Write cw(cache_rw::kPrograms);  // the pool's commits read it whole (tess_list_prepare)
-            a = &g_tess_hs[hs->hash];
-            a->level = f;
-            a->has_level = true;
-        }
+        a = &g_tess_hs[hs->hash];
+        a->level = f;
+        a->has_level = true;
         host_log("render: tessellation factors %g outer, %g inner from %s at 0x%llx%s", f.first, f.second, hs->name.c_str(),
                  static_cast<unsigned long long>(t.hs_va), f.first > 0 ? "" : " (not constant: one quad a patch)");
     }
     return tess_level_of(t, a->level);
 }
 
-// BBHOST_TESS_HW=1 draws these patches with the host's own
-// tessellator instead of the topology the domain prologue invents. It needs
-// the device to support tessellation and the hull shader's factors to be
-// constants in it, which is what these hull shaders write; anything else keeps
-// the emulated path.
+// These patches drawn with the host's own tessellator. It needs the device to
+// support tessellation and the hull shader's factors to be constants in it,
+// which is what these hull shaders write; anything else is refused.
 bool tess_hw_locked(TessDraw& t) {
-    // On by default where the device has a tessellator: it draws the patches
-    // the emulation had to refuse (90% of them), it ends the frames that
-    // washed out, and with the LS as the pipeline's vertex stage it costs
-    // nothing measurable - 11.99 ms of main-loop work a frame against 12.14
-    // for the emulation, which is inside the run-to-run spread.
-    // BBHOST_TESS_HW=0 goes back to the emulation, 1 keeps the LS in its own
-    // compute pass (which costs 8 ms), 2 is the default.
-    const int want = tess_hw_want();
-    if (want <= 0 || !g.has_tessellation) return false;
-    t.attrs = want >= 2;
+    // A device with a tessellator: it draws the patches the grid domain (gone)
+    // had to refuse - 90% of them - and with the LS as the pipeline's vertex
+    // stage costs nothing measurable. Without one, or with factors that are
+    // not constants, the draw is refused (tess_prepare_locked).
+    if (!g.has_tessellation) return false;
+    t.attrs = true;
     if (t.hull) {
         // The game's own hull: its factors are its business, and its LDS is
-        // a buffer the LS pass writes.
+        // its stages' inputs and outputs (the native pipeline).
         t.attrs = false;
         return true;
     }
@@ -25338,15 +24467,12 @@ bool tess_hw_locked(TessDraw& t) {
         std::array<float, 6> f{};
         const bool ok = hs_constant_factors(gcn::decode(hs->words.data(), hs->words.size()), f.data());
         if (!ok) f.fill(0.0f);
-        {
-            cache_rw::Write cw(cache_rw::kPrograms);  // the pool's commits read it whole (tess_list_prepare)
-            a = &g_tess_hs[hs->hash];
-            a->hw = f;
-            a->has_hw = true;
-        }
+        a = &g_tess_hs[hs->hash];
+        a->hw = f;
+        a->has_hw = true;
         host_log("render: host tessellation for %s at 0x%llx: factors %g %g %g %g outer, %g %g inner%s", hs->name.c_str(),
                  static_cast<unsigned long long>(t.hs_va), f[0], f[1], f[2], f[3], f[4], f[5],
-                 ok ? "" : " (not constant: the emulated path)");
+                 ok ? "" : " (not constant: its draws are refused)");
     }
     return tess_hw_of(t, a->hw);
 }
@@ -25377,12 +24503,12 @@ bool gx_ls_user_locked(const GpuDraw& d, const CachedProgram& ls, std::uint32_t 
     return true;
 }
 
-// Why a hull draw's LS pass gave up, the first times each reason comes up.
+// Why a hull draw's preparation gave up, the first times each reason comes up.
 bool tess_hull_refused(const char* why) {
     static std::mutex mu;
     static std::map<std::string, std::uint64_t> seen;
     std::lock_guard<std::mutex> lk(mu);
-    if (seen[why]++ < 2) host_log("render: the game's hull: no LS pass (%s)", why);
+    if (seen[why]++ < 2) host_log("render: the game's hull draw not prepared (%s)", why);
     return false;
 }
 
@@ -25407,166 +24533,17 @@ bool tess_hull_constants_locked(const GpuDraw& d, TessDraw& t) {
     return true;
 }
 
-// ---- The host tessellator's LS pass: its compute pipelines ----
-// One per LS program, fetch shader, resource registers and (with the game's
-// hull) window and control points. Built on the command processor at a draw's
-// first sight, or at the start from a recipe that recorded the pass
-// (ls_pass_prebuild), whichever comes first: the cache is shared, and a
-// pipeline once made is never destroyed (dispatches recorded with it keep it).
-struct LsPipe {
-    bool failed = false;
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    bool standin = false;  // unoptimized until bb-cs-optimize has built it (first_compute_pipeline)
-    std::uint64_t opt_seen = 0;
-    gcn::TranslateResult meta;
-    std::string name;
-    bool prebuilt = false;  // made from a recipe at the start
-};
-struct LsPassInputs {
-    const CachedProgram* ls = nullptr;
-    const FetchProgram* fetch = nullptr;
-    std::uint32_t rsrc1 = 0, rsrc2 = 0;
-    bool hull = false;
-    std::uint32_t window = 0, control_points = 0;
-};
-constexpr std::uint64_t kLsOptimizeTag = 0x15c0000000000000ull;  // its optimized build's key, apart from the dispatches'
-std::mutex g_ls_pipes_mu;
-std::unordered_map<std::uint64_t, std::shared_ptr<LsPipe>> g_ls_pipes;  // under g_ls_pipes_mu
-std::atomic<std::uint64_t> g_ls_pipes_prebuilt{0}, g_ls_pipes_prebuilt_failed{0}, g_ls_pipes_taken{0}, g_ls_pipes_cp_built{0};
-std::uint64_t ls_pipe_key(const LsPassInputs& in) {
-    const std::uint64_t fetch_hash = in.fetch ? in.fetch->hash : 0;
-    const std::uint32_t rs[4] = {in.rsrc1, in.rsrc2, in.hull ? in.window : 0u, in.hull ? in.control_points : 0u};
-    return fnv1a(rs, sizeof(rs), fnv1a(&fetch_hash, 8, in.ls->hash ^ 0x15c0ull));
-}
-// The pipeline itself, with no lock held: the LS translated as a compute
-// shader that runs the fetch shader's loads, its module, the pipeline.
-std::shared_ptr<LsPipe> ls_pipe_build(const LsPassInputs& in, std::uint64_t key) {
-    auto pl = std::make_shared<LsPipe>();
-    pl->name = in.ls->name + "-ls";
-    const gcn::Program prog = gcn::decode(in.ls->words.data(), in.ls->words.size());
-    gcn::Program fprog;
-    if (in.fetch) fprog = gcn::decode(in.fetch->words.data(), in.fetch->words.size());
-    gcn::TranslateOptions o;
-    o.stage = gcn::Stage::Compute;
-    o.tess_role = gcn::TranslateOptions::TessRole::LsCompute;
-    o.rsrc1 = in.rsrc1;
-    o.rsrc2 = in.rsrc2;
-    o.cs_threads[0] = 64;
-    o.fetch = in.fetch ? &fprog : nullptr;
-    o.exec_known = g.exec_known;
-    o.tess_lds_bound = tess_lds_bound();
-    if (in.hull) {
-        o.tess_window = in.window;
-        o.tess_patch_control_points = in.control_points;
-    }
-    pl->meta = translate_cached(prog, o);
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (!prog.errors.empty() || !pl->meta.ok()) {
-        host_log("render: tessellation LS %s: %s", pl->name.c_str(),
-                 !prog.errors.empty() ? prog.errors[0].what.c_str() : pl->meta.errors[0].c_str());
-        pl->failed = true;
-    } else if (!make_module(pl->meta.spirv, module)) {
-        pl->failed = true;
-    } else {
-        dump_spirv(pl->name, pl->meta.spirv);
-        pl->pipeline = first_compute_pipeline(module, key ^ kLsOptimizeTag, pl->name, pl->meta.spirv, pl->standin, pl->name);
-        if (!pl->pipeline) pl->failed = true;
-        vkDestroyShaderModule(g.device, module, nullptr);
-    }
-    return pl;
-}
-// Declared with the pipeline manifest (gpu's own namespace, where the recipes are).
-}  // namespace
-namespace gpu {
-namespace {
-std::string ls_pass_report() {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "the tessellator's LS passes: %llu compute pipelines built from recipes at the start (%llu failed), %llu of them taken by draws, "
-                  "%llu built by the command processor",
-                  static_cast<unsigned long long>(g_ls_pipes_prebuilt.load()), static_cast<unsigned long long>(g_ls_pipes_prebuilt_failed.load()),
-                  static_cast<unsigned long long>(g_ls_pipes_taken.load()), static_cast<unsigned long long>(g_ls_pipes_cp_built.load()));
-    return buf;
-}
-constexpr std::size_t kLsPassesMax = 16;  // a recipe's LS passes kept at most
-bool recipe_attach_ls_pass(PipelineRecipe& r) {
-    if (!t_tess || !t_tess->lsp_used || !t_tess->lsp_ls || r.ls_passes.size() >= kLsPassesMax) return false;
-    const TessDraw& t = *t_tess;
-    const std::uint64_t fetch_hash = t.lsp_fetch ? t.lsp_fetch->hash : 0;
-    for (const PipelineRecipe::LsPassRecord& p : r.ls_passes) {
-        if (p.ls.hash == t.lsp_ls->hash && (p.has_fetch ? p.fetch.hash : 0) == fetch_hash && p.rsrc1 == t.lsp_rsrc1 && p.rsrc2 == t.lsp_rsrc2 &&
-            p.hull == t.hull && (!t.hull || (p.window == t.window && p.control_points == t.control_points))) {
-            return false;  // this pass is in it already
-        }
-    }
-    PipelineRecipe::LsPassRecord p;
-    p.ls = *t.lsp_ls;
-    p.has_fetch = t.lsp_fetch != nullptr;
-    if (t.lsp_fetch) p.fetch = *t.lsp_fetch;
-    p.rsrc1 = t.lsp_rsrc1;
-    p.rsrc2 = t.lsp_rsrc2;
-    p.hull = t.hull;
-    p.window = t.hull ? t.window : 0u;
-    p.control_points = t.hull ? t.control_points : 0u;
-    r.ls_passes.push_back(std::move(p));
-    return true;
-}
-void ls_pass_prebuild(const PipelineRecipe& r) {
-    std::vector<PipelineRecipe::LsPassRecord> passes;
-    {
-        std::lock_guard<std::mutex> lk(g_pmanifest.mu);  // a draw may add a pass meanwhile (recipe_attach_ls_pass)
-        passes = r.ls_passes;
-    }
-    for (const PipelineRecipe::LsPassRecord& p : passes) {
-        if (p.ls.words.empty()) continue;
-        LsPassInputs in;
-        in.ls = &p.ls;
-        in.fetch = p.has_fetch ? &p.fetch : nullptr;
-        in.rsrc1 = p.rsrc1;
-        in.rsrc2 = p.rsrc2;
-        in.hull = p.hull;
-        in.window = p.window;
-        in.control_points = p.control_points;
-        const std::uint64_t key = ls_pipe_key(in);
-        {
-            std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-            if (g_ls_pipes.count(key)) continue;
-        }
-        std::shared_ptr<LsPipe> pl = ls_pipe_build(in, key);
-        pl->prebuilt = true;
-        (pl->failed ? g_ls_pipes_prebuilt_failed : g_ls_pipes_prebuilt).fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-        g_ls_pipes.emplace(key, std::move(pl));  // a draw's build that came first stays
-    }
-}
-}  // namespace
-}  // namespace gpu
-namespace {
-
-bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
+bool tess_prepare_locked(const GpuDraw& d, TessDraw& t) {
     const GpuDrawInputs* plan_gx = tess_gx(d);
     t.hw = tess_hw_locked(t);
     t.level = tess_level_locked(t);
-    if (t.hull && !t.hw) {
-        // Nothing but the host's tessellator can run the game's hull.
-        g_tess_refused.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    // A patch whose hull shader asks for a finer mesh than we draw is left
-    // out rather than drawn as one quad: its domain shader bends the patch
-    // around its middle (a ribbon), and the corners alone put the wrong shape
-    // on the screen - a flare that washes the frame out near a fire. Drawing
-    // the fan it asks for freezes the game a few seconds in, with the guest's
-    // own loop still running while it stops asking for frames and the
-    // renderer, the GPU and the presenting thread all idle, so the
-    // finer levels wait for that (BBHOST_TESS_LEVEL forces one).
-    if (t.level > kTessLevelCap && !t.hw) {
+    if (!t.hw) {
+        // Nothing but the host's tessellator draws a tessellated draw: no device we know lacks one, and every hull
+        // shader the game's particles run writes constant factors.
         g_tess_refused.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) == 0) {
-            host_log("render: patches asking for %u cells a side are not drawn (BBHOST_TESS_LEVEL=%u draws them)", t.level, t.level);
-        }
-        t.level = kTessLevelCap;
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 4)
+            host_log("render: a tessellated draw refused: %s", g.has_tessellation ? "its hull shader's factors are not constants" : "no tessellator on this device");
         return false;
     }
     // BBHOST_TESS_SKIP=<hash>[,<hash>]: leave those domain shaders' patches
@@ -25585,17 +24562,6 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
             plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8) : 0;
         CachedProgram* ds = program_at(ds_va);
         if (ds) {
-            static const bool zpass_trace = [] {
-                const char* e = std::getenv("BBHOST_ZPASS_TRACE");
-                return e && e[0] == '1';
-            }();
-            if (zpass_trace) {
-                static std::atomic<int> dlogs{0};
-                if (dlogs.fetch_add(1) < 60) {
-                    host_log("zpass: patches from %s at draw %llu (%u patches)", ds->name.c_str(),
-                             static_cast<unsigned long long>(hle_gnm_draw_count()), t.count);
-                }
-            }
             static std::set<std::string> seen;
             if (seen.size() < 64 && seen.insert(ds->name).second) {
                 host_log("render: tessellated patches from domain shader %s at 0x%llx, %u cells a side", ds->name.c_str(),
@@ -25650,7 +24616,7 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     t.index_type = d.index_type;
     t.base_vertex = d.gx ? static_cast<std::int32_t>(d.gx->base_vertex) : 0;
     if (t.hull) {
-        // The LS the pass runs, likewise.
+        // The LS (the vertex stage), likewise.
         t.ls_va = plan_gx ? (static_cast<std::uint64_t>(plan_gx->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->ls_pgm[0]) << 8)
                           : 0;
         t.ls_fetch_va = fetch_va;
@@ -25658,10 +24624,10 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         t.ls_rsrc2 = rsrc2;
         std::memcpy(t.ls_user, user, sizeof(t.ls_user));
     }
-    // The patch stride and base: as the tessellation constants' block left
-    // them when its V# came from a register file no draw fills (its read is
-    // gone with the file).
-    const std::uint64_t stride = 1024, base = 0;
+    // The patch stride: as the tessellation constants' block left it when its
+    // V# came from a register file no draw fills (its read is gone with the
+    // file).
+    const std::uint64_t stride = 1024;
 
     // A native hull pipeline draws the game's patch list itself, the LS its
     // vertex stage: no pass and no ring, only the tessellation constants the
@@ -25713,477 +24679,9 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         return true;
     }
 
-    LsPassInputs lin;
-    lin.ls = ls;
-    lin.fetch = fetch;
-    lin.rsrc1 = rsrc1;
-    lin.rsrc2 = rsrc2;
-    lin.hull = t.hull;
-    lin.window = t.window;
-    lin.control_points = t.control_points;
-    const std::uint64_t key = ls_pipe_key(lin);
-    std::shared_ptr<LsPipe> plp;
-    {
-        std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-        if (const auto it = g_ls_pipes.find(key); it != g_ls_pipes.end()) plp = it->second;
-    }
-    if (!plp) {
-        struct BuildTime {  // the stall line's compute pipelines
-            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-            ~BuildTime() { note_cp_compute_build(work_us_since(t0)); }
-        } build_time;
-        std::shared_ptr<LsPipe> built = ls_pipe_build(lin, key);
-        host_log("render: tessellation LS %s%s (%zu images)", built->name.c_str(), built->failed ? " failed" : " ready", built->meta.images.size());
-        g_ls_pipes_cp_built.fetch_add(1, std::memory_order_relaxed);
-        t.lsp_cp_built = true;
-        std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-        plp = g_ls_pipes.emplace(key, std::move(built)).first->second;  // one a worker finished meanwhile stays
-    } else if (plp->prebuilt && !plp->failed) {
-        static std::mutex seen_mu;
-        static std::unordered_set<std::uint64_t> seen;  // first takes only
-        std::lock_guard<std::mutex> lk(seen_mu);
-        if (seen.insert(key).second) g_ls_pipes_taken.fetch_add(1, std::memory_order_relaxed);
-    }
-    LsPipe& pl = *plp;
-    if (pl.standin) adopt_optimized_compute(key ^ kLsOptimizeTag, pl.pipeline, pl.standin, pl.opt_seen);
-    // The pass this draw ran, for the recipe of the pipeline that draws it.
-    t.lsp_used = true;
-    t.lsp_ls = ls;
-    t.lsp_fetch = fetch;
-    t.lsp_rsrc1 = rsrc1;
-    t.lsp_rsrc2 = rsrc2;
-    if (pl.failed) return false;
-    // Room for every control point and the invocations past the count
-    // (which write slack slots), at the larger of the LS's and the domain
-    // shader's strides as the tessellation constants give them (the V# in the
-    // domain shader's user SGPRs 8-11: LS stride, CP stride, patches, base,
-    // patch-constant size and base, patch stride).
-    // The game's own hull: a window a patch, the invocations past the count
-    // (up to a workgroup) in the windows after the last.
-    const std::uint64_t bytes = t.hull ? ((static_cast<std::uint64_t>(t.count) * t.instances + 64) / t.control_points + 2) * t.window + 256
-                                       : (static_cast<std::uint64_t>(t.count) + 64) * stride + base + 256;
-    // The ring belongs to the recordings in flight: a region has to hold its
-    // patches until the draw that reads them has run, and that draw can end up
-    // in a later command buffer than the dispatch. Each recording with
-    // tessellated draws takes the next region, and a region is reused only
-    // once the submission it went into and the two after it have run.
-    // Sharing one offset let a later dispatch overwrite patches an earlier
-    // draw had not read yet, which drew one effect with another's particles -
-    // huge quads across the screen. (Regions went round with the recordings,
-    // twice as many as submissions in flight, until 16 submissions in flight
-    // would have made them 8 MiB.)
-    //
-    // The ring grows as it is needed instead of being made whole at the
-    // first tessellated draw: each region is a buffer of its own, and a
-    // recording takes the region that has been free longest (its submission
-    // and the two after it have run), a new one while fewer than 16 are
-    // made, and only then waits for the oldest - so the ring holds as many
-    // regions as recordings in flight really use: 4-5 of the 16 (64-80 MiB
-    // of 256) over the tour's places on 4 and 6 GB budgets, where it grew
-    // first (small_vram). BBHOST_TESS_RING=whole makes it whole at the first
-    // tessellated draw, as before.
-    static DevBuffer ring;
-    constexpr std::uint64_t kRingBytes = kTessRingBytes;
-    constexpr std::uint64_t kRegions = kTessRegions;
-    constexpr std::uint64_t kRegionBytes = kTessRegionBytes;
-    struct Region {
-        std::uint64_t off = 0, serial = ~0ull;  // Gpu::record_serial of the recording it belongs to
-        std::uint64_t submission = 0;           // Gpu::flushes when that recording began: its submission serial
-        DevBuffer buf;                          // its own buffer, in a ring that grows
-    };
-    static Region regions[kRegions];
-    static std::uint64_t taken = 0;  // regions handed out
-    static Region* current = nullptr;
-    static const bool grows = [] {
-        const char* e = std::getenv("BBHOST_TESS_RING");
-        return !(e && std::strcmp(e, "whole") == 0);
-    }();
-    // Device-local: the stages behind it read and write it all draw long - the
-    // game's own hull shaders and their domain shaders, at up to 16 cells a
-    // side, cost 26 ms of GPU a frame in the Forbidden Woods with it in host
-    // memory. Host-visible only for BBHOST_TESS_DEBUG and
-    // BBHOST_DUMP_ON_BRIGHT, which read it back.
-    static const bool ring_read_back = std::getenv("BBHOST_TESS_DEBUG") || std::getenv("BBHOST_DUMP_ON_BRIGHT");
-    if (!grows && !ring.buffer) {
-        MemOwner own_mem("tessellation ring");
-        if (!create_dev_buffer(ring, kRingBytes, ring_read_back, ring_read_back)) return false;
-        std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-        g_tess_ring_address = ring.address;
-    }
-    if (bytes > kRegionBytes) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 4) {
-            host_log("render: a tessellated draw needs %llu bytes of LDS ring, more than a region's %llu: not drawn",
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(kRegionBytes));
-        }
-        return false;
-    }
-    begin_recording_locked();  // this recording's serial is the one the region belongs to
-    Region* region = current;
-    if (region && region->serial == g.record_serial && region->off + bytes > kRegionBytes) {
-        submit_locked();  // the next recording, with a region of its own
-        begin_recording_locked();
-    }
-    if (!region || region->serial != g.record_serial) {
-        if (!grows) {
-            region = &regions[taken++ % kRegions];
-            if (region->serial != ~0ull) wait_submission_locked(region->submission + 2);
-        } else {
-            Region* idle = nullptr;
-            Region* unmade = nullptr;
-            Region* oldest = nullptr;
-            for (Region& r : regions) {
-                if (!r.buf.buffer) {
-                    if (!unmade) unmade = &r;
-                    continue;
-                }
-                if ((r.serial == ~0ull || g.completed_submits > r.submission + 2) && (!idle || r.submission < idle->submission)) idle = &r;
-                if (!oldest || r.submission < oldest->submission) oldest = &r;
-            }
-            region = idle;
-            MemOwner own_mem("tessellation ring");
-            if (!region && unmade && create_dev_buffer(unmade->buf, kRegionBytes, ring_read_back, ring_read_back)) {
-                region = unmade;
-                std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-                g_tess_region_address[region - regions] = region->buf.address;
-                ++g_tess_regions_made;
-                host_log("render: tessellation LDS ring: region %u made (%llu MiB each)%s", g_tess_regions_made,
-                         static_cast<unsigned long long>(kRegionBytes >> 20), region->buf.in_host ? ", in host memory" : "");
-            }
-            if (!region) {
-                if (!oldest) return false;
-                wait_submission_locked(oldest->submission + 2);
-                region = oldest;
-            }
-            // One a shortage put in host memory is made again in video memory
-            // once there is room (it is free: nothing in flight reads it).
-            if (region->buf.in_host && vram_return_on() && vram_room_for(kRegionBytes)) {
-                DevBuffer nb;
-                MemOwner own_mem("tessellation ring");
-                if (create_dev_buffer(nb, kRegionBytes, ring_read_back, ring_read_back) && !nb.in_host) {
-                    defer_destroy(region->buf);
-                    region->buf = nb;
-                    std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-                    g_tess_region_address[region - regions] = region->buf.address;
-                } else if (nb.buffer) {
-                    defer_destroy(nb);
-                }
-            }
-        }
-        region->off = 0;
-        region->serial = g.record_serial;
-        region->submission = g.flushes;
-        current = region;
-    }
-    t.patch_stride = static_cast<std::uint32_t>(stride);
-    t.patch_base = static_cast<std::uint32_t>(base);
-    // (The projection's w row, t.cull_w, keeps its default: its V# came from a
-    // register file no draw fills.)
-    t.lds_address = (grows ? region->buf.address : ring.address + static_cast<std::uint64_t>(region - regions) * kRegionBytes) + region->off;
-    t.lds_buffer = grows ? region->buf.buffer : ring.buffer;            // what a capture or a native hull draw binds
-    t.lds_ring_address = grows ? region->buf.address : ring.address;    // that buffer's device address
-    t.lds_bytes = static_cast<std::uint32_t>(bytes);  // at most a region (checked above)
-    region->off = (region->off + bytes + 255) & ~255ull;
-    {
-        std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-        g_tess_lds_uses[g_tess_lds_next++ % kTessLdsUses] = {g_draw_rec_next, t.lds_address, bytes, t.hull ? t.window : 0u};
-    }
-    if (t.hull && !tess_hull_constants_locked(d, t)) return false;
-    if (!imports_whole()) {
-        // Window imports: the LS pass walks the page table for everything it
-        // reads and stores, so those windows (and the draw's indices) first.
-        const ImportSite site("the LS pass");
-        const auto import_path = [&](const gcn::ResourcePath& path, bool pointer, std::uint64_t min_bytes) {
-            std::uint32_t v[4]{};
-            if (!resolve_resource(path, user, pointer ? 2 : 4, v)) return;
-            const std::uint64_t base = v[0] | (static_cast<std::uint64_t>(pointer ? v[1] : (v[1] & 0xff)) << 32);
-            const std::uint32_t stride = pointer ? 0 : (v[1] >> 16) & 0x3fff;
-            const std::uint64_t bytes = pointer ? 0 : stride ? std::uint64_t{v[2]} * stride : v[2];
-            if (base) import_windows(base, std::min<std::uint64_t>(std::max(bytes, min_bytes), 64ull << 20));
-        };
-        for (const gcn::TranslateResult::BufferRead& r : pl.meta.read_buffers) {
-            import_path(r.path, r.pointer, r.pointer ? (r.max_dw ? r.max_dw * 4ull : 64ull << 10) : 16);
-        }
-        for (const gcn::ResourcePath& p : pl.meta.store_buffers) import_path(p, false, 16);
-        if (d.index_va) import_windows(d.index_va, static_cast<std::uint64_t>(t.count) * (d.index_type == 1 ? 4 : 2) + 64);
-    }
-
-    static thread_local StageImages images;
-    prefetch_stage_images(pl.meta, user, images);
-    if (g.queued + 1 >= kMaxQueued * kStageSlots) submit_locked();
-    begin_recording_locked();
-    transfer_flush_locked();
-    render_end_pass_locked();
-    if (g.depth_layouts) depth_layouts_for_images_locked(&images, 1, nullptr);  // a depth target the LS samples, read-only
-    gcn::StageParams params{};
-    params.l1_table = g.l1.address;
-    params.lds_address = t.lds_address;
-    params.lds_bytes = t.lds_bytes;
-    std::memcpy(params.user_sgpr, user, sizeof(params.user_sgpr));
-    params.vertex_formats[gcn::kTessIndexLo] = static_cast<std::uint32_t>(d.index_va);
-    params.vertex_formats[gcn::kTessIndexHi] = static_cast<std::uint32_t>(d.index_va >> 32);
-    params.vertex_formats[gcn::kTessCount] = t.count;
-    params.vertex_formats[gcn::kTessInstances] = t.hull ? t.instances : 1;
-    params.vertex_formats[gcn::kTessFirstInstance] = t.hull ? t.first_instance : 0;
-    params.vertex_formats[gcn::kTessFirstPoint] = t.hull ? t.first_point : 0;
-    params.vertex_formats[gcn::kTessIndexType] = d.index_type;
-    // VGT_INDX_OFFSET: the GX inputs'.
-    params.vertex_formats[gcn::kTessBaseVertex] = d.gx ? static_cast<std::uint32_t>(d.gx->base_vertex) : 0;
-    VkDescriptorBufferInfo ubi{};
-    alloc_params_slot_locked(params, ubi);
-    VkDescriptorSet set = alloc_set_locked();
-    if (!set) return false;
-    std::vector<VkWriteDescriptorSet> writes;
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = gcn::kBindingParams;
-    w.descriptorCount = 1;
-    w.descriptorType = params_descriptor_type();
-    w.pBufferInfo = set_cache_on() ? &g_params_desc : &ubi;
-    writes.push_back(w);
-    std::vector<VkDescriptorImageInfo> infos;
-    infos.reserve(pl.meta.images.size() + pl.meta.samplers.size() + 1);
-    bind_stage_images(set, pl.meta, images, writes, infos, pl.name.c_str());
-    vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    // BBHOST_TESS_CLEAR=1: zero the region first, so a patch the LS does not
-    // write draws as a degenerate quad instead of whatever the ring held.
-    static const bool clear_region = [] {
-        const char* e = std::getenv("BBHOST_TESS_CLEAR");
-        return e && e[0] == '1';
-    }();
-    if (clear_region) {
-        vkCmdFillBuffer(g_cmd(), ring.buffer, t.lds_address - ring.address, bytes, 0);
-        VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        fb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr, 0,
-                             nullptr);
-    }
-    vkCmdBindPipeline(g_cmd(), VK_PIPELINE_BIND_POINT_COMPUTE, pl.pipeline);
-    const std::uint32_t params_offset = static_cast<std::uint32_t>(ubi.offset);
-    vkCmdBindDescriptorSets(g_cmd(), VK_PIPELINE_BIND_POINT_COMPUTE, g.pipe_layout, 0, 1, &set, set_cache_on() ? 1 : 0, &params_offset);
-    vkCmdDispatch(g_cmd(), (t.count * (t.hull ? t.instances : 1) + 63) / 64, 1, 1);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    // The ring is read by the vertex stage, or with the host's tessellator by
-    // its control and evaluation stages (BBHOST_BARRIER_MASKS).
-    const VkPipelineStageFlags readers =
-        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (barrier_masks_fixed() && g.has_tessellation ? VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
-                                                                                                    VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT
-                                                                                              : 0u);
-    vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, readers, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    // BBHOST_TESS_DEBUG=4: where each patch of a draw lands on the screen,
-    // to find the one that fills the frame. The domain shader builds a world
-    // position out of the patch's three rows and the domain coordinate -
-    // component k is row k dotted with (u, v, dword 2, dword 3), dwords 0-3
-    // being the offsets - and projects it with the matrix in its own
-    // constants, so the same arithmetic here gives the quad's size in clip
-    // space. Read a flip later, when the LS pass has certainly run, rather
-    // than flushing the GPU for every draw.
-    static const int scan = [] {
-        const char* e = std::getenv("BBHOST_TESS_DEBUG");
-        return e ? std::atoi(e) : 0;
-    }();
-    if (ring.map && (scan == 4 || g_dump_patches.load(std::memory_order_relaxed))) {
-        struct Pending {
-            std::uint64_t at, flip, cb;
-            std::uint32_t count, stride;
-            std::string name, ds;
-        };
-        static std::deque<Pending> pending;
-        const std::uint64_t flip = hle_video_flip_count();
-        static std::uint64_t scanned_flip = 0;
-        const std::uint64_t cb_va = d.gx ? static_cast<std::uint64_t>(d.gx->vs_user[4]) | (static_cast<std::uint64_t>(d.gx->vs_user[5] & 0xfff) << 32) : 0;
-        const std::uint64_t ds_at = d.gx ? (static_cast<std::uint64_t>(d.gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(d.gx->vs_pgm[0]) << 8) : 0;
-        CachedProgram* ds_prog = program_at(ds_at);
-        pending.push_back({t.lds_address, flip, cb_va, t.count, static_cast<std::uint32_t>(stride), pl.name,
-                           ds_prog ? ds_prog->name : std::string("?")});
-        // Scan a flip's draws together, once that flip is over and the GPU
-        // has been waited for: a region is another draw's a dozen recordings
-        // later, so reading one late reads somebody else's patches.
-        if (flip == scanned_flip || pending.front().flip >= flip) return true;
-        scanned_flip = flip;
-        flush_locked();
-        while (!pending.empty() && pending.front().flip < flip) {
-            const Pending p = pending.front();
-            pending.pop_front();
-            float m[16] = {};
-            if (!p.cb || !hle_kernel_va_mapped(p.cb, sizeof(m))) continue;
-            std::memcpy(m, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(p.cb)), sizeof(m));
-            const auto* region = static_cast<const std::uint8_t*>(ring.map) + (p.at - ring.address);
-            float worst = 0.0f, worst_w = 0.0f;
-            std::uint32_t worst_k = 0, all_zero = 0;
-            for (std::uint32_t k = 0; k < p.count; ++k) {
-                const auto* f = reinterpret_cast<const float*>(region + static_cast<std::size_t>(k) * p.stride);
-                bool zero = true;
-                for (std::uint32_t w = 0; w < p.stride / 4 && zero; ++w) zero = f[w] == 0.0f;
-                if (zero) {
-                    ++all_zero;
-                    continue;
-                }
-                float lo_x = 1e30f, hi_x = -1e30f, lo_y = 1e30f, hi_y = -1e30f, near_w = 1e30f;
-                bool ok = true;
-                for (int corner = 0; corner < 4 && ok; ++corner) {
-                    const float cu = (corner & 1) ? 0.5f : -0.5f, cv = (corner & 2) ? 0.5f : -0.5f;
-                    float c[3] = {};
-                    for (int r = 0; r < 3; ++r) {
-                        const float* row = f + 12 + r * 4;
-                        c[r] = row[0] * (f[0] + cu) + row[1] * (f[1] + cv) + row[2] * f[2] + row[3] * f[3];
-                    }
-                    const float x = m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + m[3];
-                    const float y = m[4] * c[0] + m[5] * c[1] + m[6] * c[2] + m[7];
-                    const float w = m[12] * c[0] + m[13] * c[1] + m[14] * c[2] + m[15];
-                    ok = std::isfinite(x) && std::isfinite(y) && std::isfinite(w);
-                    lo_x = std::min(lo_x, x / w);
-                    hi_x = std::max(hi_x, x / w);
-                    lo_y = std::min(lo_y, y / w);
-                    hi_y = std::max(hi_y, y / w);
-                    near_w = std::min(near_w, w);
-                }
-                const float screens = std::max(hi_x - lo_x, hi_y - lo_y) * 0.5f;  // 1.0 is the whole frame
-                // Skip the ones the near cull drops: what is left is a quad
-                // that is genuinely enormous at a normal distance.
-                if (near_w < 2.0f) continue;
-                if (ok && std::isfinite(screens) && screens > worst) {
-                    worst = screens;
-                    worst_w = near_w;
-                    worst_k = k;
-                }
-            }
-            if (g_dump_patches.load(std::memory_order_relaxed)) {
-                // Raw patches of the flip the watch flagged, for reading back
-                // offline: a header a draw, then its region.
-                static FILE* out = nullptr;
-                static std::uint64_t out_flip = 0;
-                if (!out || out_flip != p.flip) {
-                    if (out) std::fclose(out);
-                    char path[96];
-                    std::snprintf(path, sizeof(path), "build/patches-%llu.bin", static_cast<unsigned long long>(p.flip));
-                    out = std::fopen(path, "wb");
-                    out_flip = p.flip;
-                    if (out) host_log("dump: the patches of flip %llu -> %s", static_cast<unsigned long long>(p.flip), path);
-                }
-                if (out) {
-                    char head[96] = {};
-                    std::snprintf(head, sizeof(head), "%s %s %u %u", p.name.c_str(), p.ds.c_str(), p.count, p.stride);
-                    std::fwrite(head, 1, sizeof(head), out);
-                    std::fwrite(m, 1, sizeof(m), out);  // the projection its constants hold
-                    std::fwrite(region, 1, static_cast<std::size_t>(p.count) * p.stride, out);
-                    std::fflush(out);
-                }
-            }
-            if (all_zero) {
-                static std::atomic<int> zlogs{0};
-                if (zlogs.fetch_add(1) < 20) {
-                    host_log("tess scan: flip %llu %s: %u of %u patches were left unwritten by the LS pass",
-                             static_cast<unsigned long long>(p.flip), p.name.c_str(), all_zero, p.count);
-                }
-            }
-            if (worst > 3.0f) {
-                const auto* f = reinterpret_cast<const float*>(region + static_cast<std::size_t>(worst_k) * p.stride);
-                host_log("tess scan: flip %llu %s -> %s, %u patches: patch %u covers %.1f screens, nearest corner w %g; dwords "
-                         "%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
-                         static_cast<unsigned long long>(p.flip), p.name.c_str(), p.ds.c_str(), p.count, worst_k, worst, worst_w, f[0], f[1],
-                         f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17],
-                         f[18], f[19], f[20], f[21], f[22], f[23], f[24], f[25], f[26], f[27]);
-            }
-        }
-        while (pending.size() > 4096) pending.pop_front();
-    }
-    // BBHOST_TESS_DEBUG=1: the first draws' control points as the LS wrote them.
-    static const bool debug = [] {
-        const char* e = std::getenv("BBHOST_TESS_DEBUG");
-        return e && e[0] == '1';
-    }();
-    static int debug_logs = 0;
-    if (debug && debug_logs < 12) {
-        ++debug_logs;
-        flush_locked();
-        const auto* f = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(ring.map) + (t.lds_address - ring.address));
-        const auto* u = reinterpret_cast<const std::uint32_t*>(f);
-        host_log("tess debug: %s count %u level %u index 0x%llx (type %u) base vertex %d stride %llu; point 0: %g %g %g %g | %g %g %g %g | "
-                 "%g %g %g %g | %g %g %g %g | %08x %08x %08x %08x",
-                 pl.name.c_str(), t.count, t.level, static_cast<unsigned long long>(d.index_va), d.index_type, d.gx ? static_cast<int>(d.gx->base_vertex) : 0,
-                 static_cast<unsigned long long>(stride), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12],
-                 f[13], f[14], f[15], u[16], u[17], u[18], u[19]);
-        for (std::uint32_t k = 0; k < t.count && k < 4; ++k) {
-            const float* q = f + k * stride / 4;
-            host_log("tess debug:   point %u: pivot %g %g %g %g; rows %g %g %g %g / %g %g %g %g / %g %g %g %g", k, q[0], q[1], q[2], q[3],
-                     q[12], q[13], q[14], q[15], q[16], q[17], q[18], q[19], q[20], q[21], q[22], q[23]);
-        }
-    }
-    return true;
+    // (The game's hull draws only natively: host_gpu_draw sends no other here.)
+    return false;
 }
-
-// The tessellation diagnostics that act on a draw in order (logs, scans, skips,
-// a forced level, no tessellated draws at all): with any of them set the draw
-// pool commits none (tess_list_prepare).
-bool tess_diagnostics_on() {
-    static const bool on = [] {
-        for (const char* v : {"BBHOST_TESS_SKIP", "BBHOST_TESS_ONLY", "BBHOST_TESS_PROBE", "BBHOST_TESS_DEBUG", "BBHOST_TESS_LEVEL",
-                              "BBHOST_TESS_WATCH", "BBHOST_ZPASS_TRACE", "BBHOST_TESS_HULL_TRACE"}) {
-            const char* e = std::getenv(v);
-            if (e && *e) return true;
-        }
-        const char* t = std::getenv("BBHOST_TESS");
-        return t && t[0] == '0';
-    }();
-    return on;
-}
-
-// Stage 4's S4: the TessDraw a draw pool thread's commit draws a tessellated
-// draw with (lists_commit) - what tess_plan and tess_ls_pass_locked give its
-// draw in order, for the one kind the pool takes: a particle draw on the host's
-// tessellator whose LS is the pipeline's vertex stage (TessDraw::attrs), for
-// which the draw in order records and makes nothing before draw_impl. The hull
-// shader's factors, the programs and the fetch shader are the command
-// processor's (read under the readers' lock the commit holds); one not made yet
-// stops the commit (kRunStopProgram, local: the draw in order makes it). False,
-// with no stop, for every other kind: the game's own hull, the LS pass
-// (BBHOST_TESS_HW under 2, a device with no tessellator), factors that are not
-// constants (the emulation), a diagnostic on - the draw is the command
-// processor's.
-bool tess_list_prepare(const GpuDraw& d, TessDraw& t) {
-    t = TessDraw{};
-    const GpuDrawInputs* gi = tess_gx(d);
-    if (!gi || !d.gx_objects || tess_diagnostics_on() || tess_hw_want() < 2 || !g.has_tessellation) return false;
-    if (tess_plan_why(d, t, false)) return false;  // (the game's hull is never planned here)
-    const CachedProgram* hs = program_at(t.hs_va);
-    if (!hs) return false;  // (stopped where it is not made yet)
-    const auto it = g_tess_hs.find(hs->hash);
-    if (it == g_tess_hs.end() || !it->second.has_hw || !it->second.has_level) {
-        run_part_stop(kRunStopProgram);
-        return false;
-    }
-    t.attrs = true;
-    t.hw = tess_hw_of(t, it->second.hw);
-    if (!t.hw) return false;  // the emulated path: the LS pass
-    t.level = tess_level_of(t, it->second.level);
-    const std::uint64_t ls_va = (static_cast<std::uint64_t>(gi->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(gi->ls_pgm[0]) << 8);
-    const CachedProgram* ls = program_at(ls_va);
-    if (!ls) return false;
-    if (ls->fetch_sgpr == -2) {  // a lazy field the draw in order fills
-        run_part_stop(kRunStopProgram);
-        return false;
-    }
-    if (ls->fetch_sgpr >= 0 && ls->fetch_sgpr + 1 < 16 && !fetch_program_at(d.gx_objects->fetch_va)) return false;
-    t.index_va = d.index_va;
-    t.index_type = d.index_type;
-    t.base_vertex = static_cast<std::int32_t>(gi->base_vertex);
-    t.attr_vec4s = 16;
-    t.ls_va = ls_va;
-    t.ls_fetch_va = d.gx_objects->fetch_va;
-    t.ls_rsrc1 = gi->ls_pgm[2];
-    t.ls_rsrc2 = gi->ls_pgm[3];
-    // t.ls_user stays 0: the draw in order's is SPI_SHADER_USER_DATA_LS from the
-    // register file, which no token draw's packets write (0 in every slot but
-    // those draw_impl builds from the GX records, in each of 1.7 M particle draws
-    // of a 16-place tour); draw_impl builds the LS's user data from its GX records
-    // over it.
-    return true;
-}
-
 
 // The LS's input (BBHOST_TESS_PROBE=1, once per domain shader): the V#s its
 // fetch shader loads from the vertex table (s_load_dwordx4 from a user-SGPR
@@ -26276,9 +24774,28 @@ void probe_ls_input(std::uint64_t fetch_va, const std::uint32_t* user, std::uint
 }  // namespace
 
 static bool draw_impl(const GpuDraw& d);
+// BBHOST_POST_TILES=compare: the pass of the sun shadow's blur the last draw_impl drew by tiles (-1: none); it is then drawn
+// whole as well, and compared (below).
+static thread_local int t_blur_drawn = -1;
+static void shadow_blur_compare(const GpuDraw& d);
+// BBHOST_GLOW_REGIONS=compare: the same for a pass of the glow: the target the last draw_impl drew by regions (0: none).
+static thread_local std::uint64_t t_glow_drawn = 0;
+static void glow_compare(const GpuDraw& d);
+// BBHOST_MERGE_DRAWS=compare: the picture the last draw_impl drew a pair's first draw into that may be drawn as one with its
+// second, and the one it drew such a pair into (0: none).
+static thread_local std::uint64_t t_merge_copied = 0, t_merge_drawn = 0;
+static void merge_compare_first(const GpuDraw& d);
+static void merge_compare(const GpuDraw& d);
+// BBHOST_GRADING_TABLE=compare: the picture the last draw_impl graded with the small table (0: none); it is then graded with
+// the game's as well, and compared (below).
+static thread_local std::uint64_t t_grading_drawn = 0;
+static void grading_compare(const GpuDraw& d);
+// BBHOST_MOTION_TILES=compare: the pass of the motion blur the last draw_impl drew by tiles (-1: none); it is then drawn whole as
+// well, and compared (below).
+static thread_local int t_motion_drawn = -1;
+static void motion_compare(const GpuDraw& d);
 
-// One tessellated draw (or one chunk of an instanced hull draw's
-// instances): its LS pass and its draw.
+// One tessellated draw: its preparation and its draw.
 static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     // BBHOST_TESS_HULL_TRACE=1: every draw the game's own hull runs for -
     // which, how many control points, and how far it got.
@@ -26288,42 +24805,29 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     }();
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        // A device that is gone draws nothing, and its draws are not the LS
-        // pass's failures: the RX 7600 XT's log put the 23,314 tessellated
-        // draws the game made after its device loss under "tessellation LS
-        // pass", which read as draws left out while the LS compiled.
+        // A device that is gone draws nothing, and its draws are not the
+        // tessellation's failures: the RX 7600 XT's log put the 23,314
+        // tessellated draws the game made after its device loss under them.
         if (!init_locked()) {
             draw_failed(kFailGpuGone);
             return false;
         }
-        if (!tess_ls_pass_locked(d, t)) {
+        if (!tess_prepare_locked(d, t)) {
             if (hull_trace && t.hull) {
-                host_log("tess hull: flip %llu HS 0x%llx %u points: LS pass failed", static_cast<unsigned long long>(hle_video_flip_count()),
+                host_log("tess hull: flip %llu HS 0x%llx %u points: not prepared", static_cast<unsigned long long>(hle_video_flip_count()),
                          static_cast<unsigned long long>(t.hs_va), t.count);
             }
             draw_failed(kFailTessLs);
             return false;
         }
     }
-    static const int tess_debug = [] {  // 2: the LS pass alone, no draw (a diagnostic)
-        const char* e = std::getenv("BBHOST_TESS_DEBUG");
-        return e ? std::atoi(e) : 0;
-    }();
-    if (tess_debug == 2) return true;
     GpuDraw dd = d;
     // The host's tessellator takes a patch list: one vertex a control point,
-    // and it decides the rest. The emulated path has to hand over every vertex
-    // of the topology it invents, and its LS pass has already resolved the
-    // index buffer into the ring, so it draws without one. With the LS as the
-    // vertex stage the draw is the draw the game asked for, index buffer and
-    // all.
-    // A native hull pipeline draws the game's patch list as it is: its index
-    // buffer, base vertex and instances.
-    if (!t.attrs && !t.native) dd.index_va = 0;
-    dd.index_count = t.native ? t.count
-                     : t.hull ? t.count * t.instances
-                     : t.hw   ? t.count * t.control_points
-                              : t.count * tess_vertices_a_patch(t.level);
+    // and it decides the rest. With the LS as the vertex stage the draw is the
+    // draw the game asked for, index buffer and all; a native hull pipeline
+    // draws the game's patch list as it is: its index buffer, base vertex and
+    // instances.
+    dd.index_count = t.native ? t.count : t.count * t.control_points;
     // BBHOST_TESS_DEBUG=7: record the draw with nothing to draw. Everything
     // it does apart from running vertices - its pipeline, its sets, its
     // parameters, its state - still happens.
@@ -26339,19 +24843,18 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     t_tess_constants = nullptr;
     t_tess = nullptr;
     if (t.native && t_tess_native_refusal) {
-        // Not drawn native, and nothing of it recorded: host_gpu_draw draws it
-        // through the LS pass.
+        // Not drawn native, and nothing of it recorded: host_gpu_draw counts
+        // it refused.
         count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it
         return false;
     }
     if (hull_trace && t.hull) {
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
-        host_log("tess hull: flip %llu at %.3f instances %u HS 0x%llx %u points (%u patches), index 0x%llx base %d, lds 0x%llx: %s%s",
+        host_log("tess hull: flip %llu at %.3f instances %u HS 0x%llx %u points (%u patches), index 0x%llx base %d: %s%s",
                  static_cast<unsigned long long>(hle_video_flip_count()), now.tv_sec + now.tv_nsec * 1e-9, d.instance_count, static_cast<unsigned long long>(t.hs_va), t.count,
                  t.count / t.control_points, static_cast<unsigned long long>(d.index_va),
-                 d.gx ? static_cast<int>(d.gx->base_vertex) : 0, static_cast<unsigned long long>(t.lds_address),
-                 ok ? "drawn" : "draw failed", t.native ? " (native pipeline)" : "");
+                 d.gx ? static_cast<int>(d.gx->base_vertex) : 0, ok ? "drawn" : "draw failed", t.native ? " (native pipeline)" : "");
     }
     count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it again
     g_tess_draws.fetch_add(1, std::memory_order_relaxed);
@@ -26363,18 +24866,10 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
         const std::uint32_t patches = t.count * t.instances / t.control_points;
         g_tess_hull_draws.fetch_add(1, std::memory_order_relaxed);
         g_tess_hull_patches.fetch_add(patches, std::memory_order_relaxed);
-        static std::atomic<int> logs{0};
-        if (t.native) {
-            static std::atomic<int> nlogs{0};
-            if (nlogs.fetch_add(1, std::memory_order_relaxed) < 4) {
-                host_log("render: the game's hull draws %u patches (%u points x %u instances) as a native pipeline: %s", patches, t.count,
-                         t.instances, ok ? "drawn" : "draw failed");
-            }
-        } else if (logs.fetch_add(1, std::memory_order_relaxed) < 4) {
-            host_log("render: the game's hull draws %u patches (%u points x %u instances) into %u bytes of LDS ring, windows of %u bytes, "
-                     "accesses %s: %s",
-                     patches, t.count, t.instances, t.lds_bytes, t.window, tess_lds_bound() ? "bounded" : "unchecked (BBHOST_TESS_LDS_BOUND=0)",
-                     ok ? "drawn" : "draw failed");
+        static std::atomic<int> nlogs{0};
+        if (nlogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            host_log("render: the game's hull draws %u patches (%u points x %u instances) as a native pipeline: %s", patches, t.count,
+                     t.instances, ok ? "drawn" : "draw failed");
         }
     }
     return ok;
@@ -26403,7 +24898,7 @@ bool host_gpu_draw(const GpuDraw& d) {
         }
     } mw_draw(d.gx_objects && d.gx_objects->middleware && d.gx_objects->records, d.gx_objects ? d.gx_objects->middleware : 0);
     // The wrapper's own draws (the gamma pass, the present draw): their vertex table's records and indices as known
-    // memory (BBHOST_WRAPPER_KNOWN) - the library mark alone, not a middleware draw's.
+    // memory - the library mark alone, not a middleware draw's.
     struct WrapperDraw {
         const bool on;
         explicit WrapperDraw(bool b) : on(b) {
@@ -26412,14 +24907,12 @@ bool host_gpu_draw(const GpuDraw& d) {
         ~WrapperDraw() {
             if (on) t_mw_lib = 0;
         }
-    } wrapper_draw(!mw_draw.on && d.gx_objects && d.gx_objects->state_from == kGxFromWrapper && mw_native::wrapper_known() != 0);
+    } wrapper_draw(!mw_draw.on && d.gx_objects && d.gx_objects->state_from == kGxFromWrapper);
     const ResolveKind resolve_kind(d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "token draw") : "packet draw");
     // The windows given since the last draw are this one's (host_gpu_draw_window).
     t_draw_windows.swap(t_given_windows);
     t_given_windows.clear();
-    // Under a SET_PREDICATION whose block already reads occluded: not drawn,
-    // as the PS4's command processor would skip it (occlusion.cpp).
-    if (!occlusion_draw_entry()) return true;
+    occlusion_draw_entry();  // counted as issued (occlusion.cpp)
     // Whether this is a tessellated draw at all: its GX inputs say so.
     {
         const GpuDrawInputs* gi = tess_gx(d);
@@ -26451,7 +24944,14 @@ bool host_gpu_draw(const GpuDraw& d) {
                 if (g_gs_refused[why]++ == 0) host_log("render: a draw that binds a geometry shader is not drawn: %s", why);
                 return true;
             }
-            return draw_impl(d);
+            const bool ok = draw_impl(d);
+            if (t_blur_drawn >= 0) shadow_blur_compare(d);
+            if (t_glow_drawn) glow_compare(d);
+            if (t_merge_copied) merge_compare_first(d);
+            if (t_merge_drawn) merge_compare(d);
+            if (t_grading_drawn) grading_compare(d);
+            if (t_motion_drawn >= 0) motion_compare(d);
+            return ok;
         }
     }
     count_own(g.draw_calls);
@@ -26484,102 +24984,58 @@ bool host_gpu_draw(const GpuDraw& d) {
             if (skip.second < 0 || seen++ == skip.second) return true;
         }
     }
-    // The game's hull as a native pipeline (BBHOST_LIFT_TESS bit 8): its patch
-    // list drawn whole, no LS pass, no ring, no chunks. Refused - a stage that
-    // does not lift, a constant buffer that does not bind - it goes on as below.
-    // While BBHOST_CAPTURE_DRAW is armed the hull draws keep the LS pass, which
-    // a capture describes (tools/drawreplay --native replays it natively).
-    if (t.hull && (g_lift_tess & kLiftTessNative) && !capture_wanted()) {
+    // The game's hull as a native pipeline: its patch list drawn whole. Refused - a stage that does not lift, a constant
+    // buffer that does not bind, its pipeline still being built by a worker - the draw is not drawn, counted and said.
+    // Refused for its programs, their later draws are not tried again; refused for that draw alone, the next is.
+    if (t.hull) {
         const std::uint64_t sig = tess_native_signature(d, t);
         bool refused = false;
         {
             std::lock_guard<std::mutex> lk(g_tess_native_mu);
-            const auto it = g_tess_native_misses.find(sig);
-            refused = it != g_tess_native_misses.end() && (it->second & kTessNativeRefused);
+            refused = g_tess_native_refused.count(sig) != 0;
         }
-        if (!refused) {
-            TessDraw n = t;
-            n.native = true;
-            if (const GxDrawRecords* rec = d.gx_objects ? d.gx_objects->records : nullptr) {
-                n.tess_cb[0] = tess_constants_where(rec->stage[kGxRecordSet0]);
-                n.tess_cb[1] = tess_constants_where(rec->stage[kGxRecordHs]);
+        if (refused) {
+            g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
+            draw_failed(kFailTessLs);
+            return false;
+        }
+        TessDraw n = t;
+        n.native = true;
+        if (const GxDrawRecords* rec = d.gx_objects ? d.gx_objects->records : nullptr) {
+            n.tess_cb[0] = tess_constants_where(rec->stage[kGxRecordSet0]);
+            n.tess_cb[1] = tess_constants_where(rec->stage[kGxRecordHs]);
+        }
+        t_tess_native_refusal = nullptr;
+        const bool ok = tess_draw_one(d, n);
+        const char* const why = t_tess_native_refusal;
+        t_tess_native_refusal = nullptr;
+        if (!why) return ok;
+        {  // (the log's lock held for the log alone)
+            g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
+            const bool for_good = !t_tess_native_this_draw;  // the programs refused: their draws are not tried again
+            if (for_good) {
+                std::lock_guard<std::mutex> lk(g_tess_native_mu);
+                g_tess_native_refused.insert(sig);
             }
-            t_tess_native_refusal = nullptr;
-            t_tess_native_pending = false;
-            const bool ok = tess_draw_one(d, n);
-            const char* const why = t_tess_native_refusal;
-            const bool pending = t_tess_native_pending;
-            t_tess_native_refusal = nullptr;
-            t_tess_native_pending = false;
-            if (!why) return ok;
-            if (pending) {
-                g_tess_native_waits.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
-                bool for_good;
-                {
-                    std::lock_guard<std::mutex> lk(g_tess_native_mu);
-                    std::uint32_t& m = g_tess_native_misses[sig];
-                    const std::uint32_t misses = (m & ~kTessNativeRefused) + 1;
-                    m = (m & kTessNativeRefused) | (misses & ~kTessNativeRefused);
-                    if (!t_tess_native_this_draw || misses >= kTessNativeMisses) m |= kTessNativeRefused;
-                    for_good = (m & kTessNativeRefused) != 0;
-                }
-                static std::mutex log_mu;
-                static std::map<std::string, int> logged;
-                std::lock_guard<std::mutex> lk(log_mu);
-                if (logged[why]++ < 4) {
-                    host_log("render: the game's hull draw (HS 0x%llx) keeps the LS pass: %s%s", static_cast<unsigned long long>(t.hs_va), why,
-                             for_good ? "" : " (this draw)");
-                }
+            static std::mutex log_mu;
+            static std::map<std::string, int> logged;
+            std::lock_guard<std::mutex> lk(log_mu);
+            if (logged[why]++ < 4) {
+                host_log("render: the game's hull draw (HS 0x%llx) not drawn: %s%s", static_cast<unsigned long long>(t.hs_va), why,
+                         for_good ? "" : " (this draw)");
             }
         }
-    }
-    // A hull draw whose windows would not fit a ring region goes in chunks,
-    // each its own LS pass and draw: whole instances while one instance fits
-    // (four of the 14,715-point roots took 20 MiB), else each instance in
-    // ranges of patches (Byrgenwerth's tree tops: 19,117 patches, 16 MiB, in
-    // one). Patches are independent, and neither the hull nor the domain
-    // shaders read their absolute patch id (v0, v3), only their window.
-    if (t.hull) {
-        const std::uint64_t budget = kTessRegionBytes / 2;
-        const std::uint32_t patches = t.count / t.control_points;
-        const std::uint64_t per = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(patches + 1) * t.window);
-        bool ok = true;
-        if (per <= budget) {
-            const std::uint32_t fit = static_cast<std::uint32_t>(budget / per);
-            if (t.instances <= fit) return tess_draw_one(d, t);
-            const std::uint32_t total = t.instances;
-            for (std::uint32_t first = 0; first < total; first += fit) {
-                TessDraw c = t;
-                c.first_instance = first;
-                c.instances = std::min(fit, total - first);
-                ok = tess_draw_one(d, c) && ok;
-            }
-            return ok;
-        }
-        const std::uint32_t fit = static_cast<std::uint32_t>(std::max<std::uint64_t>(1, budget / t.window - 64));
-        for (std::uint32_t inst = 0; inst < t.instances; ++inst) {
-            for (std::uint32_t p = 0; p < patches; p += fit) {
-                TessDraw c = t;
-                c.first_instance = inst;
-                c.instances = 1;
-                c.first_point = p * t.control_points;
-                c.count = std::min(fit, patches - p) * t.control_points;
-                ok = tess_draw_one(d, c) && ok;
-            }
-        }
-        return ok;
+        draw_failed(kFailTessLs);
+        return false;
     }
     return tess_draw_one(d, t);
 }
 
-// A draw target's resource generation for its lookup (rt_take_generation),
-// counted by what the draw is when not known.
-std::uint32_t target_gen(const GpuDraw& d, std::uint32_t gen) {
-    if (gen) return gen;
-    ++g_draw_gen_none[target_asker(d)];
-    return 0;
+// The resource generation of a draw's target at `base` for its lookup
+// (rt_take_generation), counted by what the draw is when not known.
+std::uint32_t target_gen(const GpuDraw& d, std::uint32_t gen, std::uint64_t base) {
+    if (!gen) count_no_generation(target_asker(d), base);
+    return gen;
 }
 
 namespace {
@@ -26704,7 +25160,7 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
         const std::uint32_t slice_start = linear_general ? 0 : std::min(c[3] & 0x7ff, layers - 1);
         s.color[t] = target_image(t, base, fmt, pitch, padded_h, scissor_right, scissor_bottom, false, layers,
                                   static_cast<std::uint64_t>(pitch) * padded_h * format_bytes_per_pixel(fmt), in.color_extent[t],
-                                  target_gen(d, in.color_gen[t]), kAskGx, &d);
+                                  target_gen(d, in.color_gen[t], base), kAskGx, &d);
         out.looked[t] = s.color[t];
         out.reached |= 1u << t;
         textures_census_target(0, in.color_gen[t] != 0, g_target_memo_hit);
@@ -26784,7 +25240,7 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
                 const std::uint32_t layers = ((in.depth_view >> 13) & 0x7ff) + 1;
                 const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
                 s.depth = target_image(8, dbase, df, w, h, scissor_right, scissor_bottom, true, layers,
-                                       static_cast<std::uint64_t>(w) * h * bpp, in.depth_extent, target_gen(d, in.depth_gen), kAskGx, &d);
+                                       static_cast<std::uint64_t>(w) * h * bpp, in.depth_extent, target_gen(d, in.depth_gen, dbase), kAskGx, &d);
                 out.looked[8] = s.depth;
                 out.reached |= 1u << 8;
                 textures_census_target(1, in.depth_gen != 0, g_target_memo_hit);
@@ -26796,35 +25252,6 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
                         host_log("render: layered depth target 0x%llx: %u layers (first drawn layer %u)",
                                  static_cast<unsigned long long>(dbase), layers, s.depth_layer);
                     }
-                }
-            }
-            if (s.depth) {
-                const std::uint64_t htile = static_cast<std::uint64_t>(in.htile_base) << 8;  // DB_HTILE_DATA_BASE
-                if (htile != s.depth->htile) {
-                    host_log("render: depth target 0x%llx htile at 0x%llx (z_info %08x)", static_cast<unsigned long long>(s.depth->base),
-                             static_cast<unsigned long long>(htile), z_info);
-                }
-                s.depth->htile = htile;
-                // (The set only grows: the base it took last is in it already -
-                // a hash and a probe at every draw with a depth target.)
-                static std::uint64_t last_htile = 0;
-                if (htile && htile != last_htile) {
-                    g_htile_bases.insert(htile);
-                    last_htile = htile;
-                }
-                if (!g_pending_htile.empty()) take_pending_htile(htile, *s.depth);
-                if (s.depth->htile_clear_pending) {
-                    // The clear values are the fill's: a draw reads no register.
-                    const std::uint32_t depth_clear = s.depth->htile_clear_depth, stencil_clear = s.depth->htile_clear_stencil;
-                    if (d.gx_token) {
-                        g_token_htile_clears.fetch_add(1, std::memory_order_relaxed);
-                        if (depth_clear || (stencil_clear & 0xff)) g_token_htile_clear_values.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    s.depth->htile_clear_pending = false;
-                    begin_recording_locked();
-                    float dval;
-                    std::memcpy(&dval, &depth_clear, 4);
-                    clear_depth(*s.depth, true, true, dval, stencil_clear & 0xff);
                 }
             }
         }
@@ -26859,8 +25286,7 @@ struct RunTargets {
     // Moved by run_targets whenever it refills or drops the answers (not when a
     // draw takes them): publish_run_targets_locked's memo holds while it stays.
     std::uint64_t version = 0;
-    std::uint64_t serial = 0, acquires = 0, rt_gen = 0, htile_gen = 0;
-    std::uint64_t pending_gen = 0;  // g_pending_gen at its lookups (BBHOST_RUN_COMMIT's fork checks it)
+    std::uint64_t serial = 0, acquires = 0, rt_gen = 0;
     TargetInputs in{};
     DrawTargetsOut out{};
     VkRect2D scissor{};
@@ -26883,13 +25309,16 @@ bool run_diagnostics_on() {
     static const bool on = [] {
         const char* const vars[] = {"BBHOST_ONLY_PASS",   "BBHOST_SKIP_PASS",    "BBHOST_WATCH_PS_IMAGE", "BBHOST_TRACE_DRAW",
                                     "BBHOST_TRACE_TARGET", "BBHOST_DUMP_AT_DRAW", "BBHOST_PASS_BREAK",     "BBHOST_GLITCH_ORIGIN",
-                                    "BBHOST_LOG_FETCH",    "BBHOST_SHADOW_VERIFY"};
+                                    "BBHOST_LOG_FETCH",    "BBHOST_SHADOW_VERIFY", "BBHOST_PASS_WATCH"};
         for (const char* v : vars) {
             if (const char* e = std::getenv(v); e && *e) return true;
         }
         return false;
     }();
-    return on || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census();
+    return on || g_draw_census == 3 || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing() ||
+           post_tiles_mode() == post_tiles::kCompare || glow_regions_mode() == glow_regions::kCompare ||
+           merge_draws_mode() == merge_draws::kCompare || grading_table_mode() == grading_table::kCompare ||
+           motion_tiles_mode() == motion_tiles::kCompare;
 }
 
 // BBHOST_RUN_COMMIT=compare: a draw call into the digest, and a params block
@@ -27034,12 +25463,11 @@ const std::vector<RtImage*>& owed_clear_targets_locked() {
 }
 
 // A draw committed ahead, at its splice: whether an image it samples (a T#'s base inside the target) owes a clear, which
-// the draw in order makes before it; `all`: any owed clear, which a tessellated one makes. Under g.mu.
-bool samples_owed_clear_locked(const std::uint64_t* sampled, std::size_t n, bool all) {
-    if (g_view_clear_list.empty() || (!n && !all)) return false;
+// the draw in order makes before it. Under g.mu.
+bool samples_owed_clear_locked(const std::uint64_t* sampled, std::size_t n) {
+    if (g_view_clear_list.empty() || !n) return false;
     for (const RtImage* const r : owed_clear_targets_locked()) {
         if (!r || !r->view_clear || r->view_clear_load) continue;
-        if (all) return true;
         const std::uint64_t end = r->base + std::max<std::size_t>(rt_size_bytes(*r), 1);
         for (std::size_t k = 0; k < n; ++k) {
             if (sampled[k] >= r->base && sampled[k] < end) return true;
@@ -27082,21 +25510,18 @@ bool run_owed_clears_untouched(const DrawState& s, const StageImages* stages) {
 
 // BBHOST_RUN_COMMIT: whether this thread's last draw - a run's first, just
 // drawn - took its targets' answers and nothing has changed them since: no
-// split, no target made or resized (g_rt_gen), no HTILE fill (its gen) and no
-// pending clear noted or taken (g_pending_gen) - whoever held the GPU mutex
+// split and no target made or resized (g_rt_gen) - whoever held the GPU mutex
 // in between, which the vblank's fence questions often do. Its parts then take
 // them (run_targets_part) from g_run_shared_targets, which the commit points
 // at them for the fork.
 const RunTargets* g_run_shared_targets = nullptr;
 // Why not, counted: the first draw took no answer to share (a kind that does
 // not share, or it ended before its targets), something done in order since,
-// a target made or resized, a fill or clear noted.
-std::atomic<std::uint64_t> g_run_unshared[4] = {};
+// a target made or resized.
+std::atomic<std::uint64_t> g_run_unshared[3] = {};
 bool run_targets_shared() {
     const RunTargets& m = t_run_targets;
-    const int why = !m.valid ? 0 : m.serial != list_resolve::run_serial() ? 1 : g_rt_gen != m.rt_gen ? 2
-                  : g_pending_htile_gen != m.htile_gen || g_pending_gen != m.pending_gen || (m.depth && m.depth->htile_clear_pending) ? 3
-                                                                                                                               : -1;
+    const int why = !m.valid ? 0 : m.serial != list_resolve::run_serial() ? 1 : g_rt_gen != m.rt_gen ? 2 : -1;
     if (why >= 0) {
         g_run_unshared[why].fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -27177,7 +25602,7 @@ void run_first_names(const RunTargets& m) {
 // A run part's draw: the run's first draw's target images where its own inputs
 // name the same ones (target_names) - as run_targets takes the draw before's,
 // without the hits' effects: the first draw applied them (its targets'
-// pending clears and fills), and the join notes the targets written
+// pending clears), and the join notes the targets written
 // (run_targets_written_locked). What else draw_targets answers is the draw's
 // own, from its own inputs as draw_targets works it out: the channels it
 // writes, its blends, its viewport scissor, the layers it draws, its depth and
@@ -27256,9 +25681,8 @@ void run_targets_written_locked() {
 // draw_targets, or the answers of the draw before when this draw is of its run
 // and asks the same: nothing done in order between them (list_resolve::split),
 // nobody else holding the GPU mutex since (`mu_taken`: its count of takes when
-// this draw took it), no target made or resized (g_rt_gen), no HTILE fill noted
-// or taken (g_pending_htile_gen: fills that meet no target stay pending), and
-// the same inputs. A taken answer applies what each lookup's hit applies (target_hit),
+// this draw took it), no target made or resized (g_rt_gen), and the same
+// inputs. A taken answer applies what each lookup's hit applies (target_hit),
 // with the census's counts. BBHOST_RUN_BATCH=compare looks every target up as
 // before and counts where the taken answers would have differed.
 void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::uint64_t mu_taken) {
@@ -27276,19 +25700,18 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
         why = kBatchMissLock;
     } else if (g_rt_gen != m.rt_gen) {
         why = kBatchMissRemade;
-    } else if (g_pending_htile_gen != m.htile_gen) {
-        why = kBatchMissFill;
     } else {
         TargetInputs now;
         take_target_inputs(in, now);
-        if ((m.depth && m.depth->htile_clear_pending) || std::memcmp(&now, &m.in, sizeof(now)) != 0) why = kBatchMissInputs;
+        if (std::memcmp(&now, &m.in, sizeof(now)) != 0) why = kBatchMissInputs;
     }
     count(why);
     if (why == kBatchTargetsShared && !batch_compare()) {
         for (int t = 0; t < 9; ++t) {
             if (!((m.out.reached >> t) & 1)) continue;
-            const std::uint32_t gen = target_gen(d, t < 8 ? in.color_gen[t] : in.depth_gen);
-            if (RtImage* rt = m.out.looked[t]) target_hit(*rt, gen);
+            RtImage* const rt = m.out.looked[t];
+            const std::uint32_t gen = target_gen(d, t < 8 ? in.color_gen[t] : in.depth_gen, rt ? rt->base : 0);
+            if (rt) target_hit(*rt, gen);
             textures_census_target(t < 8 ? 0 : 1, (t < 8 ? in.color_gen[t] : in.depth_gen) != 0, m.out.looked[t] != nullptr);
             if (t < 8) {
                 s.blend[t] = in.blend[t];
@@ -27358,8 +25781,6 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
     m.serial = serial;
     m.acquires = mu_taken;
     m.rt_gen = g_rt_gen;
-    m.htile_gen = g_pending_htile_gen;
-    m.pending_gen = g_pending_gen;
     take_target_inputs(in, m.in);
     m.out = out;
     m.scissor = s.scissor;
@@ -27386,7 +25807,14 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
 // it, then the next frame's is taken. Only while the upscaler ran in the last
 // 8 flips: a picture it does not process is never shown moved.
 struct UpscaleFrame {
-    std::uint64_t scene = 0, depth = 0, done_write = 0;
+    // (The scene, its depth and the two flips are read by the pool's threads as well: host/frame_rules.h.)
+    frame_rules::Learned<std::uint64_t> scene, depth;
+    frame_rules::Changes learned;  // the scene's and its depth's
+    void scene_is(std::uint64_t base) {  // its depth to be learned again
+        learned.set(scene, base);
+        learned.set<std::uint64_t>(depth, 0);
+    }
+    std::uint64_t done_write = 0;
     // The scene as YEBIS's copy last sampled it, under a plugin's 8-bit colour
     // (scene_look_colour_8bit): its size, which an RGBA8 target at the scene's
     // address must have to be taken for the scene (below, the call point).
@@ -27394,8 +25822,8 @@ struct UpscaleFrame {
     // The glow (the embers' test, upscale_pass.cpp): the second target, RGBA16F
     // at the scene's size, of a draw that writes the scene.
     std::uint64_t glow = 0;
-    std::uint64_t ran_flip = 0;  // the flip of its last run (+1: 0 is never)
-    std::uint64_t seen_flip = 0;  // the flip the scene was last drawn with its depth in (+1: 0 is never)
+    frame_rules::Learned<std::uint64_t> ran_flip;   // the flip of its last run (+1: 0 is never)
+    frame_rules::Learned<std::uint64_t> seen_flip;  // the flip the scene was last drawn with its depth in (+1: 0 is never)
     // The offsets are a frame's own, by its number (g_upscale_offsets): the draws of a frame whose number has none - the
     // upscaler has not run for some - take the last one set for a next frame.
     frame_offsets::Offset last_offset;
@@ -27410,7 +25838,7 @@ struct UpscaleFrame {
     // (ssr_unjitter_locked).
     float moved_x = 0.0f, moved_y = 0.0f, vp_w = 0.0f, vp_h = 0.0f;
 };
-UpscaleFrame g_upscale;  // under g.mu
+UpscaleFrame g_upscale;  // written under g.mu, at the draws' places
 frame_offsets::Table g_upscale_offsets;  // set under g.mu, read by any thread (host/frame_offsets.h)
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
 // upscaler's jitter and mip bias do: those drawn with the scene's depth (the
@@ -27427,7 +25855,7 @@ frame_offsets::Table g_upscale_offsets;  // set under g.mu, read by any thread (
 bool scene_3d_target(const DrawState& s);  // below
 bool look_camera_draw(const DrawState& s) {
     const UpscaleFrame& u = g_upscale;
-    return u.depth && s.depth && s.depth->base == u.depth && !s.rect && u.seen_flip && hle_video_flip_count() + 1 - u.seen_flip <= 8 &&
+    return u.depth && s.depth && s.depth->base == u.depth && !s.rect && frame_rules::recent(u.seen_flip, hle_video_flip_count()) &&
            scene_3d_target(s);
 }
 
@@ -27457,19 +25885,6 @@ bool scene_3d_target(const DrawState& s) {
     return false;
 }
 
-// The colour grading's table: each frame the game copies the area's grading
-// texture its draw parameters pick (map/mXX/mXX_cgrading.tpf's 16x256 RGBA8
-// CGrading ones, a 16x16x16 table each) - or blends two - into one 16x16x16
-// R32G32B32A32_FLOAT 3D texture (LutCopy2DTo3DCs / LutBlend2DTo3DCs, which load
-// them with no sampler), made once in the post-effect setup (0x25d38f8), and
-// the grading pass (ScreenSpaceQuadShader + ColorGrading.ppo, 0b0acf50+ed4c7668)
-// samples it. Known by its T#: 3D, 16x16x16, 32_32_32_32 float - nothing else
-// the game draws has that shape.
-bool grading_table(const std::uint32_t* t) {
-    return (t[3] >> 28) == 10 && (t[2] & 0x3fff) == 15 && ((t[2] >> 14) & 0x3fff) == 15 && (t[4] & 0x1fff) == 15 &&
-           ((t[1] >> 20) & 0x3f) == 14 && ((t[1] >> 26) & 0xf) == 7;
-}
-
 // A plugin's look's samplers (host/scene_look.h), the pixel stage's (the
 // vertex stage's drive its animation, and stay smooth):
 //   - the 3D's textures nearest (scene_look_nearest): a camera draw's
@@ -27480,7 +25895,7 @@ bool grading_table(const std::uint32_t* t) {
 //     sampler's filter, as do the area's baked lighting and shadows (the
 //     gi_env textures, engine/texture_origin.h); a target of the draw's own
 //     size, read texel for texel, is the same either way;
-//   - the colour grading's table (grading_table) nearest in its pass
+//   - the colour grading's table (host/grading_table.h) nearest in its pass
 //     (scene_look_grading_nearest: the Bloodborne PS1's 8-bit colour); without it
 //     smooth, as the game samples it;
 //   - with the 3D at the plugin's own size (scene_look_scale), YEBIS's copy
@@ -27524,7 +25939,7 @@ bool look_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
             const std::size_t i = static_cast<std::size_t>(__builtin_ctz(b));
             if (i >= si.images.size() || !si.images[i].resolved) continue;
             const StageImages::Image& im = si.images[i];
-            if (grading && grading_table(im.w)) table = true;
+            if (grading && grading_table::is_table(im.w)) table = true;
             if (copy && image_base(im) == g_upscale.scene) nearest = true;
             if (camera) {
                 const std::uint32_t dfmt = (im.w[1] >> 20) & 0x3f;
@@ -27604,7 +26019,25 @@ float upscale_jitter_sign() {
 bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
 // Whether a camera draw is moved by its frame's offset now: the upscaler ran within the last 8 flips.
 bool upscale_offset_due() {
-    return upscale_jitter_on() && g_upscale.ran_flip && hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method();
+    return upscale_jitter_on() && frame_rules::recent(g_upscale.ran_flip, hle_video_flip_count()) && upscaler_method();
+}
+// The rules a draw is made by now (host/frame_rules.h): on the submitting thread, at its place in the stream; on a pool's
+// thread, as its commit ends. (A plugin's look changes with the settings' snapshot: host_opt_republish.)
+frame_rules::Rules frame_rules_now() {
+    const UpscaleFrame& u = g_upscale;
+    frame_rules::Now n;
+    n.learned = u.learned.number();
+    n.ran_flip = u.ran_flip;
+    n.seen_flip = u.seen_flip;
+    n.flip = hle_video_flip_count();
+    n.settings = &host_settings_ref();
+    n.bias = upscale_pass_mip_bias_made();
+    n.method = upscaler_method();
+    n.framegen = framegen_active();
+    n.hooks = render_hooks_on();
+    n.hooks_motion = render_hooks_want_motion();
+    n.capture = upscale_capture_on();
+    return frame_rules::rules_of(n);
 }
 // With tooling: the draws at their places in the stream, `n` of them called in frame `call_frame`, and those of another
 // frame than the one the command processor is in there - none, while the numbers agree (hle/gx_frames.h).
@@ -27633,6 +26066,7 @@ void upscale_offset_drawn_locked(float dx, float dy, const VkViewport& vp) {
 bool frame_place_ok_locked(const ListNotes::Place& p) {
     if (p.reflections && ssr_pass_due()) return false;  // (their pass goes before this draw)
     if (p.velo == 2 && upscale_velo_clear_due(p.velo_base, p.velo)) return false;  // (the map's clear, the same)
+    if (p.still && upscale_moving_meshes().joined(&p.still, 1, p.still_at)) return false;  // (a character's: its corners are stored)
     if (!p.offset) return true;
     float dx = 0.0f, dy = 0.0f;
     if (upscale_offset_due()) {
@@ -27646,6 +26080,7 @@ bool frame_place_ok_locked(const ListNotes::Place& p) {
 void frame_place_note_locked(const ListNotes::Place& p) {
     if (p.camera && !upscale_camera_noted()) upscale_camera_note_locked(p.camera, p.camera_bytes);
     if (p.velo) upscale_velo_note_locked(p.velo, p.velo_base, p.velo_k[0], p.velo_k[1]);
+    if (p.moving) upscale_moving_meshes().note(p.moving);
     if (p.offset && upscale_offset_due()) upscale_offset_drawn_locked(p.dx, p.dy, p.vp);
     if (p.viewport && !upscale_capture_viewport_known()) upscale_capture_viewport_locked(p.vp);
 }
@@ -28373,6 +26808,1622 @@ void draw_repeat_census(const GpuDraw& d, const GpuDrawInputs& in, const DrawSta
     }
 }
 
+// ---- The sun shadow's blur by tiles (BBHOST_POST_TILES, host/post_tiles.h) ----
+namespace {
+// Why a blur was drawn whole, as the game asks for it (both its passes then).
+enum : int {
+    kSbCount, kSbConstants, kSbTarget, kSbImage, kSbSampler, kSbState, kSbViewport, kSbQuad, kSbBytes, kSbQuery, kSbHooks, kSbShaders,
+    kSbDiagnostics, kSbPipeline, kSbSort, kSbBehind, kSbOff, kSbReasons
+};
+constexpr const char* kSbNames[kSbReasons] = {
+    "the area's Blur Count not 1 or 2", "its constants",       "its target",           "its image",
+    "its sampler",                    "its state",             "its viewport",         "its quad",
+    "its quad's bytes not the GPU's", "an occlusion query",    "a plugin hooks draws", "its shaders edited",
+    "a diagnostic's counters",        "its pipeline not made", "its tiles not sorted", "right behind another",
+    "a blur without its second pass"};
+
+// The place of the draw under way among all the draws, in the order the GPU runs them (one recorded elsewhere - a run's part,
+// the pool, a segment - is counted where the command processor puts it in).
+std::uint64_t draw_place() { return g.draw_calls.load(std::memory_order_relaxed); }
+struct ShadowBlur {
+    // The first pass drawn last, until its second: the image it read and the
+    // one it drew into, the place in the draws its second has (the game draws
+    // one right behind the other), its constants, and whether tiles drew it.
+    bool open = false, tiles = false;
+    std::uint64_t first = 0, second = 0, next = 0;
+    std::uint64_t flip = 0;  // when that first pass was drawn
+    VkImage first_image = VK_NULL_HANDLE, second_image = VK_NULL_HANDLE;
+    std::uint32_t words[post_tiles::kBlurWords] = {};
+    std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
+    bool off = false;          // a second pass did not follow its first as it must: every blur whole from then on
+    std::uint64_t blurs = 0, whole[kSbReasons] = {}, unmatched = 0, not_compared = 0, strays = 0;
+
+    int drawn_whole(int why) {
+        if (whole[why]++ == 0) host_log("render: the sun shadow's blur drawn whole: %s", kSbNames[why]);
+        return -1;
+    }
+    void lost(const char* what) {
+        ++unmatched;
+        off = true;
+        host_log("render: the sun shadow's blur by tiles: %s (flip %llu); drawn whole from now on", what,
+                 static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+};
+ShadowBlur g_blur;  // under g.mu
+const bool g_blur_compare = post_tiles_mode() == post_tiles::kCompare;
+thread_local RtImage* t_blur_whole = nullptr;  // compare: the image the pass is being drawn whole into (shadow_blur_compare)
+
+// The blur's constants as the GPU reads them: its pixel shader's one constant
+// buffer, in the copy the game has filled for these draws in GX's upload heap,
+// whose bytes are final from then on. Anywhere else they are not known here.
+bool shadow_blur_words(const GfxPipeline& pl, const DrawState& s, const GxStageRecords* gx, std::uint32_t (&words)[post_tiles::kBlurWords]) {
+    const gcn::TranslateResult& meta = pl.ps.meta();
+    std::size_t at = meta.buffers.size();
+    for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
+        if (meta.buffers[i].pointer) continue;  // the table it is found through
+        if (at != meta.buffers.size() || meta.buffers[i].max_dw != post_tiles::kBlurWords) return false;
+        at = i;
+    }
+    if (at == meta.buffers.size()) return false;
+    const std::uint64_t base = velo_matrix_base(meta, at, s.ps_user, gx);
+    if (!base || !recorded_in_heap(base, sizeof(words))) return false;
+    std::memcpy(words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), sizeof(words));
+    return true;
+}
+
+// Whether the draw's four vertices are the screen's corners as a strip takes
+// them, with the image's as texture coordinates, and the bytes the GPU reads:
+// what the tiles' vertex stage places its tiles by, and the glow's regions are cut from.
+int screen_quad_refusal(const GpuDraw& d, const VertexInputPlan* vi) {
+    static constexpr float kCorners[4][4] = {{-1, 1, 0, 0}, {1, 1, 1, 0}, {-1, -1, 0, 1}, {1, -1, 1, 1}};  // x, y, u, v
+    if (!vi || d.index_va || d.indirect_va || d.instance_count > 1 || d.index_count != 4) return kSbQuad;
+    const gcn::VertexElement *pos = nullptr, *uv = nullptr;  // into v4..v7 and v8..v9
+    for (const gcn::VertexElement& e : vi->elements) {
+        if (e.vdata == 4 && e.count == 4) pos = &e;
+        if (e.vdata == 8 && e.count >= 2) uv = &e;
+    }
+    std::uint32_t ids[4];
+    if (!pos || !uv || draw_vertex_ids(d, 4, ids)) return kSbQuad;
+    if (!served_fixed(*vi, *pos, ids[0], 4) || !served_fixed(*vi, *uv, ids[0], 4)) return kSbBytes;
+    for (std::uint32_t v = 0; v < 4; ++v) {
+        float p[4], t[4];
+        if (read_vertex_element(*vi, *pos, ids[v], p) || read_vertex_element(*vi, *uv, ids[v], t)) return kSbQuad;
+        const float* const c = kCorners[v];
+        if (p[0] != c[0] || p[1] != c[1] || !(p[2] >= 0.0f && p[2] <= 1.0f) || p[3] != 1.0f || t[0] != c[2] || t[1] != c[3]) return kSbQuad;
+    }
+    return -1;
+}
+
+// What keeps a pass of the blur from being drawn by tiles, or -1: anything but
+// one 8-bit image drawn over whole from another of its size, each pixel from
+// the texels around its own place. `source`: the image it reads.
+int shadow_blur_refusal_locked(const DrawState& s, const GpuDraw& d, const VertexInputPlan* vi, const StageImages* stages, RtImage*& source) {
+    source = nullptr;
+    const RtImage* const target = s.color[0];
+    if (!target || s.color_layer[0] || s.depth || target->depth || target->layers != 1 || target->format != VK_FORMAT_R8G8B8A8_UNORM ||
+        !post_tiles::grid_of(target->width, target->height).fits) {
+        return kSbTarget;
+    }
+    for (int t = 1; t < 8; ++t) {
+        if (s.color[t]) return kSbTarget;
+    }
+    if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return kSbImage;
+    const StageImages::Image& im = stages[1].images[0];
+    RtImage* const from = im.resolved && im.view ? find_render_target(image_base(im)) : nullptr;
+    if (!from || from == target || from->depth || from->layers != 1 || from->format != target->format || from->width != target->width ||
+        from->height != target->height) {
+        return kSbImage;
+    }
+    ViewRecord vr;
+    if (!describe_view_locked(im.view, vr)) return kSbImage;
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const VkComponentMapping& map = vr.view_info.components;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    if (vr.image != from->image || vr.view_info.format != from->format || sr.baseMipLevel != 0 || sr.levelCount != 1 || sr.baseArrayLayer != 0 ||
+        sr.layerCount != 1 || !identity(map.r, VK_COMPONENT_SWIZZLE_R) || !identity(map.g, VK_COMPONENT_SWIZZLE_G) ||
+        !identity(map.b, VK_COMPONENT_SWIZZLE_B) || !identity(map.a, VK_COMPONENT_SWIZZLE_A)) {
+        return kSbImage;
+    }
+    VkSamplerCreateInfo sci{};
+    if (!stages[1].samplers[0] || !describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != VK_FILTER_NEAREST ||
+        sci.minFilter != VK_FILTER_NEAREST || sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+        sci.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+        return kSbSampler;
+    }
+    const full_write::Input in = full_write_state(s, 0);
+    if (s.rect || s.gs || s.tess_hw || s.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || s.vte_cntl != 0x43f || full_write::state(in) != full_write::kNone) {
+        return kSbState;
+    }
+    if (in.vp_x != 0.0f || in.vp_y != static_cast<float>(target->height) || in.vp_w != static_cast<float>(target->width) ||
+        in.vp_h != -static_cast<float>(target->height)) {
+        return kSbViewport;
+    }
+    if (const int why = screen_quad_refusal(d, vi); why >= 0) return why;
+    source = from;
+    return -1;
+}
+
+// The pass of a blur by tiles this draw is (post_tiles::Pass), or -1: drawn
+// whole. The first's tiles are sorted here. A second pass goes the way its first
+// went; its tiles are only right behind a first drawn from the same constants
+// with nothing in between (what the first leaves out of the second image is
+// stale). A blur's only pass has the image it reads copied into its target here,
+// for the tiles it leaves out, and nothing is stale behind it.
+int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                            const GxStageRecords* gx) {
+    ShadowBlur& b = g_blur;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) b.hooked = flip + 1;
+    RtImage* source = nullptr;
+    const int why = shadow_blur_refusal_locked(s, d, vi, stages, source);
+    std::uint32_t words[post_tiles::kBlurWords] = {};
+    const bool known = shadow_blur_words(pl, s, gx, words);
+    const std::uint64_t reads = stages[1].images.size() == 1 && stages[1].images[0].resolved ? image_base(stages[1].images[0]) : 0;
+    const std::uint64_t draws = s.color[0] ? s.color[0]->base : 0;
+    const bool behind = b.open && b.next == draw_place();
+    if (behind && reads == b.second && draws == b.first) {
+        b.open = false;
+        if (!b.tiles) return -1;  // the first was drawn whole
+        if (why < 0 && known && source->image == b.second_image && s.color[0]->image == b.first_image && !source->view_clear &&
+            !s.color[0]->view_clear && std::memcmp(words, b.words, sizeof(words)) == 0) {
+            return post_tiles::kSecond;
+        }
+        b.lost("a second pass unlike its first");
+        return -1;
+    }
+    if (b.open && b.tiles) b.lost("a first pass its second did not follow");
+    // A first pass.
+    b.open = true;
+    b.tiles = false;
+    b.first = reads;
+    b.second = draws;
+    b.flip = flip;
+    b.next = draw_place() + 1;
+    ++b.blurs;
+    if (why >= 0) return b.drawn_whole(why);
+    if (!known) return b.drawn_whole(kSbConstants);
+    const post_tiles::Blur blur = post_tiles::blur_of(words, source->width, source->height);
+    const bool once = blur.passes == 1;
+    if (!once && blur.passes != post_tiles::kPasses) return b.drawn_whole(kSbCount);
+    if (blur.reach <= 0) return b.drawn_whole(kSbConstants);
+    if (b.off) return b.drawn_whole(kSbOff);
+    if (behind) return b.drawn_whole(kSbBehind);
+    if (b.hooked && flip + 1 - b.hooked < 8) return b.drawn_whole(kSbHooks);  // (draws recorded before a hook went are still to come)
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f) return b.drawn_whole(kSbShaders);
+    if (g.oob.address) return b.drawn_whole(kSbDiagnostics);  // it reads the draw's word the tiles' list goes in
+    if (!occlusion_draw_plain()) return b.drawn_whole(kSbQuery);
+    if (!pl.tiles_bound || !tiles_pipeline_of(*pl.tiles_bound)) return b.drawn_whole(kSbPipeline);
+    target_direct_locked(*source, false);
+    if (!post_tiles_sort_locked(stages[1].images[0].view, source->width, source->height, blur.reach, blur.passes)) return b.drawn_whole(kSbSort);
+    if (once) {
+        target_direct_locked(*s.color[0], true);
+        return record_target_copy_raw_locked(*source, *s.color[0], source->width, source->height) ? post_tiles::kOnly : b.drawn_whole(kSbSort);
+    }
+    b.first_image = source->image;
+    b.second_image = s.color[0]->image;
+    std::memcpy(b.words, words, sizeof(words));
+    if (g_blur_compare) {
+        ensure_initialised(*s.color[0]);
+        post_tiles_stain_locked(*s.color[0]);
+    }
+    return post_tiles::kFirst;
+}
+
+// The blur's variant as it was bound, for its next draws, and its pipeline for
+// the tiles asked of a worker (a pass of the glow's, for the regions: glow_bound).
+void note_tiles_bound(GfxPipeline& pl, GfxPipeline& bound, bool filtered = false) {
+    pl.tiles_bound = &bound;
+    if (std::exchange(filtered ? bound.filtered_asked : bound.tiles_asked, true)) return;
+    if (!g_async_pipelines) {
+        make_tiles_pipeline(bound, filtered);
+        return;
+    }
+    PrecompileJob job;
+    job.type = 12;
+    job.name = bound.name + tiles_suffix(bound, filtered);
+    job.tiles = &bound;
+    job.filtered = filtered;
+    Precompiler& w = precompiler();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        precompile_queue_own(w, std::move(job));
+    }
+    w.queued.fetch_add(1, std::memory_order_relaxed);
+    w.cv.notify_one();
+}
+
+// BBHOST_POST_TILES=compare: a draw that reads the blur's second image, or
+// draws into it, while the texels the first pass left out are in it. In that
+// frame and the next: where the game has stopped drawing the blur (a loading
+// screen, which makes its targets anew) the memory may be another texture's.
+void shadow_blur_strays_locked(const DrawState& s, const StageImages* stages, const std::string& name) {
+    if (!g_blur.tiles || hle_video_flip_count() > g_blur.flip + 2) return;
+    bool touches = s.color[0] && s.color[0]->base == g_blur.second;
+    for (int st = 0; st < 2 && !touches; ++st) {
+        for (const StageImages::Image& im : stages[st].images) touches |= im.resolved && image_base(im) == g_blur.second;
+    }
+    if (touches && g_blur.strays++ < 8) {
+        host_log("render: the sun shadow's blur by tiles: %s uses its second image, 0x%llx (flip %llu)", name.c_str(),
+                 static_cast<unsigned long long>(g_blur.second), static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+}
+}  // namespace
+
+// BBHOST_POST_TILES=compare: pass t_blur_drawn, just drawn by tiles, drawn
+// again whole into an image of its own - the second from the first drawn
+// whole - and what the second pass, or the only one, left by tiles compared with it.
+static void shadow_blur_compare(const GpuDraw& d) {
+    const int pass = t_blur_drawn;
+    const bool back = pass == post_tiles::kSecond;  // into the first image
+    t_blur_drawn = -1;
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        RtImage* const first = find_render_target(g_blur.first);
+        RtImage* const second = find_render_target(g_blur.second);
+        if (first && second) {
+            drawn = back ? first : second;
+            whole = post_tiles_whole_locked(back ? 1 : 0, *drawn);
+            if (back && whole) {
+                RtImage* const from = post_tiles_whole_locked(0, *second);
+                if (!from || !from->initialised || !record_target_copy_raw_locked(*from, *second, second->width, second->height)) whole = nullptr;
+            }
+        }
+        if (!whole) ++g_blur.not_compared;
+    }
+    if (!whole) return;
+    t_blur_whole = whole;
+    const bool ok = draw_impl(d);
+    t_blur_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    g_blur.next = draw_place() + 1;  // (its own drawing counted)
+    if (!ok) {
+        ++g_blur.not_compared;
+    } else if (pass != post_tiles::kFirst) {
+        post_tiles_compare_locked(*drawn, *whole);
+    }
+}
+
+// How the sun shadow's blur was drawn since the last time (`all`: in the run);
+// empty with the switch off or no blur drawn.
+std::string host_gpu_post_tiles_report(bool all) {
+    if (post_tiles_mode() == post_tiles::kWhole) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    const ShadowBlur& b = g_blur;
+    if (!b.blurs) return std::string();
+    std::uint64_t whole = 0;
+    std::string why;
+    for (int k = 0; k < kSbReasons; ++k) {
+        if (!b.whole[k]) continue;
+        whole += b.whole[k];
+        why += std::string(why.empty() ? ": " : ", ") + kSbNames[k] + " " + std::to_string(b.whole[k]);
+    }
+    std::string out = "the sun shadow's blur (BBHOST_POST_TILES=" + std::string(g_blur_compare ? "compare" : "1") + "): " + std::to_string(b.blurs - whole) + " of " + std::to_string(b.blurs) + " by tiles; whole " + std::to_string(whole) + why;
+    if (b.unmatched) out += "; second passes that did not follow " + std::to_string(b.unmatched);
+    if (const std::string share = post_tiles_share_locked(all); !share.empty()) out += "; " + share;
+    if (g_blur_compare) {
+        out += "; " + post_tiles_compared_locked() + ", passes not drawn whole for it " + std::to_string(b.not_compared) +
+               ", other draws at the second image " + std::to_string(b.strays);
+    }
+    return out;
+}
+
+// ---- The glow by regions (BBHOST_GLOW_REGIONS, host/glow_regions.h) ----
+namespace {
+// Why a blur of the glow, or its addition to the picture, was drawn whole, as the game asks for it: the rules' own reasons
+// (glow_regions::Why), then what the renderer has against it.
+enum : int { kGrPipeline = glow_regions::kWhys, kGrSort, kGrHooks, kGrShaders, kGrDiagnostics, kGrQuery, kGrHdr, kGrCapture, kGrReasons };
+constexpr const char* kGrNames[kGrReasons] = {
+    "its state or constants",      "not of a glow followed", "its target not a copy of its image", "the first through its images",
+    "reads further than the last", "its pipeline not made",  "its regions not found",              "a plugin hooks draws",
+    "its shaders edited",          "a diagnostic's counters", "an occlusion query",                "drawn again for HDR",
+    "captured"};
+
+struct GlowDraws {
+    glow_regions::Chain chain;
+    // Behind the last pass's draw: the place in the draws the next pass has (the game draws them one right behind the
+    // other), and the counts of what touches images, as that draw left them.
+    std::uint64_t next = 0, writes = 0, dispatches = 0;
+    const GfxPipeline* bound[2] = {};  // the variants the last blur and the last addition bound
+    int unsorted = -1;         // why this chain's regions were not looked for, or -1
+    bool alpha = false;        // the pass is an addition whose other regions are to be given their alpha
+    std::uint64_t alphas = 0;  // those drawn
+    std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
+    std::uint64_t passes = 0, whole[kGrReasons] = {}, not_compared = 0;
+
+    bool drawn_whole(int why) {
+        if (whole[why]++ == 0) host_log("render: a pass of the glow drawn whole: %s", kGrNames[why]);
+        return false;
+    }
+    void drawn() {
+        next = draw_place() + 1;
+        writes = g_rt_writes;
+        dispatches = g.dispatches.load(std::memory_order_relaxed);
+    }
+    bool intact() const {
+        return next == draw_place() && writes == g_rt_writes_before_draw && dispatches == g.dispatches.load(std::memory_order_relaxed);
+    }
+};
+GlowDraws g_glow;  // under g.mu
+const bool g_glow_compare = glow_regions_mode() == glow_regions::kCompare;
+// compare: the target of the pass this draw_impl draws by regions, copied before it (glow_pass_locked; t_glow_drawn once
+// it is drawn); the image the pass is being drawn whole into (glow_compare).
+thread_local std::uint64_t t_glow_copied = 0;
+thread_local RtImage* t_glow_whole = nullptr;
+
+// The constants of a blur or of the addition as the GPU reads them (shadow_blur_words has the reasons): its pixel shader's
+// three buffers, told apart by how much of each it reads.
+bool glow_words(const GfxPipeline& pl, const DrawState& s, const GxStageRecords* gx, std::uint32_t (&offsets)[glow_regions::kTapWords],
+                std::uint32_t (&filter)[glow_regions::kFilterWords], std::uint32_t (&param)[2]) {
+    const gcn::TranslateResult& meta = pl.ps.meta();
+    const std::uint32_t params = pl.glow == kGlowBlur ? 2 : 1;
+    struct Want {
+        std::uint32_t* words;
+        std::uint32_t n;
+        bool found;
+    } want[] = {{offsets, glow_regions::kTapWords, false}, {filter, glow_regions::kFilterWords, false}, {param, params, false}};
+    for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
+        if (meta.buffers[i].pointer) continue;  // the table they are found through
+        Want* const w = std::find_if(std::begin(want), std::end(want), [&](const Want& x) { return x.n == meta.buffers[i].max_dw; });
+        if (w == std::end(want) || w->found) return false;
+        const std::uint64_t base = velo_matrix_base(meta, i, s.ps_user, gx, w->n);
+        if (!base || !recorded_in_heap(base, w->n * 4)) return false;
+        std::memcpy(w->words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), w->n * 4);
+        w->found = true;
+    }
+    return std::all_of(std::begin(want), std::end(want), [](const Want& x) { return x.found; });
+}
+
+// The pass this draw is, for the chain. Null, and the pass is plain; else what of it is not as the rules ask.
+const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                                const GxStageRecords* gx, glow_regions::Pass& p) {
+    using glow_regions::Pass;
+    p.kind = static_cast<Pass::Kind>(pl.glow - 1);
+    const RtImage* const target = s.color[0];
+    if (!target) return "no target";
+    p.to = target->base;
+    p.to_w = target->width;
+    p.to_h = target->height;
+    const auto eight = [](VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM; };
+    if (stages[1].images.size() != 1 || stages[1].samplers.size() != 1 || !stages[0].images.empty()) return "its images";
+    const StageImages::Image& im = stages[1].images[0];
+    const RtImage* const source = im.resolved && im.view ? find_render_target(image_base(im)) : nullptr;
+    if (!source) return "its image is no target's";
+    p.from = source->base;
+    p.from_w = source->width;
+    p.from_h = source->height;
+    p.eight = eight(source->format);
+    if (target->format != kGlowFormat || target->depth || target->layers != 1 || target->view_clear || s.color_layer[0] || s.depth) return "its target";
+    for (int t = 1; t < 8; ++t) {
+        if (s.color[t]) return "its targets";
+    }
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f) return "its shaders are edited";
+    if (pl.np_pass != nativeplus::Pass::None) return "Native+ draws it its own way";  // (its source's shader; the addition's strength)
+    if (p.kind == Pass::kOpaque || p.kind == Pass::kCopy) {
+        full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name);
+        if (pl.lean_variant && !pl.lean_variant->failed) pipeline_ps_rules(*pl.lean_variant, in.discard, in.branches);
+        if (const int fail = full_write::check(in); fail != full_write::kNone) return full_write::fail_name(fail);
+        if (p.kind == Pass::kOpaque) return nullptr;  // (its pixel shader's alpha is 1)
+    }
+    if (source == target || source->depth || source->layers != 1 || source->view_clear) return "its image";
+    ViewRecord vr;
+    if (!describe_view_locked(im.view, vr) || vr.image != source->image || vr.view_info.format != source->format) return "its image's view";
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const VkComponentMapping& map = vr.view_info.components;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    if (sr.baseMipLevel != 0 || sr.levelCount != 1 || sr.baseArrayLayer != 0 || sr.layerCount != 1 || !identity(map.r, VK_COMPONENT_SWIZZLE_R) ||
+        !identity(map.g, VK_COMPONENT_SWIZZLE_G) || !identity(map.b, VK_COMPONENT_SWIZZLE_B) || !identity(map.a, VK_COMPONENT_SWIZZLE_A)) {
+        return "its image's view";
+    }
+    VkSamplerCreateInfo sci{};
+    if (!stages[1].samplers[0] || !describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter > VK_FILTER_LINEAR ||
+        sci.minFilter > VK_FILTER_LINEAR || sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+        sci.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+        return "its sampler";
+    }
+    if (screen_quad_refusal(d, vi) >= 0) return "its quad";
+    if (p.kind == Pass::kCopy) return nullptr;
+    if (!p.eight) return "its image's format";
+    full_write::Input in = full_write_state(s, 0);
+    const GfxFixedState f = fixed_state(s);
+    const VkPipelineColorBlendAttachmentState blend = glow_blend(pl.glow);
+    if (f.blends.size() != 1 || std::memcmp(&f.blends[0], &blend, sizeof(blend)) != 0) return "its blending";
+    in.blend = false;  // (known above)
+    if (s.rect || s.gs || s.tess_hw || s.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || s.vte_cntl != 0x43f || full_write::state(in) != full_write::kNone) {
+        return "its state";
+    }
+    if (in.vp_x != 0.0f || in.vp_y != static_cast<float>(target->height) || in.vp_w != static_cast<float>(target->width) ||
+        in.vp_h != -static_cast<float>(target->height)) {
+        return "its viewport";
+    }
+    std::uint32_t offsets[glow_regions::kTapWords], filter[glow_regions::kFilterWords], param[2] = {};
+    if (!glow_words(pl, s, gx, offsets, filter, param)) return "its constants' buffers";
+    const glow_regions::Taps taps = glow_regions::taps_of(offsets, filter);
+    float scale[2];
+    std::memcpy(scale, param, sizeof(scale));
+    if (!taps.known || !(p.kind == Pass::kBlur ? glow_regions::alpha_stays(taps, scale[1]) : glow_regions::adds_nothing(scale[0]))) return "its constants";
+    p.x = taps.x;
+    p.y = taps.y;
+    return nullptr;
+}
+
+// The variant a blur or the addition is bound with, and its pipeline for the regions asked for.
+void glow_bound(GfxPipeline& pl, GfxPipeline& bound) {
+    g_glow.bound[pl.glow == kGlowAdd] = &bound;
+    note_tiles_bound(pl, bound);
+}
+
+// Whether this draw, a pass of the glow, is drawn by regions - they are looked for here, before the copy of the chain's
+// first image - or whole, which any of them may be. In the draws' order, its target's pending copy made.
+bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                      const GxStageRecords* gx) {
+    GlowDraws& w = g_glow;
+    t_glow_copied = 0;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) w.hooked = flip + 1;
+    const bool hooked = w.hooked && flip + 1 - w.hooked < 8;  // (draws recorded before a hook went are still to come)
+    glow_regions::Pass p;
+    const char* const other = glow_pass_of_locked(s, d, pl, vi, stages, gx, p);
+    p.plain = !other && !hooked;
+    if (other && s.color[0] && s.color[0]->format == kGlowFormat) {  // (the game makes other copies with it too)
+        static std::set<std::string> said;  // under g.mu
+        if (said.size() < 16 && said.insert(pl.name + other).second) {
+            host_log("render: the glow by regions: %s is not as its rules ask: %s (flip %llu)", pl.name.c_str(), other, static_cast<unsigned long long>(flip));
+        }
+    }
+    const bool intact = w.intact();
+    if (!intact) w.unsorted = -1;
+    const glow_regions::Chain::Answer a = w.chain.next(p, intact);
+    w.alpha = a.alpha;
+    if (a.sort) {
+        const auto made = [](const GfxPipeline* v) { return v && tiles_pipeline_of(*v); };
+        w.unsorted = !made(w.bound[0]) || !made(w.bound[1]) ? kGrPipeline
+                   : g.oob.address                          ? kGrDiagnostics  // it reads the draws' word the regions' address goes in
+                                                            : -1;
+        if (w.unsorted < 0) {
+            RtImage* const source = find_render_target(p.from);
+            target_direct_locked(*source, false);
+            if (!glow_regions_sort_locked(stages[1].images[0].view, p.from_w, p.from_h, a.reach)) w.unsorted = kGrSort;
+        }
+        if (w.unsorted >= 0) w.chain.unsorted();
+    }
+    if (pl.glow < kGlowBlur) return false;
+    const int unsorted = w.unsorted;
+    if (pl.glow == kGlowAdd) w.unsorted = -1;  // (the chain's end)
+    ++w.passes;
+    if (hooked) return w.drawn_whole(kGrHooks);
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f) return w.drawn_whole(kGrShaders);
+    if (a.why == glow_regions::kFirst && unsorted >= 0) return w.drawn_whole(unsorted);
+    if (a.why != glow_regions::kByRegions) return w.drawn_whole(a.why);
+    if (!occlusion_draw_plain()) return w.drawn_whole(kGrQuery);
+    if (g_glow_compare) {
+        RtImage* const whole = post_tiles_whole_locked(2, *s.color[0]);
+        if (whole && record_target_copy_raw_locked(*s.color[0], *whole, p.to_w, p.to_h)) {
+            t_glow_copied = p.to;
+        } else {
+            ++w.not_compared;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+// BBHOST_GLOW_REGIONS=compare: the pass just drawn by regions into t_glow_drawn drawn again whole, over the copy of what
+// was there before it, and the two compared.
+static void glow_compare(const GpuDraw& d) {
+    const std::uint64_t at = std::exchange(t_glow_drawn, 0);
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        drawn = find_render_target(at);
+        if (drawn) whole = post_tiles_whole_locked(2, *drawn);
+        if (!whole) ++g_glow.not_compared;
+    }
+    if (!whole) return;
+    t_glow_whole = whole;
+    const bool ok = draw_impl(d);
+    t_glow_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (ok) {
+        glow_regions_compare_locked(*drawn, *whole);
+    } else {
+        ++g_glow.not_compared;
+    }
+    g_glow.drawn();  // the chain goes on behind it
+}
+
+// How the glow was drawn since the last time (`all`: in the run); empty with the switch off or no glow drawn.
+std::string host_gpu_glow_regions_report(bool all) {
+    if (glow_regions_mode() == glow_regions::kWhole) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    const GlowDraws& w = g_glow;
+    if (!w.passes) return std::string();
+    std::uint64_t whole = 0;
+    std::string why;
+    for (int k = 0; k < kGrReasons; ++k) {
+        if (!w.whole[k]) continue;
+        whole += w.whole[k];
+        why += std::string(why.empty() ? ": " : ", ") + kGrNames[k] + " " + std::to_string(w.whole[k]);
+    }
+    std::string out = "the glow (BBHOST_GLOW_REGIONS=" + std::string(g_glow_compare ? "compare" : "1") + "): " + std::to_string(w.passes - whole) + " of " +
+                      std::to_string(w.passes) + " passes by regions; whole " + std::to_string(whole) + why;
+    if (w.alphas) out += "; the picture's alpha written beside " + std::to_string(w.alphas) + " additions";
+    if (const std::string share = glow_regions_share_locked(all); !share.empty()) out += "; " + share;
+    if (g_glow_compare) out += "; " + glow_regions_compared_locked() + ", passes not drawn whole for it " + std::to_string(w.not_compared);
+    return out;
+}
+
+// ---- A pair of draws made one (BBHOST_MERGE_DRAWS, host/merge_draws.h) ----
+namespace {
+struct MergedDraws {
+    const char* const picture;  // what its two draws make, for the log
+    const bool mix;             // the mix with the scene and its alpha: drawn for both by the first's stages, not the second's
+    // Its first draw as it was drawn last: the place in the draws its second has (the game draws them one right behind the
+    // other), what it drew into, and why the two cannot be drawn as one (null: its call is kept back, DrawCmds::draw_held).
+    std::uint64_t next = 0, target = 0;
+    VkImage image = VK_NULL_HANDLE;
+    const char* why = nullptr;
+    std::string detail;
+    // The scene's copy: the view it read the scene through, and the image of the second's pixel stage that goes in the place of.
+    // `filtered`: that brings a smaller scene to the picture's size, so its sampler goes in the place of that image's.
+    VkImageView scene = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    bool filtered = false;
+    std::size_t image_at = 0, sampler_at = 0;
+    // The mix: its pipeline, the variant it was bound with and its call, which the second's place takes; and the second's four
+    // numbers (kMergeAlpha).
+    GfxPipeline *first = nullptr, *bound = nullptr;
+    DrawCall call;
+    float number[4] = {};
+    std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
+    std::uint64_t pairs = 0, alone = 0, as_one = 0, as_one_filtered = 0, not_compared = 0;
+    std::map<std::string, std::uint64_t> apart;  // by why
+
+    bool drawn_apart(const char* reason, const std::string& about = {}) {
+        if (apart[reason]++ == 0) {
+            host_log("render: %s drawn in two: %s%s%s%s (flip %llu)", picture, reason, about.empty() ? "" : " (", about.c_str(),
+                     about.empty() ? "" : ")", static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+        return false;
+    }
+    bool plugin_hooks(const GpuDraw& d) {
+        const std::uint64_t flip = hle_video_flip_count();
+        if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) hooked = flip + 1;
+        return hooked && flip + 1 - hooked < 8;  // (draws recorded before a hook went are still to come)
+    }
+    VkPipeline pipeline_of(const GfxPipeline& v) const { return filtered ? filtered_pipeline_of(v) : tiles_pipeline_of(v); }
+    // Whether variant `v`, bound now, has the pipeline for both, and as the one before it had, what put_scene goes by.
+    bool made_like(const GfxPipeline& v, const GfxPipeline& before) const {
+        return pipeline_of(v) && (filtered ? v.filtered_binding == before.filtered_binding && v.filtered_sampler == before.filtered_sampler
+                                           : v.merge_binding == before.merge_binding);
+    }
+    void put_scene(StageImages& pixel) const {
+        if (filtered) pixel.samplers[sampler_at] = sampler;
+        StageImages::Image& im = pixel.images[image_at];
+        im.view = scene;
+        im.slot = 0;
+        im.resolved = true;
+        im.dim = 1;
+        im.arrayed = false;
+    }
+};
+MergedDraws g_merge{"the depth of field's picture", false}, g_mix{"the depth of field's mix with the scene", true};  // under g.mu
+MergedDraws& merged_pair(std::uint8_t merge) { return merge == kMergeMix || merge == kMergeDepth ? g_mix : g_merge; }
+const bool g_merge_compare = merge_draws_mode() == merge_draws::kCompare;
+// compare: a pair's first draw drawn once more, its call kept back now (merge_compare_first); the image its second is being
+// drawn into as the game asks for it (merge_compare); and the pair.
+thread_local bool t_merge_hold = false;
+thread_local RtImage* t_merge_whole = nullptr;
+thread_local MergedDraws* t_merge_pair = nullptr;
+
+// Whether element e's bytes for vertices first .. first + n - 1, as read_vertex_element reads them from guest memory, are
+// the bytes the GPU reads: served_fixed, or copied as the draw records from memory that is final by then - GX's upload heap,
+// or what a middleware or the game's wrapper draws from (host/mw_native.h: written before its call, kept until its draw has
+// run). Its records may be the draw's own objects' or a table's read from memory (draw_impl): a snapshot is theirs either way.
+bool merge_vertex_known(const VertexInputPlan& vi, const gcn::VertexElement& e, std::uint32_t first, std::uint32_t n) {
+    if (served_fixed(vi, e, first, n)) return true;
+    if (!n || e.location >= vi.attributes.size() || e.location >= 16) return false;
+    if (vi.served[e.location] == kServedSnapshot) return known_copies_draw();
+    if (vi.served[e.location] != kServedRecorded) return false;
+    const VkVertexInputAttributeDescription& a = vi.attributes[e.location];
+    std::uint32_t stride = 0;
+    for (const VkVertexInputBindingDescription& b : vi.bindings) {
+        if (b.binding == a.binding) stride = b.stride;
+    }
+    const std::uint32_t dfmt = (e.w3 >> 15) & 0xf, comps = dfmt == 4 ? 1 : dfmt == 11 ? 2 : dfmt == 13 ? 3 : dfmt == 14 ? 4 : 0;
+    if (!stride || !comps || a.binding >= 16 || !vi.va[a.binding]) return false;
+    const std::uint64_t va = vi.va[a.binding] + static_cast<std::uint64_t>(first) * stride + a.offset;
+    return recorded_in_heap(va, static_cast<std::uint64_t>(n - 1) * stride + comps * 4);
+}
+// ... and its indices: a middleware's, final at its call and copied by their bytes (mw_copies), or none, or the heap's.
+bool merge_indices_known(const GpuDraw& d) {
+    return !d.index_va || known_copies_draw() || recorded_in_heap(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type ? 4 : 2));
+}
+// The element an attribute of the draw reads into VGPRs vdata.., at least n of them; null: none.
+const gcn::VertexElement* merge_element(const VertexInputPlan& vi, int vdata, int n) {
+    for (const gcn::VertexElement& e : vi.elements) {
+        if (static_cast<int>(e.vdata) == vdata && static_cast<int>(e.count) >= n) return &e;
+    }
+    return nullptr;
+}
+// What of a pair's first draw's targets is not one RGBA16F image alone, or null. (A clear still owed to it - the middleware
+// clears each of its pictures before it draws it - is made ahead of the first draw's call, kept back or not: this draw's
+// pass takes it as its load op.)
+const char* merge_target_refusal(const DrawState& s, std::string& detail) {
+    const RtImage* const target = s.color[0];
+    const char* const other = !target                                                        ? "none"
+                              : target->depth                                                ? "a depth image"
+                              : target->layers != 1 || s.color_layer[0]                      ? "layers"
+                              : s.depth                                                      ? "a depth beside it"
+                              : std::any_of(s.color + 1, s.color + 8, [](const RtImage* r) { return r != nullptr; }) ? "others beside it"
+                                                                                             : nullptr;
+    if (!other && target->format == kMergeFormat) return nullptr;
+    detail = other ? std::string(other) : "format " + std::to_string(static_cast<int>(target->format));
+    return "the first draw's target";
+}
+// ... and of its second's is not that image as the first left it, its alpha alone written.
+const char* merge_over_refusal(const MergedDraws& m, const DrawState& s, std::string& detail) {
+    const RtImage* const target = s.color[0];
+    if (!target || target->base != m.target || target->image != m.image) return "the second draw's target is another";
+    detail = target->view_clear    ? "cleared between them"
+             : s.color_layer[0]    ? "layers"
+             : s.depth             ? "a depth beside it"
+             : std::any_of(s.color + 1, s.color + 8, [](const RtImage* r) { return r != nullptr; }) ? "others beside it"
+                                   : "";
+    if (!detail.empty()) return "the second draw's target";
+    return s.color_mask[0] != 0x8 ? "the second draw's write mask" : nullptr;
+}
+bool merge_edited(const GfxPipeline& pl) { return pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f; }
+const char* prim_of(const DrawState& s, full_write::Input& in) {
+    in.prim = s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST    ? full_write::kPrimTriangleList
+              : s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? full_write::kPrimTriangleStrip
+                                                               : full_write::kPrimOther;
+    return s.rect || s.gs || s.tess_hw || in.prim == full_write::kPrimOther ? "its primitive" : nullptr;
+}
+
+// Whether the device's linear filter takes a coordinate to 1/256 of a texel, as GPUs' do (full_write::filter_steady goes by
+// it): a software device weighs by the coordinate itself. (BBHOST_TEST_FILTER_STEPS=1: taken as one that does, for a run
+// of what asks for it on such a device under the validation layer; its pictures are off by roundings there.)
+bool filter_in_steps() {
+    static const bool so = [] {
+        if (const char* e = std::getenv("BBHOST_TEST_FILTER_STEPS"); e && *e == '1') return true;
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(g.phys, &p);
+        return p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && p.limits.subTexelPrecisionBits == 8;
+    }();
+    return so;
+}
+
+// What keeps the scene's copy (0b0acf50+ccbf44a6: max(0, a sample of its image) in every channel, at the texture coordinates
+// v8 and v9 of the quad in v4..v7) from being drawn by the draw behind it, or null: anything but every pixel of one
+// RGBA16F target written with the texel at its own place, through a nearest filter, of an image that holds no value the
+// target does not; or, of a smaller image, with what a linear filter finds there (stretch_samplers), where any draw over the
+// target finds the same (full_write::filter_steady). m.scene, m.sampler: that image's view and, for the filter, its sampler.
+const char* merge_copy_refusal_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi,
+                                      const StageImages* stages, std::string& detail) {
+    m.scene = VK_NULL_HANDLE;
+    m.sampler = VK_NULL_HANDLE;
+    m.filtered = false;
+    if (const char* why = merge_target_refusal(s, detail)) return why;
+    const RtImage* const target = s.color[0];
+    if (merge_edited(pl)) return "its shaders edited";
+    if (!vi) return "the copy's vertices";
+    if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return "the copy's images";
+    const StageImages::Image& im = stages[1].images[0];
+    if (!im.resolved || !im.view || !stages[1].samplers[0]) return "the copy's image";
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{};
+    ViewRecord vr;
+    if (describe_view_locked(im.view, vr)) {
+        const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+        const VkComponentMapping& map = vr.view_info.components;
+        const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+        if (vr.image == target->image || vr.view_info.viewType != VK_IMAGE_VIEW_TYPE_2D || sr.baseMipLevel != 0 || sr.levelCount != 1 ||
+            sr.baseArrayLayer != 0 || sr.layerCount != 1 || !identity(map.r, VK_COMPONENT_SWIZZLE_R) || !identity(map.g, VK_COMPONENT_SWIZZLE_G) ||
+            !identity(map.b, VK_COMPONENT_SWIZZLE_B)) {
+            return "the scene's view";
+        }
+        format = vr.view_info.format;
+        extent = {vr.image_info.extent.width, vr.image_info.extent.height};
+    } else if (!upscale_pass_picture_locked(im.view, format, extent)) {  // (the upscaler's picture in the scene's place, draw_impl)
+        return "the scene's view not known";
+    }
+    if (format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && format != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        detail = "format " + std::to_string(static_cast<int>(format));
+        return "the scene's format";
+    }
+    const bool filtered = extent.width != target->width || extent.height != target->height;
+    const VkFilter filter = filtered ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    VkSamplerCreateInfo sci{};
+    if (!describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != filter || sci.minFilter != filter || sci.anisotropyEnable ||
+        sci.compareEnable || sci.unnormalizedCoordinates) {
+        return "the copy's sampler";
+    }
+    full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name);
+    in.area_w = target->width;
+    in.area_h = target->height;
+    if (pl.lean_variant && !pl.lean_variant->failed) pipeline_ps_rules(*pl.lean_variant, in.discard, in.branches);
+    const gcn::VertexElement *const pos = merge_element(*vi, 4, 4), *const uv = merge_element(*vi, 8, 2);
+    std::uint32_t ids[6];
+    if (!pos || !uv || in.vertices > 6 || draw_vertex_ids(d, in.vertices, ids)) return "the copy's vertices";
+    const auto [lo, hi] = std::minmax_element(ids, ids + in.vertices);
+    if (!merge_indices_known(d)) return "the copy's indices not known to be the GPU's";
+    for (const gcn::VertexElement* const e : {pos, uv}) {
+        if (merge_vertex_known(*vi, *e, *lo, *hi - *lo + 1)) continue;
+        detail = std::string(e == pos ? "positions, " : "coordinates, ") + vertex_served_name(vi->served[e->location & 15]);
+        return "the copy's vertices not known to be the GPU's";
+    }
+    in.bytes_unknown = false;
+    if (const int fail = full_write::check(in); fail != full_write::kNone) {
+        detail = full_write::fail_name(fail);
+        return "the copy leaves pixels out";
+    }
+    float coords[6][2];
+    for (std::uint32_t v = 0; v < in.vertices; ++v) {
+        float c[4];
+        if (read_vertex_element(*vi, *uv, ids[v], c)) return "the copy's vertices";
+        coords[v][0] = c[0];
+        coords[v][1] = c[1];
+    }
+    if (!full_write::texel_exact(in, coords)) return "the copy's pixels not each its own texel";
+    if (filtered && (!filter_in_steps() || !full_write::filter_steady(in, coords, extent.width, extent.height))) {
+        detail = std::to_string(extent.width) + "x" + std::to_string(extent.height) + " into " + std::to_string(target->width) + "x" +
+                 std::to_string(target->height);
+        return "the scene of a size a filter may find otherwise";
+    }
+    if (!occlusion_draw_plain()) return "an occlusion query";
+    m.scene = im.view;
+    m.sampler = stages[1].samplers[0];
+    m.filtered = filtered;
+    return nullptr;
+}
+
+// `n` numbers of the one constant buffer a stage of these draws reads, from its dword `at` on, where they are known to be the
+// ones the GPU reads: in GX's upload heap, or in memory the middleware's library named as known (resolve_stage_buffers'
+// mw_known). False, with why.
+bool merge_constants(const gcn::TranslateResult& meta, const std::uint32_t* user, const GxStageRecords* gx, std::uint32_t at, std::uint32_t n,
+                     float* out, std::string& detail) {
+    const auto no = [&](const char* what) {
+        detail = what;
+        return false;
+    };
+    std::size_t k = meta.buffers.size();
+    for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
+        if (meta.buffers[i].pointer) continue;  // the table it is found through
+        if (k != meta.buffers.size()) return no("more than one constant buffer");
+        k = i;
+    }
+    if (k == meta.buffers.size()) return no("no constant buffer");
+    const std::uint64_t base = velo_matrix_base(meta, k, user, gx, at + n);
+    if (!base) return no("its constants");
+    if (!recorded_in_heap(base + at * 4, n * 4)) {
+        const GxStagePlan* const plan = t_mw_draw && gx && g_binding_plans ? &stage_plan(meta, *gx) : nullptr;
+        if (!plan || k >= plan->buffers.size() || plan->buffers[k].source != GxBindingPlan::kCb || !((gx->obj_cb_set >> plan->buffers[k].slot) & 1) ||
+            gx->cb_home[plan->buffers[k].slot] != mw_native::kKnownHandle) {
+            return no("its constants not known to be the GPU's");
+        }
+    }
+    std::memcpy(out, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base + at * 4)), n * sizeof(float));
+    return true;
+}
+
+// The corners of a draw's triangle, as the middleware's vertex shaders here put them out (7d668276, 4c37ae6d and d3ca03f3) -
+// read from their code: x and y are v4 and v5, each times a constant (dwords 20 and 21 of the one buffer they read), z 0.1 and
+// w 1 - from bytes known to be the GPU's. `coords`: and the coordinates the first two put out with them, v8 and v9: 7d668276 as
+// they are, 4c37ae6d each with a constant added (dwords 136 and 137 - the other's buffer ends before them). False, with why.
+bool merge_corners(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const GxStageRecords* gx,
+                   full_write::Input& in, std::string& detail, float (*coords)[2]) {
+    const auto no = [&](const char* what) {
+        detail = what;
+        return false;
+    };
+    if (!vi || s.vte_cntl != 0x43f || in.vertices != 3) return no("its input");
+    float scale[2], offset[2] = {};
+    if (!merge_constants(pl.vs.meta(), s.vs_user, gx, 20, 2, scale, detail)) return false;
+    const bool moved = coords && pl.name.compare(0, 8, "4c37ae6d") == 0;
+    if (moved && !merge_constants(pl.vs.meta(), s.vs_user, gx, 136, 2, offset, detail)) return false;
+    const gcn::VertexElement *const pos = merge_element(*vi, 4, 2), *const uv = coords ? merge_element(*vi, 8, 2) : nullptr;
+    std::uint32_t ids[3];
+    if (!pos || (coords && !uv) || draw_vertex_ids(d, 3, ids)) return no("its vertices");
+    const auto [lo, hi] = std::minmax_element(ids, ids + 3);
+    for (const gcn::VertexElement* const e : {pos, uv}) {
+        if (!e || (merge_indices_known(d) && merge_vertex_known(*vi, *e, *lo, *hi - *lo + 1))) continue;
+        detail = std::string("its vertices not known to be the GPU's: ") + vertex_served_name(vi->served[e->location & 15]);
+        return false;
+    }
+    for (std::uint32_t v = 0; v < 3; ++v) {
+        float c[4];
+        if (const char* why = read_vertex_element(*vi, *pos, ids[v], c)) return no(why);
+        in.pos[v][0] = scale[0] * c[0];
+        in.pos[v][1] = scale[1] * c[1];
+        in.pos[v][2] = 0.1f;
+        in.pos[v][3] = 1.0f;
+        if (!coords) continue;
+        if (const char* why = read_vertex_element(*vi, *uv, ids[v], c)) return no(why);
+        coords[v][0] = c[0] + offset[0];
+        coords[v][1] = c[1] + offset[1];
+    }
+    in.known_vs = true;
+    return true;
+}
+
+// Why such a draw does not write every pixel of its one target, or null - all four channels asked for, as it is drawn for both
+// (`first`: a pair's first, whose own mask is asked).
+const char* merge_leaves_pixels(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const GxStageRecords* gx, bool first,
+                                full_write::Input& in, std::string& detail, float (*coords)[2] = nullptr) {
+    in = full_write_state(s, 0);
+    if (!first) in.mask = 0xf;
+    in.area_w = s.color[0]->width;
+    in.area_h = s.color[0]->height;
+    in.simple = !d.indirect_va && d.instance_count <= 1;
+    in.vertices = d.index_count;
+    const char* const prim = prim_of(s, in);
+    if (prim) detail = prim;
+    if (prim || !merge_corners(s, d, pl, vi, gx, in, detail, coords)) return first ? "the first draw's vertices" : "the second draw's vertices";
+    if (const int fail = full_write::check(in); fail != full_write::kNone) {
+        detail = full_write::fail_name(fail);
+        return first ? "the first draw leaves pixels out" : "the second draw leaves pixels out";
+    }
+    return nullptr;
+}
+
+// What keeps the draw behind the scene's copy from being drawn for both, or null: anything but the alpha of every pixel the
+// copy wrote, and no more, over it as it is; and for a filtered scene, with the pixel's own place for its coordinates as well.
+// m.image_at, m.sampler_at: the image of its pixel stage the scene's view goes in the place of, and the sampler the copy's does.
+const char* merge_second_refusal_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi,
+                                        const StageImages* stages, const GxStageRecords* gx, std::string& detail) {
+    if (const char* why = merge_over_refusal(m, s, detail)) return why;
+    if (merge_edited(pl)) return "its shaders edited";
+    if (!pl.tiles_bound || !m.pipeline_of(*pl.tiles_bound)) return "its pipeline not made";
+    const std::vector<gcn::ImageBinding>& images = pl.ps.meta().images;
+    const std::uint32_t binding = m.filtered ? pl.tiles_bound->filtered_binding : pl.tiles_bound->merge_binding;
+    std::size_t& image = m.image_at;
+    image = 0;
+    while (image < images.size() && images[image].binding != binding) ++image;
+    if (image == images.size() || stages[1].images.size() != images.size() || images[image].storage || images[image].dim != 1 ||
+        images[image].arrayed || images[image].depth || images[image].kind) {
+        return "the second draw's images";
+    }
+    if (m.filtered) {
+        const std::vector<gcn::SamplerBinding>& samplers = pl.ps.meta().samplers;
+        m.sampler_at = 0;
+        while (m.sampler_at < samplers.size() && samplers[m.sampler_at].binding != pl.tiles_bound->filtered_sampler) ++m.sampler_at;
+        if (m.sampler_at == samplers.size() || stages[1].samplers.size() != samplers.size()) return "the second draw's samplers";
+    }
+    full_write::Input in;
+    float coords[6][2];
+    if (const char* why = merge_leaves_pixels(s, d, pl, vi, gx, false, in, detail, m.filtered ? coords : nullptr)) return why;
+    if (m.filtered && !full_write::texel_exact(in, coords, 1e-7)) return "the second draw's coordinates";
+    return occlusion_draw_plain() ? nullptr : "an occlusion query";
+}
+
+// What keeps the mix with the scene (d3ca03f3 and any pixel shader: one that can leave a pixel out gets no pipeline for the
+// pair) from being drawn by the draw behind it, or null: anything but every pixel of one RGBA16F target, in all its channels.
+const char* merge_mix_refusal_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const GxStageRecords* gx,
+                                     std::string& detail) {
+    if (const char* why = merge_target_refusal(s, detail)) return why;
+    if (merge_edited(pl)) return "its shaders edited";
+    if (g.bindless || !cb_push_on()) return "its descriptors";  // (set 3 holds every image, or its constants are in its own sets)
+    full_write::Input in;
+    if (const char* why = merge_leaves_pixels(s, d, pl, vi, gx, true, in, detail)) return why;
+    return occlusion_draw_plain() ? nullptr : "an occlusion query";
+}
+
+// What keeps the draw behind it (4c37ae6d+bf368417: its alpha a number times the depth at the pixel's place and another, in
+// one fused multiply-add) from being drawn with it, or null: anything but the alpha of every pixel, each from the one texel
+// of the depth its centre lies in. The pipeline is the mix's variant's, and asked for here, where the second's set is known.
+const char* merge_depth_refusal_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi,
+                                       const StageImages* stages, const GxStageRecords* const* gx, std::string& detail) {
+    if (const char* why = merge_over_refusal(m, s, detail)) return why;
+    if (merge_edited(pl)) return "its shaders edited";
+    if (!m.first || !m.bound || !m.bound->merge_input) return "the first draw's variant";
+    GfxPipeline& bound = *m.bound;
+    const auto set_of = [](const GfxPipeline& v, int st) { return v.set_layouts[st] ? v.set_layouts[st] : g.gfx_set_layout; };
+    if (!bound.tiles_asked) {
+        bound.merge_input->second = set_of(pl, 1);
+        bound.merge_input->layout = merged_pipeline_layout(set_of(bound, 0), set_of(bound, 1), bound.uniform_layout, set_of(pl, 1));
+        note_tiles_bound(*m.first, bound);
+    }
+    if (!tiles_pipeline_of(bound)) return "its pipeline not made";
+    if (bound.merge_input->second != set_of(pl, 1)) return "the second draw's set";
+    const std::vector<gcn::ImageBinding>& images = pl.ps.meta().images;
+    const std::vector<gcn::SamplerBinding>& samplers = pl.ps.meta().samplers;
+    std::size_t at = 0, smp = 0;
+    while (at < images.size() && images[at].binding != kMergeAlpha.image) ++at;
+    while (smp < samplers.size() && samplers[smp].binding != gcn::kBindingSampler0) ++smp;
+    if (at == images.size() || smp == samplers.size() || stages[1].images.size() != images.size() || stages[1].samplers.size() != samplers.size() ||
+        images[at].storage || images[at].dim != 1 || images[at].arrayed || images[at].depth || images[at].kind) {
+        return "the second draw's images";
+    }
+    const StageImages::Image& im = stages[1].images[at];
+    ViewRecord vr;
+    if (!im.resolved || !im.view || im.dim != 1 || im.arrayed || !describe_view_locked(im.view, vr)) return "the depth's view not known";
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const VkComponentSwizzle r = vr.view_info.components.r;
+    if (vr.image == s.color[0]->image || vr.view_info.viewType != VK_IMAGE_VIEW_TYPE_2D || sr.baseMipLevel != 0 || sr.levelCount != 1 ||
+        sr.baseArrayLayer != 0 || sr.layerCount != 1 || (r != VK_COMPONENT_SWIZZLE_IDENTITY && r != VK_COMPONENT_SWIZZLE_R)) {
+        return "the depth's view";
+    }
+    VkSamplerCreateInfo sci{};
+    if (!stages[1].samplers[smp] || !describe_sampler_locked(stages[1].samplers[smp], sci) || sci.magFilter != VK_FILTER_NEAREST ||
+        sci.minFilter != VK_FILTER_NEAREST || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+        return "the depth's sampler";
+    }
+    full_write::Input in;
+    float coords[6][2];
+    if (const char* why = merge_leaves_pixels(s, d, pl, vi, gx[0], false, in, detail, coords)) return why;
+    const VkExtent3D& size = vr.image_info.extent;
+    if (!full_write::texel_known(in, coords, size.width, size.height)) {
+        detail = std::to_string(size.width) + "x" + std::to_string(size.height) + " into " + std::to_string(in.width) + "x" + std::to_string(in.height);
+        return "the pixels not each one texel of the depth";
+    }
+    if (!merge_constants(pl.ps.meta(), s.ps_user, gx[1], 154 * 4, 1, &m.number[0], detail) ||
+        !merge_constants(pl.ps.meta(), s.ps_user, gx[1], 186 * 4, 1, &m.number[1], detail)) {
+        return "the second draw's constants";
+    }
+    m.number[2] = static_cast<float>(size.width) / static_cast<float>(in.width);
+    m.number[3] = static_cast<float>(size.height) / static_cast<float>(in.height);
+    return occlusion_draw_plain() ? nullptr : "an occlusion query";
+}
+
+// A pair's first draw is the one under way: whether its call is kept back, for the draw behind it to be drawn for both. In
+// the draws' order, once its images and samplers are the ones it binds.
+bool merge_first_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                        const GxStageRecords* const* gx) {
+    const bool hooks = m.plugin_hooks(d);
+    m.detail.clear();
+    m.why = m.mix ? merge_mix_refusal_locked(s, d, pl, vi, gx[0], m.detail) : merge_copy_refusal_locked(m, s, d, pl, vi, stages, m.detail);
+    if (!m.why && hooks) m.why = "a plugin hooks draws";
+    m.next = draw_place() + 1;
+    m.target = s.color[0] ? s.color[0]->base : 0;
+    m.image = s.color[0] ? s.color[0]->image : VK_NULL_HANDLE;
+    m.first = m.bound = nullptr;  // (merge_bound)
+    if (m.why) return false;
+    if (g_merge_compare && !t_merge_hold) {
+        t_merge_copied = m.target;  // drawn as asked first (merge_compare_first)
+        t_merge_pair = &m;
+        return false;
+    }
+    return true;
+}
+
+// A pair's second is the draw under way: whether it is drawn for both - the one behind the scene's copy with the scene's view
+// in its image's place (MergedDraws::put_scene).
+bool merge_second_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                         const GxStageRecords* const* gx) {
+    const bool hooks = m.plugin_hooks(d), behind = m.next == draw_place();
+    m.next = 0;
+    if (!behind) {
+        ++m.alone;
+        return false;
+    }
+    ++m.pairs;
+    if (m.why) return m.drawn_apart(m.why, m.detail);
+    if (hooks) return m.drawn_apart("a plugin hooks draws");
+    std::string detail;
+    const char* const why = m.mix ? merge_depth_refusal_locked(m, s, d, pl, vi, stages, gx, detail)
+                                  : merge_second_refusal_locked(m, s, d, pl, vi, stages, gx[0], detail);
+    if (why) return m.drawn_apart(why, detail);
+    return DrawCmds::held(&m) || m.drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
+}
+
+// What a variant's pipeline that draws its own vertices in another way is made with, kept before that is asked for.
+void merge_input_of(GfxPipeline& bound, const VertexInputPlan* vi, const DrawState& s) {
+    if (bound.tiles_asked || bound.filtered_asked || bound.merge_input || !vi) return;
+    auto input = std::make_unique<MergeInput>();
+    input->bindings = vi->bindings;
+    input->attributes = vi->attributes;
+    input->depth_clamp = fixed_state(s).depth_clamp;
+    bound.merge_input = std::move(input);
+}
+// The variant the draw whose stages draw for both is bound with, and what its pipeline for the pair is made with. That is asked
+// for here, for the next draws; the mix's, by the draw behind it (merge_depth_refusal_locked).
+void merge_bound(MergedDraws& m, GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan* vi, const DrawState& s) {
+    merge_input_of(bound, vi, s);
+    if (m.mix) {
+        m.first = &pl;
+        m.bound = &bound;
+    } else if (bound.merge_input) {
+        note_tiles_bound(pl, bound, m.filtered);
+    }
+}
+}  // namespace
+
+// BBHOST_MERGE_DRAWS=compare: a pair's first draw just drawn as the game asks for it, into the picture t_merge_copied: kept in
+// an image of its own, for the second draw as the game asks for it; what is there replaced by a value no scene has, so that
+// a pixel nothing writes shows; and the draw made again, its call kept back.
+static void merge_compare_first(const GpuDraw& d) {
+    const std::uint64_t at = std::exchange(t_merge_copied, 0);
+    MergedDraws& m = *t_merge_pair;
+    if (!t_elide_drawn) return;  // it was not drawn
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        RtImage* const drawn = find_render_target(at);
+        RtImage* const whole = drawn ? post_tiles_whole_locked(3, *drawn) : nullptr;
+        if (!whole || !record_target_copy_raw_locked(*drawn, *whole, drawn->width, drawn->height)) {
+            ++m.not_compared;
+            return;
+        }
+        post_tiles_stain_locked(*drawn);
+    }
+    t_merge_hold = true;
+    const bool ok = draw_impl(d);
+    t_merge_hold = false;
+    if (ok) return;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    RtImage* const drawn = find_render_target(at);
+    RtImage* const whole = drawn ? post_tiles_whole_locked(3, *drawn) : nullptr;
+    if (whole) record_target_copy_raw_locked(*whole, *drawn, drawn->width, drawn->height);
+    ++m.not_compared;
+}
+
+// ... and the pair just drawn as one into t_merge_drawn: its second drawn as the game asks for it over the copy kept, and the
+// two pictures compared.
+static void merge_compare(const GpuDraw& d) {
+    const std::uint64_t at = std::exchange(t_merge_drawn, 0);
+    MergedDraws& m = *t_merge_pair;
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        drawn = find_render_target(at);
+        if (drawn) whole = post_tiles_whole_locked(3, *drawn);
+        if (!whole) ++m.not_compared;
+    }
+    if (!whole) return;
+    t_merge_whole = whole;
+    const bool ok = draw_impl(d);
+    t_merge_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (ok) {
+        merge_draws_compare_locked(*drawn, *whole, m.mix);
+    } else {
+        ++m.not_compared;
+    }
+}
+
+// BBHOST_GRADING_TABLE=compare: the picture just graded with the small table into t_grading_drawn graded again with the
+// game's, into an image of its own, and the two compared.
+static thread_local RtImage* t_grading_whole = nullptr;
+static void grading_compare(const GpuDraw& d) {
+    const std::uint64_t at = std::exchange(t_grading_drawn, 0);
+    if (!t_elide_drawn) return;  // it was not drawn
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        drawn = find_render_target(at);
+        if (drawn) whole = post_tiles_whole_locked(4, *drawn);
+        if (!whole) grading_table_not_compared_locked();
+    }
+    if (!whole) return;
+    t_grading_whole = whole;
+    const bool ok = draw_impl(d);
+    t_grading_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (ok) {
+        grading_table_compare_locked(*drawn, *whole);
+    } else {
+        grading_table_not_compared_locked();
+    }
+}
+
+// How the depth of field's pictures were drawn, in the run so far; empty with the switch off or none drawn.
+std::string host_gpu_merge_draws_report() {
+    if (merge_draws_mode() == merge_draws::kApart) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    std::string out;
+    for (const MergedDraws* const m : {&g_merge, &g_mix}) {
+        if (!m->pairs && !m->alone) continue;
+        out += out.empty() ? std::string(m->picture) + " (BBHOST_MERGE_DRAWS=" + merge_draws::mode_name(merge_draws_mode()) + "): " : "; " + std::string(m->picture) + ": ";
+        out += std::to_string(m->as_one) + " of " + std::to_string(m->pairs) + " drawn by one draw";
+        if (m->as_one_filtered) out += " (" + std::to_string(m->as_one_filtered) + " with the scene brought to its size)";
+        const char* sep = ", in two: ";
+        for (const auto& [why, n] : m->apart) {
+            out += sep + why + " " + std::to_string(n);
+            sep = ", ";
+        }
+        if (m->alone) out += ", second draws with no first right before them " + std::to_string(m->alone);
+        if (g_merge_compare) out += "; " + merge_draws_compared_locked(m->mix) + ", not drawn in two for it " + std::to_string(m->not_compared);
+    }
+    if (out.empty()) return out;
+    const HeldDraws& h = DrawCmds::held_counts();
+    out += "; first draws kept back " + std::to_string(h.held) + ", left out " + std::to_string(h.left_out) + ", drawn after all " + std::to_string(h.released);
+    if (h.released) out += std::string(" (the last ahead of: ") + h.last_before + ")";
+    return out;
+}
+
+// ---- The motion blur by tiles (BBHOST_MOTION_TILES, host/motion_tiles.h) ----
+namespace {
+// What a pass of it reads and writes, and its constants.
+struct MotionPass {
+    RtImage *from = nullptr, *to = nullptr;
+    VkImageView velocity = VK_NULL_HANDLE;
+    VkImage map = VK_NULL_HANDLE;   // the velocity map's image
+    RtImage* map_target = nullptr;  // and its target, where it is one's
+    std::uint32_t map_w = 0, map_h = 0;
+    motion_tiles::Blur blur;
+};
+struct MotionBlur {
+    motion_tiles::Known known;
+    motion_tiles::Worth worth;
+    // The first pass drawn last, until its second: the place in the draws that has (the game draws one right behind the other);
+    // the counts of what touches images, and its two images, each with the number of its last write, as its draw left them; and
+    // its constants. `plain`: it was as the rules ask; `tiles`: and drawn by them, against `mask`.
+    bool open = false, plain = false, tiles = false;
+    std::uint64_t next = 0, dispatches = 0;
+    std::uint64_t flip = 0;  // when it was drawn
+    std::uint64_t from = 0, to = 0, from_write = 0, to_write = 0;
+    VkImage from_image = VK_NULL_HANDLE, to_image = VK_NULL_HANDLE, map = VK_NULL_HANDLE;
+    std::uint32_t steps = 0;
+    motion_tiles::Blur blur;
+    RtImage* mask = nullptr;
+    std::uint64_t target = 0;  // of the second pass behind it
+    // Behind a pair that is as it should be: its first two images, whose texels are not the game's any more once a pair goes by
+    // tiles - the first holds what was the target's, the second an older frame's where nothing moved -, each with the number of
+    // its last write; base 0: written whole since, its own again.
+    struct Left {
+        std::uint64_t base = 0, write = 0;
+    } left[2];
+    bool left_tiles = false;
+    std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
+    const char* off = nullptr;  // why every pair is drawn whole from then on
+    bool first_whole = false;  // compare: the first pass drawn whole is in its image
+    std::uint64_t pairs = 0, by_tiles = 0, unlike = 0, strays = 0, not_compared = 0;
+    std::map<std::string, std::uint64_t> whole;  // by why
+
+    // What the rules judge a pair by, for the log.
+    float told = 0;
+    std::string numbers(const motion_tiles::Grid& g) const {
+        char text[224];
+        std::snprintf(text, sizeof(text), "%ux%u, motions by %g %g %g %g, steps by %g %g %g %g, the limit %g, a tile still under %.2f of it", g.width, g.height,
+                      blur.speed[0], blur.speed[1], blur.speed[2], blur.speed[3], blur.step[0], blur.step[1], blur.step[2], blur.step[3], blur.least,
+                      motion_tiles::still_part(blur));
+        return text;
+    }
+    int drawn_whole(const char* reason, const std::string& about = {}) {
+        if (whole[reason]++ == 0) {
+            host_log("render: the motion blur drawn whole: %s%s%s%s (flip %llu)", reason, about.empty() ? "" : " (", about.c_str(), about.empty() ? "" : ")",
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+        return -1;
+    }
+    // Whether its images are still as the open first pass's draw left them: written by nothing since, but for the draw under way,
+    // whose lookup has counted a target of its own already.
+    bool untouched() const {
+        const auto as_left = [](std::uint64_t base, VkImage image, std::uint64_t write) {
+            const RtImage* const r = find_render_target(base);
+            return r && r->image == image && !r->view_clear && (r->last_write == write || r->last_write > g_rt_writes_before_draw);
+        };
+        return as_left(from, from_image, from_write) && as_left(to, to_image, to_write);
+    }
+    void first_drawn() {
+        next = draw_place() + 1;
+        dispatches = g.dispatches.load(std::memory_order_relaxed);
+        const RtImage *const a = find_render_target(from), *const b = find_render_target(to);
+        from_image = a ? a->image : VK_NULL_HANDLE;
+        from_write = a ? a->last_write : 0;
+        to_image = b ? b->image : VK_NULL_HANDLE;
+        to_write = b ? b->last_write : 0;
+    }
+    void pair_drawn() {
+        const std::uint64_t base[2] = {from, to};
+        for (int k = 0; k < 2; ++k) {
+            const RtImage* const r = find_render_target(base[k]);
+            left[k] = r ? Left{base[k], r->last_write} : Left{};
+        }
+    }
+};
+MotionBlur g_motion;  // under g.mu
+const bool g_motion_compare = motion_tiles_mode() == motion_tiles::kCompare;
+thread_local RtImage* t_motion_whole = nullptr;  // compare: the image the pass is being drawn whole into (motion_compare)
+constexpr int kMotionWhole = 5;  // post_tiles_whole_locked: the images of the first pass and, behind it, the second
+
+// A view of all of a two-dimensional image of one level, its channels in their places.
+bool whole_view_locked(VkImageView view, ViewRecord& vr) {
+    if (!view || !describe_view_locked(view, vr)) return false;
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const VkComponentMapping& map = vr.view_info.components;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    return vr.view_info.viewType == VK_IMAGE_VIEW_TYPE_2D && sr.baseMipLevel == 0 && sr.levelCount == 1 && sr.baseArrayLayer == 0 && sr.layerCount == 1 &&
+           identity(map.r, VK_COMPONENT_SWIZZLE_R) && identity(map.g, VK_COMPONENT_SWIZZLE_G) && identity(map.b, VK_COMPONENT_SWIZZLE_B) &&
+           identity(map.a, VK_COMPONENT_SWIZZLE_A);
+}
+
+// The pass this draw is. Null, and it is plain: every pixel of one RGBA16F target written, read from a picture of the same shape
+// at the pixel's own texel and from a velocity map, through filters whose rounding the rules know; else what of it is not so.
+const char* motion_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                                  const GxStageRecords* const* gx, MotionPass& p, std::string& detail) {
+    const std::vector<gcn::ImageBinding>& images = pl.ps.meta().images;
+    const std::vector<gcn::SamplerBinding>& samplers = pl.ps.meta().samplers;
+    // The picture's and the map's, by their bindings.
+    const StageImages::Image* im[2] = {};
+    VkSampler smp[2] = {};
+    if (images.size() == 2 && samplers.size() == 2 && stages[1].images.size() == 2 && stages[1].samplers.size() == 2) {
+        for (std::size_t k = 0; k < 2; ++k) {
+            if (const std::uint32_t at = images[k].binding - gcn::kBindingImage0; at < 2 && stages[1].images[k].resolved) im[at] = &stages[1].images[k];
+            if (const std::uint32_t at = samplers[k].binding - gcn::kBindingSampler0; at < 2) smp[at] = stages[1].samplers[k];
+        }
+    }
+    p.from = im[0] ? find_render_target(image_base(*im[0])) : nullptr;
+    p.to = s.color[0];
+    if (!t_mw_draw) return "not the middleware's draw";
+    if (merge_target_refusal(s, detail)) return "its target";
+    if (merge_edited(pl)) return "its shaders edited";
+    if (pl.np_pass != nativeplus::Pass::None) return "Native+ draws it its own way";
+    if (!im[0] || !im[1] || !smp[0] || !smp[1] || !stages[0].images.empty()) return "its images";
+    if (!p.from || p.from == p.to || p.from->format != p.to->format || p.from->width != p.to->width || p.from->height != p.to->height) return "its picture";
+    ViewRecord picture, map;
+    if (!whole_view_locked(im[0]->view, picture) || picture.image != p.from->image) return "its picture's view";  // (a copy left undrawn, its source in its place)
+    if (!whole_view_locked(im[1]->view, map)) return "its velocity map's view";
+    if (map.view_info.format != VK_FORMAT_R16G16B16A16_SFLOAT && map.view_info.format != VK_FORMAT_R16G16_SFLOAT) {
+        detail = "format " + std::to_string(static_cast<int>(map.view_info.format));
+        return "its velocity map";
+    }
+    p.velocity = im[1]->view;
+    p.map = map.image;
+    p.map_w = map.image_info.extent.width;
+    p.map_h = map.image_info.extent.height;
+    p.map_target = find_render_target(image_base(*im[1]));
+    if (p.map_target && p.map_target->image != map.image) p.map_target = nullptr;
+    for (int k = 0; k < 2; ++k) {
+        VkSamplerCreateInfo sci{};
+        const auto edge = [&](VkSamplerAddressMode m) {
+            return m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE || (k == 1 && m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT);
+        };
+        if (!describe_sampler_locked(smp[k], sci) || sci.magFilter > VK_FILTER_LINEAR || sci.minFilter > VK_FILTER_LINEAR || !edge(sci.addressModeU) ||
+            !edge(sci.addressModeV) || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+            return k ? "its velocity map's sampler" : "its picture's sampler";
+        }
+    }
+    if (!filter_in_steps()) return "a filter that goes in no steps";
+    full_write::Input in;
+    float coords[6][2];
+    if (merge_leaves_pixels(s, d, pl, vi, gx[0], true, in, detail, coords)) return "it may leave pixels out";
+    if (!full_write::texel_exact(in, coords, 1e-7)) {
+        detail = coords_text(in, coords);
+        return "its pixels not each its own texel";
+    }
+    if (!full_write::filter_steady(in, coords, in.width, in.height)) {
+        detail = std::to_string(in.width) + "x" + std::to_string(in.height);
+        return "a size at which the filter may miss a pixel's own texel";
+    }
+    float numbers[motion_tiles::kWords];
+    if (!merge_constants(pl.ps.meta(), s.ps_user, gx[1], motion_tiles::kFirst, motion_tiles::kWords, numbers, detail)) return "its constants";
+    std::uint32_t words[motion_tiles::kWords];
+    std::memcpy(words, numbers, sizeof(words));
+    p.blur = motion_tiles::blur_of(words);
+    return occlusion_draw_plain() ? nullptr : "an occlusion query";
+}
+
+// What the open first pass left out of its target, put in after all: `picture` holds what it read.
+void motion_complete_locked(const RtImage& picture) {
+    MotionBlur& m = g_motion;
+    RtImage* const between = find_render_target(m.to);
+    if (!between) return;
+    if (!motion_tiles_rest_locked(picture, *between, *m.mask)) {
+        static int logs = 0;  // under g.mu
+        if (logs++ < 8) host_log("render: the motion blur by tiles: a first pass could not be completed (flip %llu)", static_cast<unsigned long long>(hle_video_flip_count()));
+        return;
+    }
+    run_forget_recorded_locked();
+    render_rt_written_locked(*between);
+    if (g_motion_compare && m.first_whole) {
+        if (RtImage* const whole = post_tiles_whole_locked(kMotionWhole, *between)) motion_tiles_compare_locked(*between, *whole);
+    }
+}
+// The open first pass was drawn by tiles, and the draw under way is not the second it was drawn for.
+void motion_unlike_locked(const char* what, const std::string& name) {
+    MotionBlur& m = g_motion;
+    m.open = m.tiles = false;
+    if (motion_tiles_mutant() != 2) {
+        m.known.forget();
+        if (m.unlike++ < 8) {
+            host_log("render: the motion blur by tiles: %s (%s, flip %llu): its first pass completed", what, name.c_str(),
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+    }
+    if (m.untouched()) motion_complete_locked(*find_render_target(m.from));
+}
+
+// Every draw of the middleware's, before its images are used: a first pass drawn by tiles whose second it is not is completed; and
+// where it uses an image that the pair before it left unlike the game's (MotionBlur::left) - for a pair drawn whole, would have -,
+// pairs go whole, until as many as at the start have been seen without that.
+void motion_watch_locked(const DrawState& s, const StageImages* stages, const GfxPipeline& pl) {
+    MotionBlur& m = g_motion;
+    if (m.tiles && !(pl.motion && m.next == draw_place())) motion_unlike_locked("another draw behind it", pl.name);
+    for (MotionBlur::Left& e : m.left) {
+        if (!e.base) continue;
+        const RtImage* const r = find_render_target(e.base);
+        if (!r || r->view_clear || (r->last_write != e.write && r->last_write <= g_rt_writes_before_draw)) {  // gone, cleared, or written by no draw of these
+            e.base = 0;
+            continue;
+        }
+        const char* use = nullptr;
+        for (int t = 0; t < 8; ++t) {
+            if (s.color[t] != r) continue;
+            full_write::Input in = full_write_state(s, t);
+            in.area_w = in.width;
+            in.area_h = in.height;
+            use = full_write::state(in) == full_write::kNone ? "" : "draws over";
+        }
+        for (int st = 0; st < 2; ++st) {
+            for (const StageImages::Image& im : stages[st].images) {
+                if (im.resolved && image_base(im) == e.base) use = "reads";
+            }
+        }
+        if (!use) continue;
+        if (*use) {
+            m.known.forget();
+            if (m.strays++ < 8) {
+                host_log("render: the motion blur by tiles: %s %s 0x%llx as the pair before it left that%s (flip %llu)", pl.name.c_str(), use,
+                         static_cast<unsigned long long>(e.base), m.left_tiles ? "" : ", which was drawn whole", static_cast<unsigned long long>(hle_video_flip_count()));
+            }
+            if (m.left_tiles && !m.off) {
+                static int behind = 0;  // under g.mu
+                if (++behind == 3) m.off = "other draws use its images";
+            }
+        }
+        e.base = 0;
+    }
+}
+
+// Whether this draw, a pass of the motion blur, is drawn by tiles: 0 a first pass, 1 a second, -1 whole, as the game asks for it.
+// In the draws' order; `keep`: why it is to be drawn whole, or null.
+int motion_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                       const GxStageRecords* const* gx, const char* keep) {
+    MotionBlur& m = g_motion;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) m.hooked = flip + 1;
+    if (!keep && m.hooked && flip + 1 - m.hooked < 8) keep = "a plugin hooks draws";  // (draws recorded before a hook went are still to come)
+    MotionPass p;
+    std::string detail;
+    const char* const why = motion_pass_of_locked(s, d, pl, vi, stages, gx, p, detail);
+    m.left_tiles = false;
+    if (m.open && m.next == draw_place() && p.from && p.from->base == m.to) {  // the second
+        RtImage* const picture = find_render_target(m.from);
+        const bool right = !why && m.plain && p.to->base != m.from && m.untouched() && m.dispatches == g.dispatches.load(std::memory_order_relaxed) &&
+                           p.map == m.map && pl.motion == m.steps && motion_tiles::follows(m.blur, p.blur, m.steps);
+        m.target = p.to ? p.to->base : 0;
+        if (!m.tiles) {
+            m.open = false;
+            if (right) {
+                m.known.saw({m.from, m.to, m.target});
+                m.pair_drawn();
+            } else {
+                m.known.forget();
+            }
+            return -1;
+        }
+        if (!right || keep || m.target != m.known.target() || !rt_swappable(*p.to, *picture) || motion_tiles_mutant() == 2) {
+            motion_unlike_locked(why ? why : keep ? keep : "a second pass unlike its first", pl.name);
+            return -1;
+        }
+        m.open = m.tiles = false;
+        // Both pictures exchange their images: where nothing moves, the target holds what the pair makes of it. It is written over
+        // whole by that, and what the picture holds from here on is nobody's.
+        if (p.to->view_clear) {
+            p.to->view_clear = p.to->view_clear_load = false;
+            ++g_vc_dropped;
+        }
+        copy_elide_touch_locked(p.to->base, copy_elide::kOverwrite);
+        copy_elide_touch_locked(picture->base, copy_elide::kWrite);
+        for (int t = 0; g_pass.active && t < g_pass.ntargets; ++t) {
+            if (g_pass.targets[t] == p.to->base || g_pass.targets[t] == picture->base) render_end_pass_locked();
+        }
+        swap_target_images_locked(*p.to, *picture);
+        render_rt_written_locked(*picture);
+        ++m.by_tiles;
+        m.left_tiles = true;
+        m.pair_drawn();
+        return 1;
+    }
+    if (m.tiles) motion_unlike_locked("another first pass behind it", pl.name);
+    // A first pass.
+    ++m.pairs;
+    m.open = true;
+    m.plain = !why;
+    m.first_whole = false;
+    m.from = p.from ? p.from->base : 0;
+    m.to = p.to ? p.to->base : 0;
+    m.map = p.map;
+    m.steps = pl.motion;
+    m.blur = p.blur;
+    if (flip > m.flip + 4) m.known.forget();  // (a loading screen, a menu: the images may be other ones since)
+    m.flip = flip;
+    if (why) return m.drawn_whole(why, detail);
+    if (keep) return m.drawn_whole(keep);
+    if (m.off) return m.drawn_whole(m.off);
+    const motion_tiles::Grid grid = motion_tiles::grid_of(p.to->width, p.to->height);
+    if (const char* const no = motion_tiles::refusal(p.blur, m.steps, grid, p.map_w, p.map_h)) return m.drawn_whole(no, m.numbers(grid));
+    if (!m.known.expects(m.from, m.to)) return m.drawn_whole("its images not known yet");
+    const RtImage* const target = find_render_target(m.known.target());
+    if (!target || target == p.from || target == p.to || !rt_swappable(*target, *p.from)) return m.drawn_whole("its target's image not to be exchanged");
+    if (!pl.tiles_bound || !tiles_pipeline_of(*pl.tiles_bound)) return m.drawn_whole("its pipeline not made");
+    motion_tiles::Shares told;
+    if (motion_tiles_told_locked(told)) m.worth.told(told);
+    if (!m.worth.ask()) return m.drawn_whole("almost all of it moves");
+    target_direct_locked(*p.from, false);
+    if (p.map_target) target_direct_locked(*p.map_target, false);
+    m.mask = motion_tiles_sort_locked(p.velocity, p.blur, m.steps, grid, p.map_w, p.map_h);
+    run_forget_recorded_locked();
+    if (!m.mask) return m.drawn_whole("its tiles not sorted");
+    if (static int logs = 0; m.blur.least != m.told && logs < 4) {  // under g.mu
+        ++logs;
+        m.told = m.blur.least;
+        host_log("render: the motion blur by tiles (flip %llu): %s", static_cast<unsigned long long>(flip), m.numbers(grid).c_str());
+    }
+    if (p.to->view_clear) {  // (what it leaves out is not read)
+        p.to->view_clear = p.to->view_clear_load = false;
+        ++g_vc_dropped;
+    }
+    if (g_motion_compare) {
+        ensure_initialised(*p.to);
+        post_tiles_stain_locked(*p.to);
+    }
+    return 0;
+}
+
+// The variant a pass is bound with has no pipeline for the tiles, or is drawn a second time: a first pass goes whole; a second one,
+// its first being drawn, is given the pipeline here, or its first completed - from the target, which holds the picture by now.
+int motion_unfit_locked(int pass, const DrawState& s, GfxPipeline& bound, const VertexInputPlan* vi) {
+    MotionBlur& m = g_motion;
+    const bool again = bound.np_delta && nativeplus::delta_wanted();
+    const char* const why = again ? "drawn again for HDR" : "its pipeline not made";
+    if (pass == 0) return m.drawn_whole(why);
+    if (!again) {
+        merge_input_of(bound, vi, s);
+        bound.tiles_asked = true;
+        make_tiles_pipeline(bound);
+        if (tiles_pipeline_of(bound)) return pass;
+    }
+    m.off = why;
+    --m.by_tiles;
+    motion_complete_locked(*s.color[0]);
+    return m.drawn_whole(why);
+}
+}  // namespace
+
+// BBHOST_MOTION_TILES=compare: the pass just drawn by tiles, t_motion_drawn, drawn again whole into an image of its own - the
+// second from the first drawn whole - and what the second left by tiles compared with it.
+static void motion_compare(const GpuDraw& d) {
+    const int pass = std::exchange(t_motion_drawn, -1);
+    MotionBlur& m = g_motion;
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        RtImage* const between = find_render_target(m.to);
+        drawn = pass ? find_render_target(m.target) : between;
+        if (drawn && between && t_elide_drawn) whole = post_tiles_whole_locked(kMotionWhole + pass, *drawn);
+        if (whole && pass) {
+            RtImage* const first = m.first_whole ? post_tiles_whole_locked(kMotionWhole, *between) : nullptr;
+            if (!first || !record_target_copy_raw_locked(*first, *between, between->width, between->height)) whole = nullptr;
+        }
+        if (!whole) ++m.not_compared;
+    }
+    if (!whole) return;
+    t_motion_whole = whole;
+    const bool ok = draw_impl(d);
+    t_motion_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (!ok) ++m.not_compared;
+    if (pass == 0) {
+        m.first_whole = ok;
+        m.first_drawn();  // (its lookup counted the target as written)
+    } else {
+        if (ok) motion_tiles_compare_locked(*drawn, *whole);
+        m.pair_drawn();
+    }
+}
+
+// How the motion blur was drawn in the run so far, and what of the picture that was since the last time (`all`: in the run);
+// empty with the switch off or none drawn.
+std::string host_gpu_motion_tiles_report(bool all) {
+    if (motion_tiles_mode() == motion_tiles::kWhole) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    const MotionBlur& m = g_motion;
+    if (!m.pairs) return std::string();
+    std::string out = "the motion blur (BBHOST_MOTION_TILES=" + std::string(g_motion_compare ? "compare" : "1") + "): " + std::to_string(m.by_tiles) + " of " +
+                      std::to_string(m.pairs) + " pairs of passes by tiles";
+    const char* sep = "; whole: ";
+    for (const auto& [why, n] : m.whole) {
+        out += sep + why + " " + std::to_string(n);
+        sep = ", ";
+    }
+    if (const std::string share = motion_tiles_share_locked(all); !share.empty()) out += "; " + share;
+    if (m.unlike) out += "; first passes completed, their second not as expected, " + std::to_string(m.unlike);
+    if (m.strays) out += "; other draws at the images a pair leaves " + std::to_string(m.strays);
+    if (g_motion_compare) out += "; " + motion_tiles_compared_locked() + ", passes not drawn whole for it " + std::to_string(m.not_compared);
+    return out;
+}
+
+// ---- what of a world mesh is off the screen, left out of its draw (host/draw_runs.h) ----
+namespace {
+
+// Whether the draw is one to ask for: into the G-buffer, a list of enough triangles, and its vertex stage the game's own and
+// the last before the rasterizer. (Not with an edited shader: a mod's vertex stage may move a mesh as it likes,
+// and its pixel stage may count triangles. Not with a plugin's look, which moves the vertices after the stage has placed them.)
+bool runs_asked(const DrawState& s, const GpuDraw& d) {
+    return s.color[3] && s.depth && (s.depth_control & 6) == 6 && d.index_va && !d.indirect_va && d.instance_count &&
+           d.instance_count <= draw_runs::kMostInstances && d.index_count >= 3 * mesh_table::kLeast &&
+           s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !s.rect && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw && !t_tess &&
+           !hlsl_salted(s) && !look_twin(s.snap_cells);
+}
+
+// At the splice of a draw whose mesh was cut: whether the buffer it rested on still holds the bytes it was cut by.
+bool cut_holds(const draw_runs::Cut::Home& h) { return homes_bytes_hold(h.handle, h.number) || draw_runs::mutant() == 2; }
+
+// The recipes of the vertex stage of `bound`, the variant of `pl` the draw is drawn with. Its constant buffers are numbered
+// as `pl`'s are, each at the binding the variant's layout gives it (as they are pushed, draw_impl).
+recipe_table::Stage* runs_stage_of(GfxPipeline& bound, const GfxPipeline& pl) {
+    std::atomic_ref<recipe_table::Stage*> kept(bound.runs_stage);
+    if (recipe_table::Stage* const there = kept.load(std::memory_order_acquire)) return there;
+    const std::vector<gcn::BufferBinding>& buffers = pl.vs.meta().buffers;
+    std::vector<std::uint32_t> bindings(buffers.size());
+    for (std::size_t k = 0; k < buffers.size(); ++k)
+        bindings[k] = bound.uniform_layout ? gcn::cb_binding_in_layout(buffers, bound.cb_uniform[0], k, gcn::Stage::Vertex) : buffers[k].binding;
+    // (Its words by themselves: what a pipeline's stage names may be another module by the time they are asked for.)
+    const std::shared_ptr<const gcn::TranslateResult> shared = bound.vs.shared;
+    recipe_table::Words words;
+    if (shared) words = [shared] { return hlsl_arithmetic_of(shared->spirv); };
+    else words = [own = bound.vs.own.spirv] { return hlsl_arithmetic_of(own); };
+    recipe_table::Stage* const made = recipe_table::make(std::move(words), std::move(bindings));
+    recipe_table::Stage* there = nullptr;
+    if (kept.compare_exchange_strong(there, made, std::memory_order_acq_rel)) return made;
+    recipe_table::drop(made);
+    return there;
+}
+
+// The call of a draw that asked, cut down to the runs of its mesh that may be on the screen; as it was where that cannot be
+// told. The ranges are this thread's until its next one. `notes`: the pool's draw's, for its splice.
+__attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan& vi,
+                                        const gcn::StageParams& params, const draw_runs::Source* sources, std::uint32_t index_handle,
+                                        ListNotes* notes, std::uint32_t depth_control) {
+    if (!bound.vs.lifted || bound.vs.reads_no_buffers || bound.tess_hw || bound.tess_native || bound.gs_native || bound.gs_as_vs) return;
+    vertex_affine::Shape shape;
+    static_assert(sizeof(shape.vertex_formats) == sizeof(params.vertex_formats) && sizeof(shape.cb_stride) == sizeof(params.cb_stride) &&
+                  sizeof(shape.cb_w3) == sizeof(params.cb_w3));
+    std::memcpy(shape.vertex_formats, params.vertex_formats, sizeof(shape.vertex_formats));
+    std::memcpy(shape.cb_stride, params.cb_stride, sizeof(shape.cb_stride));
+    std::memcpy(shape.cb_w3, params.cb_w3, sizeof(shape.cb_w3));
+    draw_runs::Element elements[draw_runs::kMostElements];
+    for (std::size_t e = 0; e < vi.elements.size() && e < vi.attributes.size() && e < draw_runs::kMostElements; ++e) {
+        if (vi.served[e] != kServedHandle || vi.elements[e].location != e) continue;
+        const gxvk::BufferEntry* const b = gxvk::entry_at(gxvk::handle_index(vi.handle[e]));
+        if (!b || vi.el_va[e] < b->memory || vi.el_va[e] - b->memory >= b->bytes) continue;
+        elements[e] = {b, static_cast<std::uint32_t>(vi.el_va[e] - b->memory), vi.bindings[vi.attributes[e].binding].stride,
+                       static_cast<std::uint8_t>((vi.elements[e].w3 >> 15) & 0xf), vi.elements[e].packed != 0};
+    }
+    gxvk::BufferEntry* const indices = gxvk::entry_at(gxvk::handle_index(index_handle));
+    if (!indices || d.index_va < indices->memory || d.index_va - indices->memory >= indices->bytes) return;
+    draw_runs::Draw r;
+    r.stage = runs_stage_of(bound, pl);
+    r.shape = &shape;
+    r.constants = sources;
+    r.elements = elements;
+    r.indices = indices;
+    r.at = static_cast<std::uint32_t>(d.index_va - indices->memory);
+    r.count = call.count;
+    r.wide = d.index_type == 1;
+    r.base = call.vertex_offset;
+    r.instances = call.instances;
+    static thread_local draw_runs::Cut cut;
+    if (!draw_runs::cut(r, cut)) return;
+    call.cut = true;
+    call.nranges = static_cast<std::uint32_t>(cut.ranges.size());
+    call.ranges = cut.ranges.data();
+    if (g.mesh_runs == 2) {
+        call.who = &bound.name;
+        const std::uint32_t test = depth_control >> 4 & 7;  // DB_DEPTH_CONTROL's ZFUNC: 1 less, 3 or equal, 4 greater, 6 or equal
+        call.nearest = test == 1 || test == 3 ? 0.0f : test == 4 || test == 6 ? 1.0f : -1.0f;
+    }
+    if (notes) {
+        static_assert(sizeof(notes->cut_home) == sizeof(cut.home));
+        notes->ncut_homes = cut.homes;
+        std::memcpy(notes->cut_home, cut.home, sizeof(cut.home));
+    }
+}
+
+}  // namespace
+
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -28423,7 +28474,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (!run) lock.lock();
     timer.next(kPhaseDraw);
     RecordedState& rs = part ? t_part_recorded : g_recorded;  // what the recording has bound
-    const bool digest = run_digest_on();  // BBHOST_RUN_COMMIT=compare, BBHOST_GXVK_LISTS=splice-compare: what it resolved (RunDigest)
+    const bool digest = run_digest_on();  // BBHOST_RUN_COMMIT=compare, BBHOST_GXVK_LISTS=segments-compare: what it resolved (RunDigest)
     if (digest) {
         t_run_digest = RunDigest{};
         t_ring_cb[0] = t_ring_cb[1] = RingCbNote{};
@@ -28524,10 +28575,8 @@ static bool draw_impl(const GpuDraw& d) {
         s.gs_es_dwords = in.gs_es_dwords;
         std::memset(s.vs_user, 0, sizeof(s.vs_user));  // the GS's, from its records
     }
-    // A tessellated draw's patches become triangles (draw_tessellated), unless
-    // the host's own tessellator draws them, when they stay a patch list.
-    s.prim = t_tess ? (t_tess->hw ? 9u : 4u) : in.prim;
-    s.domain_level = t_tess && !t_tess->hw ? t_tess->level : 0;
+    // A tessellated draw's patches stay a patch list: the host's tessellator draws them.
+    s.prim = t_tess ? 9u : in.prim;
     if (t_tess && t_tess->hw) {
         s.tess_hw = true;
         s.tess_control_points = t_tess->control_points;
@@ -28561,12 +28610,9 @@ static bool draw_impl(const GpuDraw& d) {
         // A tessellated draw whose pipeline is built without the domain role
         // would run its domain shader as a plain vertex shader: garbage
         // geometry. Count both ways round.
-        static std::atomic<std::uint64_t> tess_without{0}, plain_with{0};
-        if (t_tess && !s.domain_level && !s.tess_hw) {
-            if (tess_without.fetch_add(1) == 0) host_log("render: a tessellated draw with no domain level");
-        }
-        if (!t_tess && s.domain_level) {
-            if (plain_with.fetch_add(1) == 0) host_log("render: a plain draw with a domain level");
+        static std::atomic<std::uint64_t> tess_without{0};
+        if (t_tess && !s.tess_hw) {
+            if (tess_without.fetch_add(1) == 0) host_log("render: a tessellated draw not on the host's tessellator");
         }
     }
     if (!primitive_topology(s.prim, s.topo, s.rect)) {
@@ -28622,7 +28668,7 @@ static bool draw_impl(const GpuDraw& d) {
         bool colour = false;
         for (int t = 0; t < 8 && !colour; ++t) colour = s.color[t] != nullptr;
         if (redirect && !colour && s.depth && u.depth && s.depth->base != u.depth && (s.depth_control & 0x6) == 0x2 &&
-            u.seen_flip && hle_video_flip_count() + 1 - u.seen_flip <= 8) {
+            frame_rules::recent(u.seen_flip, hle_video_flip_count())) {
             RtImage* scene_depth = find_render_target(u.depth);
             if (scene_depth && scene_depth->depth && scene_depth->format == s.depth->format && scene_depth->width < s.depth->width &&
                 scene_depth->height < s.depth->height && s.depth_layers <= 1) {
@@ -28673,38 +28719,37 @@ static bool draw_impl(const GpuDraw& d) {
         g.draws_empty.fetch_add(1, std::memory_order_relaxed);
         return true;  // no colour, no depth write: nothing observable
     }
-    if (d.gx_objects && gx_state_mode() == 2) {
-        compare_gx_state(s, in, *d.gx_objects);
-    } else if (d.gx_objects && gx_state_mode() == 1) {
-        // The pipeline's state from the game's descriptions.
-        const GxDrawObjects& o = *d.gx_objects;
-        s.gx_blend = gx_blend_desc(o.blend_id);
-        s.gx_depth = gx_depth_stencil_desc(o.depth_stencil_id);
-        s.gx_raster = gx_raster_desc(o.raster_id);
-        if (s.gx_blend && s.gx_depth && s.gx_raster) {
-            s.gx_ids[0] = o.blend_id;
-            s.gx_ids[1] = o.depth_stencil_id;
-            s.gx_ids[2] = o.raster_id;
-            gbuffer_stencil(s, o);
-            if (!part) {  // the census leaves out a run part's draws (BBHOST_RUN_COMMIT)
-                ++g_gs_from_objects;
-                if (o.state_from < kGxFromKinds) ++g_gs_from_kind[o.state_from];
-                if (o.style & kGxDrawDepthOnly) {
-                    ++g_gs_depth_only;
-                    bool colour = false;
-                    for (int t = 0; t < 8; ++t) colour |= s.color[t] && (s.color_mask[t] & 0xf);
-                    if (colour) ++g_gs_depth_only_colour;
-                }
-                if (const std::uint32_t i = o.raster_id & 0x3fffffff; i < 64) {
-                    ++g_gs_raster_draws[i];
-                    if (!any_color) ++g_gs_raster_depth_only[i];
-                }
+    // The pipeline's state from the game's descriptions (engine/gx_state.h): a draw without all three - its GX objects'
+    // unknown and their register words refused, the registry's tables full - is not drawn, counted.
+    {
+        const GxDrawObjects* so = d.gx_objects;
+        s.gx_blend = so ? gx_blend_desc(so->blend_id) : nullptr;
+        s.gx_depth = so ? gx_depth_stencil_desc(so->depth_stencil_id) : nullptr;
+        s.gx_raster = so ? gx_raster_desc(so->raster_id) : nullptr;
+        if (!s.gx_blend || !s.gx_depth || !s.gx_raster) {
+            if (run_part_stop(kRunStopRare)) return false;  // (refused in order)
+            ++g_gs_no_state;
+            draw_failed(kFailState);
+            return false;
+        }
+        const GxDrawObjects& o = *so;
+        s.gx_ids[0] = o.blend_id;
+        s.gx_ids[1] = o.depth_stencil_id;
+        s.gx_ids[2] = o.raster_id;
+        gbuffer_stencil(s, o);
+        if (!part) {  // the census leaves out a run part's draws (BBHOST_RUN_COMMIT)
+            ++g_gs_from_objects;
+            if (o.state_from < kGxFromKinds) ++g_gs_from_kind[o.state_from];
+            if (o.style & kGxDrawDepthOnly) {
+                ++g_gs_depth_only;
+                bool colour = false;
+                for (int t = 0; t < 8; ++t) colour |= s.color[t] && (s.color_mask[t] & 0xf);
+                if (colour) ++g_gs_depth_only_colour;
             }
-        } else {
-            s.gx_blend = nullptr;
-            s.gx_depth = nullptr;
-            s.gx_raster = nullptr;
-            if (!part) ++g_gs_from_registers;
+            if (const std::uint32_t i = o.raster_id & 0x3fffffff; i < 64) {
+                ++g_gs_raster_draws[i];
+                if (!any_color) ++g_gs_raster_depth_only[i];
+            }
         }
     }
 
@@ -28867,7 +28912,7 @@ static bool draw_impl(const GpuDraw& d) {
             // The vertices it reads, for a snapshot of a vertex record the
             // game rewrites (plan_vertex_input): as it records them below.
             t_vertex_span = DrawVertexSpan{};
-            t_vertex_span.known = !d.indirect_va && !t_tess && !s.tess_hw && !s.domain_level;
+            t_vertex_span.known = !d.indirect_va && !t_tess && !s.tess_hw;
             t_vertex_span.index_va = d.index_va;
             t_vertex_span.count = d.index_count;
             t_vertex_span.index_type = d.index_type;
@@ -28878,9 +28923,9 @@ static bool draw_impl(const GpuDraw& d) {
                 if (geometry->vtx_ud == 0xff && g_vertex_table_from_memory &&
                     vertex_table_from_memory(fetch->words, fetch_hash, s.vs_user, *geometry, own_table)) {
                     geometry = &own_table;
-                    // The wrapper's own draw (BBHOST_WRAPPER_KNOWN=1): its table's records are its full-screen geometry,
-                    // written once - known memory, copied as the draw records (plan_vertex_input), not read in place.
-                    const bool known = t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 1;
+                    // The wrapper's own draw: its table's records are its full-screen geometry, written once - known
+                    // memory, copied as the draw records (plan_vertex_input), not read in place.
+                    const bool known = t_mw_lib == mw_native::kWrapper;
                     if (known) {
                         for (std::uint32_t slot = 0; slot < 16; ++slot) {
                             if ((own_table.vtx_valid >> slot) & 1) own_table.vtx_handle[slot] = mw_native::kKnownHandle;
@@ -28903,7 +28948,7 @@ static bool draw_impl(const GpuDraw& d) {
                 }
                 use_vertex_input = plan_vertex_input(fetch->words, fetch_hash, *geometry, vertex_input, layout);
                 bump(use_vertex_input ? g_vertex_input_draws : g_vertex_input_kept);
-            } else if (g_vertex_input && g_vertex_input_no_gx && !s.tess_hw && !s.domain_level) {
+            } else if (g_vertex_input && g_vertex_input_no_gx && !s.tess_hw) {
                 // No GX geometry (YEBIS, Scaleform, gamma, present): the records
                 // come from the table the fetch shader loads them from, as for
                 // a GX draw whose table the game binds itself.
@@ -28967,10 +29012,12 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
-    if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS");
+    // (One draw's: its vertex data - a record in no slot, a short stride, no placement - can be the reason as well as its
+    // programs' fetch shape or a format, and only a refusal of the programs holds for their later draws.)
+    if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS", true);
     if (part && run->stop >= 0) return false;  // its programs or vertex input stopped it (BBHOST_RUN_COMMIT)
     // Vertex data as recorded (host/vertex_recorded.h): a draw whose vertex shader fetches its records itself (no vertex
-    // input), or whose tessellation's LS pass does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
+    // input), or whose tessellation's LS does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
     // into them is then left to the GPU until this recording has run.
     if (gx_geometry && gx_geometry->vtx_dynamic && (!use_vertex_input || (t_tess && !t_tess->native)) && vertex_recorded_on()) {
         if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
@@ -29096,8 +29143,6 @@ static bool draw_impl(const GpuDraw& d) {
                     }();
                     static std::atomic<bool> watched{false};
                     if (watch_changed && !watched.exchange(true)) {
-                        g_watch_cb_lo.store(addr);
-                        g_watch_cb_hi.store(addr + bytes);
                         // Nothing wrote buffer 9 through its CPU address
                         // (two watch runs); GX updates it with GPU copies. Watch
                         // another CPU mapping of the same physical
@@ -29294,16 +29339,11 @@ static bool draw_impl(const GpuDraw& d) {
     const bool tess_native = t_tess && t_tess->native;
     if (g_log_tess_creations && !part && !gfx_lookup(key)) hull_shadow(s, vs_name, ps_name, tess_native, vs_words, ps_words);
     if (tess_native) {
-        // Built here, in order (tess_native_async): the draw waits for it once. With BBHOST_TESS_NATIVE_ASYNC=1 a
-        // worker builds it, its lifts and its compile off the command processor, and until then the draw goes
-        // through the LS pass. A worker's build already under way (a recipe's at the start) is left to finish so.
+        // Built here, in order: the draw waits for it once (a hull prebuild a worker is compiling is waited for in
+        // take_prebuilt). An entry a pipeline worker is building - none is queued for a hull pipeline - refuses
+        // this draw alone.
         GfxPipeline* const built = gfx_lookup(key);
-        if (!built && tess_native_async() && g_async_pipelines && !g_dump_spirv) {
-            queue_native_pipeline(key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
-                                  vertex_plan);
-            return tess_native_wait();
-        }
-        if (built && built->building) return tess_native_wait();
+        if (built && built->building) return tess_native_refuse("its native pipeline is being built", true);
     }
     // A geometry-shader pipeline is its own no-fallback variant, lifted: built by
     // a worker (queue_gs_pipeline), the draw not drawn until it is.
@@ -29340,14 +29380,6 @@ static bool draw_impl(const GpuDraw& d) {
     pipeline_timer.next(kPhaseBind);
     if (tess_native && (pl.failed || !pl.tess_native || !pl.pipeline)) return tess_native_refuse("its native pipeline was not built");
     if (gs_native && (pl.failed || !pl.gs_native || !pl.pipeline)) return gs_refuse("its pipeline was not built");
-    // An LS pass the command processor had to build for this draw (no recipe
-    // held it) joins the recipe of the pipeline drawing it: a take or a build
-    // adds only the first draw's pass, and one pipeline meets several (the
-    // start builds every recipe's passes into the one cache the draws share).
-    if (t_tess && t_tess->lsp_cp_built && !pl.building && !pl.failed) {
-        std::lock_guard<std::mutex> lk(g_pmanifest.mu);
-        if (pl.recipe && recipe_attach_ls_pass(*pl.recipe)) g_pmanifest.dirty = true;
-    }
     clip_control_census(s, pl.name);
     if (pl.failed) {
         if (run_part_stop(kRunStopPipeline)) return false;
@@ -29360,6 +29392,9 @@ static bool draw_impl(const GpuDraw& d) {
         }
         return false;
     }
+    // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked, motion_pass_locked), the draws of a pair
+    // (merge_second_locked), or the colour grading behind its table's copy.
+    if ((pl.shadow_blur || pl.glow || pl.merge || pl.grading || pl.motion) && run_part_stop(kRunStopOrder)) return false;
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
     if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
@@ -29444,6 +29479,29 @@ static bool draw_impl(const GpuDraw& d) {
         prefetch_stage_images(pl.ps.meta(), s.ps_user, stage_images[1], gx_stage[1], pl.paths_match[1] ? &key_stages[1] : nullptr);
         t_resolve_site = kSiteBuffers;
     }
+    // The glow by regions (BBHOST_GLOW_REGIONS): each of its passes noted, a blur or the addition drawn by them where it can be.
+    bool by_regions = false;
+    struct GlowPassEnd {
+        bool noted = false;
+        ~GlowPassEnd() {
+            if (!noted) return;
+            if (t_elide_drawn) {
+                g_glow.drawn();
+            } else {
+                g_glow.next = 0;  // left undrawn: what its images hold is not known
+            }
+        }
+    } glow_pass_end;
+    if (pl.glow) {
+        if (t_glow_whole) {
+            s.color[0] = t_glow_whole;  // compare: the pass whole, into an image of its own
+        } else {
+            glow_pass_end.noted = true;
+            by_regions = glow_pass_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, gx_stage[1]);
+        }
+    }
+    // The motion blur by tiles (BBHOST_MOTION_TILES): what the middleware's draws do with the images its passes leave.
+    if (!part && t_mw_draw && !t_motion_whole && motion_tiles_mode() != motion_tiles::kWhole) motion_watch_locked(s, stage_images, pl);
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
@@ -29475,11 +29533,12 @@ static bool draw_impl(const GpuDraw& d) {
     // jitter takes them (UpscaleFrame) - sample their textures as at the
     // output size. Shadows (another depth) and the post chain (rect lists)
     // keep their own.
-    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && g_upscale.ran_flip &&
-        hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8) {
+    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect &&
+        frame_rules::recent(g_upscale.ran_flip, hle_video_flip_count())) {
         if (const float bias = upscale_pass_mip_bias_locked(); bias != 0.0f) {
             for (StageImages& st : stage_images) {
                 for (VkSampler& smp : st.samplers) {
+                    if (!smp) continue;  // (one that did not resolve: the dummy is bound below, as without an upscaler)
                     const VkSampler biased = sampler_with_lod_bias(smp, bias);
                     if (!biased) return false;  // a run part's draw: made in order
                     smp = biased;
@@ -29495,6 +29554,34 @@ static bool draw_impl(const GpuDraw& d) {
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
     // With no upscaler, the 3D drawn smaller brought up linearly (stretch_samplers).
     if (!stretch_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
+    // The sun shadow's blur by tiles (BBHOST_POST_TILES): the pass this draw is (post_tiles::Pass), its tiles sorted before
+    // the first and before an only one.
+    int tiles_pass = -1;
+    if (pl.shadow_blur) {
+        if (t_blur_whole) {
+            s.color[0] = t_blur_whole;  // compare: the pass whole, into an image of its own
+        } else {
+            tiles_pass = shadow_blur_pass_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, gx_stage[1]);
+        }
+    } else if (g_blur_compare) {
+        shadow_blur_strays_locked(s, stage_images, pl.name);
+    }
+    // A pair of draws made one (BBHOST_MERGE_DRAWS): the first, whose call is kept back, or the draw behind it, drawn for both -
+    // with its own stages, or (`mix`) with the first's, whose sets and buffers are bound still, and its own pixel stage's set.
+    MergedDraws* const pair = pl.merge ? &merged_pair(pl.merge) : nullptr;
+    const bool mix = pl.merge == kMergeDepth;
+    bool keep_back = false, for_both = false;
+    if (pair) {
+        const VertexInputPlan* const vi = use_vertex_input ? &vertex_input : nullptr;
+        if (t_merge_whole) {
+            s.color[0] = t_merge_whole;  // compare: the second as the game asks for it, into an image of its own
+        } else if (pl.merge == kMergeCopy || pl.merge == kMergeMix) {
+            keep_back = merge_first_locked(*pair, s, d, pl, vi, stage_images, gx_stage);
+        } else {
+            for_both = merge_second_locked(*pair, s, d, pl, vi, stage_images, gx_stage);
+        }
+    }
+    if (pl.grading && t_grading_whole) s.color[0] = t_grading_whole;  // compare: with the game's table, into an image of its own
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
@@ -29514,7 +29601,50 @@ static bool draw_impl(const GpuDraw& d) {
     const bool capture = (!capture_past_range || capture_armed.load(std::memory_order_relaxed)) &&
                          capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va,
                                            capture_variant);
-    if (capture) capture_settle_locked();
+    if (capture && by_regions) by_regions = g_glow.drawn_whole(kGrCapture);
+    if (capture && for_both) for_both = pair->drawn_apart("captured");
+    if (capture && keep_back) {
+        keep_back = false;
+        pair->why = "captured";
+    }
+    if (for_both && !mix) pair->put_scene(stage_images[1]);
+    // The colour grading's table in the format that filters faster, where the dispatch before it wrote that one too.
+    if (pl.grading && !t_grading_whole) {
+        const char* const keep = capture                                     ? "captured"
+                                 : merge_edited(pl)                          ? "its shaders edited"
+                                 : pl.np_pass != nativeplus::Pass::None      ? "Native+ draws it its own way"
+                                                                             : nullptr;
+        if (grading_table_pass_locked(stage_images[1], keep) && grading_table_mode() == grading_table::kCompare && s.color[0])
+            t_grading_drawn = s.color[0]->base;
+    }
+    // The motion blur by tiles: the pass this draw is (0, 1; -1 whole), its tiles sorted before the first, and the two pictures
+    // exchanged before the second.
+    int motion_pass = -1;
+    struct MotionPassEnd {
+        bool first = false;
+        ~MotionPassEnd() {
+            if (!first) return;
+            if (t_elide_drawn) {
+                g_motion.first_drawn();
+            } else {
+                g_motion.open = g_motion.tiles = false;  // left undrawn: it has no second
+            }
+        }
+    } motion_pass_end;
+    if (pl.motion) {
+        if (t_motion_whole) {
+            s.color[0] = t_motion_whole;  // compare: the pass whole, into an image of its own
+        } else {
+            motion_pass = motion_pass_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, gx_stage, capture ? "captured" : nullptr);
+            motion_pass_end.first = g_motion.open;
+        }
+    }
+    std::vector<std::uint32_t> capture_tiles;  // the sun shadow's blur by tiles: the list the draw takes them from
+    if (capture && tiles_pass >= 0) {
+        capture_tiles = post_tiles_read_locked(tiles_pass);  // (settles too)
+    } else if (capture) {
+        capture_settle_locked();
+    }
     // Lavapipe only (host/lvp_split.h): after a depth-only pipeline, a draw
     // whose colour slots differ where lavapipe would draw them all with slot
     // 0's blend state starts a command buffer of its own, what was recorded
@@ -29530,7 +29660,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (lvp == kLvpMark) {
             g_lvp_depth_only_serial = g.record_serial;
         } else {
-            submit_locked();
+            submit_in_draw_locked();  // (its views are resolved: nothing swept under them)
             g_lvp_splits.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -30160,7 +30290,7 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(g_draw_rec_next), static_cast<unsigned long long>(hle_video_flip_count()),
                      g.queued);
         }
-        submit_locked();
+        submit_in_draw_locked();  // (the draw's images are resolved by now: nothing swept under them)
     }
     if (!(run && run->list)) begin_recording_locked();  // (stage 4b.1b: the splice's, on the command processor)
     // Descriptor sets: VS (set 0) and PS (set 1). The write lists are reused
@@ -30252,7 +30382,14 @@ static bool draw_impl(const GpuDraw& d) {
 
     int reused_way[2] = {-1, -1};
     std::uint32_t stage_named[2] = {0, 0};  // user-data dwords each stage built from GX
+    // What of a world mesh is off the screen is left out (host/draw_runs.h): asked of the draw below, with what its vertex
+    // stage's constant buffers are bound with; null: the draw does not ask. And the buffer its indices are bound from.
+    static thread_local draw_runs::Source t_run_sources[draw_runs::kMostBuffers];
+    draw_runs::Source* run_sources = g.mesh_runs && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
+    std::uint32_t run_indices = 0;
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
+    GfxPipeline* capturing = nullptr;   // the variant a draw of the characters' capture binds, given its place as captured_order
+    std::uint64_t captured_order = 0;
     for (int st = 0; st < 2; ++st) {
         const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
         const std::size_t stage_writes = writes.size();
@@ -30261,13 +30398,11 @@ static bool draw_impl(const GpuDraw& d) {
         std::memcpy(params.user_sgpr, st == 0 ? s.vs_user : s.ps_user, sizeof(params.user_sgpr));
         params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
         if (st == 0 && particle_args) params.lds_address = particle_args;
+        if (st == 0 && tiles_pass >= 0) params.lds_address = post_tiles_buffer().address + post_tiles::list_at(post_tiles::list_of(tiles_pass));
+        if (st == 0 && by_regions) params.lds_address = glow_regions_address();
+        if (st == 1 && for_both && mix) std::memcpy(params.vertex_formats, pair->number, sizeof(pair->number));  // (kMergeAlpha; its own stage reads none)
         if (st == 0 && t_tess) {
-            params.lds_address = t_tess->lds_address;
-            params.lds_bytes = t_tess->lds_bytes;
-            std::memcpy(params.patch_cull_w, t_tess->cull_w, sizeof(params.patch_cull_w));
-            params.patch_stride = t_tess->patch_stride;
-            params.patch_base = t_tess->patch_base;
-            params.patch_cull_near = tess_patch_cull_near();
+            params.lds_address = 0;  // (no LDS ring: a tessellated draw's stages read none)
         }
         std::uint32_t named_user = 0;  // user-data dwords built from GX below
         if (gx_stage[st] && !t_tess && g_skip_user_data && g_binding_plans) {
@@ -30376,7 +30511,6 @@ static bool draw_impl(const GpuDraw& d) {
         const bool camera = st == 0 && !gate && s.depth && ((g_upscale.depth && s.depth->base == g_upscale.depth) || ssr_read) && !s.rect &&
                             meta.buffers.size() <= 16 && pl.velo != 2 && (motion || cut_read || hooks_read || ssr_read);
         // A pass of the game's velocity map: its scale's constant buffer.
-        if (st == 1 && !pl.velo_known) velo_classify(pl);
         const bool velo = st == 1 && pl.velo && pl.velo != 4 && s.color[0] && pl.velo_cb < meta.buffers.size() &&
                           meta.buffers.size() <= 16 && upscale_motion_on();
         // The game's reflections given the frame's jitter (ssr_unjitter_locked),
@@ -30390,7 +30524,14 @@ static bool draw_impl(const GpuDraw& d) {
         }
         // A mesh velocity draw's previous matrix made last frame's (velo_previous_locked),
         // in the game's constants before this stage takes its copy of them.
-        if (st == 0 && pl.velo == 2 && d.index_va) upscale_capture_note_moving(d.index_va);
+        if (st == 0 && pl.velo == 2 && d.index_va) {
+            if (!run || !run->list) {
+                upscale_moving_meshes().note(d.index_va);
+            } else if (!upscale_moving_meshes().known(d.index_va)) {  // (ahead of its place: noted there)
+                run->list->place.any = true;
+                run->list->place.moving = d.index_va;
+            }
+        }
         if (st == 0 && pl.velo == 2 && velo_previous_due()) {
             if (part) {
                 run_part_stop(kRunStopOrder);
@@ -30578,7 +30719,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
                               gate || camera || velo || census_cb ? gate_bases : nullptr, cb_uniform_cand[st], cb_uniform_infos[st],
-                              &cb_uniform_ok[st], cb_uniform_bases[st]);
+                              &cb_uniform_ok[st], cb_uniform_bases[st], st == 0 ? run_sources : nullptr);
         cb_census::t_stage = cb_census::kOther;
         if (census_cb) {
             t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
@@ -30638,14 +30779,36 @@ static bool draw_impl(const GpuDraw& d) {
         // buffer by index, its bone palette - stores its clip positions where
         // the capture puts them (gcn::TranslateOptions::capture_position).
         if (st == 0 && camera_draw && !t_tess && d.index_va && !d.indirect_va && d.instance_count <= 1 && upscale_capture_on()) {
-            const bool skinned = upscale_capture_moving(d.index_va);
+            const std::uint64_t meshes = upscale_moving_meshes().number();
+            const bool skinned = upscale_moving_meshes().known(d.index_va);
+            if (!skinned && run && run->list) {  // (known by its place, it is made there: frame_place_ok_locked)
+                run->list->place.any = true;
+                run->list->place.still = d.index_va;
+                run->list->place.still_at = meshes;
+            }
             const std::uint64_t bytes = static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2);
-            if (skinned && hle_kernel_va_mapped(d.index_va, bytes)) {
+            // It draws with the variant whose vertex stage stores them (GfxPipeline::capture_variant), a worker's to make
+            // beside the no-fallback one. Until then, and where there is none to be had, the mesh is drawn as any other,
+            // and its motion is the velocity map's.
+            const bool mapped = skinned && hle_kernel_va_mapped(d.index_va, bytes);
+            if (mapped && vs_capture_apart()) {
+                capturing = capture_of(pl);
+                if (!capturing && !capture_building_of(pl)) {
+                    if (GfxPipeline* const lean = lean_of(pl); lean && !lean->failed) {
+                        if (run_part_stop(kRunStopPipeline)) return false;
+                        queue_lean_variant(pl, fnv1a("cb-lean-capture", 15, key), s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims,
+                                           ps_dims, vs_sampler_modes, ps_sampler_modes, vertex_plan, VariantSlot::Capture);
+                    }
+                }
+                if (capturing && capturing->failed) capturing = nullptr;
+                if (!capturing) g_capture_waits.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (mapped && (capturing || !vs_capture_apart())) {
                 // Its place in the stream - a run's reserved packet, else the
                 // next the command processor takes: the frame's draws are put
                 // in that order before each key's n-th is counted, whichever
                 // worker took a run part's place first.
-                // (A list-mode draw - stage 4b.1b, BBHOST_GXVK_LISTS=splice - has
+                // (A list-mode draw - stage 4b.1b, the pool's commit - has
                 // no packet number of its own: it goes again in order.)
                 // A run part's draw goes again in order too (as 2f1995fb had
                 // it): a place taken in a part stays in the frame's list even
@@ -30665,13 +30828,21 @@ static bool draw_impl(const GpuDraw& d) {
                     return false;
                 }
                 if (part) upscale_capture_part_draw();
-                const std::uint64_t order = t_run_draw ? t_run_draw->packet : recorder_next_packet();
-                const std::uint64_t k[4] = {pl.vs_key, d.index_va, d.index_count, static_cast<std::uint64_t>(static_cast<std::int64_t>(in.base_vertex))};
-                std::uint64_t key = fnv1a(k, sizeof(k));
-                if (const std::uint64_t a = upscale_capture_draw_locked(key, order, d.index_va,
-                                                                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(d.index_va)),
-                                                                        d.index_count, d.index_type == 1, in.base_vertex))
-                    params.lds_address = a;
+                // A frame's draws of one mesh are captured all or none - the n-th now is matched with the n-th of the last
+                // frame - so a variant joins no sooner than the frames are over the pool had begun without it.
+                std::uint64_t place = 0;
+                captured_order = t_run_draw ? t_run_draw->packet : recorder_next_packet();
+                if (!capturing || upscale_capture_frame_locked() > capturing->capture_from + frame_offsets::kAhead) {
+                    const std::uint64_t k[4] = {pl.vs_key, d.index_va, d.index_count,
+                                                static_cast<std::uint64_t>(static_cast<std::int64_t>(in.base_vertex))};
+                    place = upscale_capture_draw_locked(fnv1a(k, sizeof(k)), captured_order, d.index_va,
+                                                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(d.index_va)), d.index_count,
+                                                        d.index_type == 1, in.base_vertex);
+                } else {
+                    g_capture_waits.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (place) params.lds_address = place;
+                else capturing = nullptr;
             }
         }
         if (!meta.buffers.empty()) {
@@ -30968,22 +31139,27 @@ static bool draw_impl(const GpuDraw& d) {
             set_cache_next[st] = (set_cache_next[st] + 1) % kSetCacheWays;
         }
         if (g_render_cost_enabled) {
-            const bool set_repeated = note_stage_set(st, writes.data() + stage_writes, writes.size() - stage_writes);
-            note_stage_params(st, stage_params[st], set_repeated);
+            if (!part) {  // (what the stages repeat from draw to draw: the submitting thread's draws)
+                const bool set_repeated = note_stage_set(st, writes.data() + stage_writes, writes.size() - stage_writes);
+                note_stage_params(st, stage_params[st], set_repeated);
+            }
             draw_stamp.skip();
         }
     }
     if (part && run->stop >= 0) return false;  // its buffers, sets or tables stopped it (BBHOST_RUN_COMMIT)
     // A native hull pipeline's set 4 (kTessNativeSet): the LS's and the hull's
     // params blocks and constant buffers, resolved from the user data the
-    // planning built (tess_ls_pass_locked: the LS's from its GX records, the
+    // planning built (tess_prepare_locked: the LS's from its GX records, the
     // hull's with the tessellation constants' V#). Its stages bind every
-    // buffer or the draw goes through the LS pass, as it does when the domain
+    // buffer or the draw is not drawn, as when the domain
     // or pixel shader's do not all bind. (A particle LS's set 4 is written
     // once the pipeline the draw binds is known, below.)
     const GfxPipeline* set4_pl = nullptr;
     VkDescriptorSet tess_set = VK_NULL_HANDLE;
     std::uint32_t tess_set_offsets[2] = {}, tess_set_dynamic = 0;
+    // (A capture's: where in buffer_infos the LS's and the hull's buffers start, and each one's bias.)
+    std::size_t tess_native_first[2] = {0, 0};
+    decltype(gcn::StageParams::cb_bias_dw) tess_native_bias[2] = {};
     if (pl.tess_native) {
         if (!all_bound) return tess_native_refuse("a constant buffer of its domain or pixel shader does not bind", true);
         const gcn::TranslateResult& lm = pl.tess_ls.meta();
@@ -31000,6 +31176,10 @@ static bool draw_impl(const GpuDraw& d) {
         if (!every_buffer_bound(lp, lm) || !every_buffer_bound(hp, hm)) {
             return tess_native_refuse("a constant buffer of its LS or hull does not bind", true);
         }
+        tess_native_first[0] = ls_first;
+        tess_native_first[1] = hs_first;
+        std::memcpy(tess_native_bias[0], lp.cb_bias_dw, sizeof(lp.cb_bias_dw));
+        std::memcpy(tess_native_bias[1], hp.cb_bias_dw, sizeof(hp.cb_bias_dw));
         tess_set = alloc_set_locked(pl.tess_set_layout);
         if (!tess_set) return tess_native_refuse("no descriptor set for its LS and hull", true);
         set4_pl = &pl;
@@ -31135,6 +31315,16 @@ static bool draw_impl(const GpuDraw& d) {
         note_uniform_misfit(v, cb_uniform_ok);
         return false;
     };
+    // The sets fit a variant's layout - or, with a set 4 of its own (a particle
+    // LS's constant buffers), its sets 0 and 1 are laid out alike and
+    // set 4 was written for it above.
+    // (Its pushed set may be the uniform layout's: pushed after the bind, for the variant bound.)
+    const auto fits = [&](const GfxPipeline& v) {
+        return v.layout == pl.layout ||
+               (v.tess_set_layout && !v.tess_native && v.set_layouts[0] == pl.set_layouts[0] && v.set_layouts[1] == pl.set_layouts[1]) ||
+               (v.uniform_layout != pl.uniform_layout && !v.tess_set_layout && !pl.tess_set_layout && v.set_layouts[0] == pl.set_layouts[0] &&
+                v.set_layouts[1] == pl.set_layouts[1]);
+    };
     if (g.cb_lean && any_buffers && all_bound && !pl.tess_native && !pl.gs_native) {  // a native hull or geometry-shader pipeline is its own
         if (!lean_of(pl) && !lean_building_of(pl)) {
             if (run_part_stop(kRunStopPipeline)) return false;
@@ -31152,16 +31342,6 @@ static bool draw_impl(const GpuDraw& d) {
                 std::atomic_ref<GfxPipeline*>(pl.lean_variant).store(&lean_made, std::memory_order_release);
             }
         }
-        // The sets fit a variant's layout - or, with a set 4 of its own (a particle
-        // LS's constant buffers), its sets 0 and 1 are laid out alike and
-        // set 4 was written for it above.
-        // (Its pushed set may be the uniform layout's: pushed after the bind, for the variant bound.)
-        const auto fits = [&](const GfxPipeline& v) {
-            return v.layout == pl.layout ||
-                   (v.tess_set_layout && !v.tess_native && v.set_layouts[0] == pl.set_layouts[0] && v.set_layouts[1] == pl.set_layouts[1]) ||
-                   (v.uniform_layout != pl.uniform_layout && !v.tess_set_layout && !pl.tess_set_layout && v.set_layouts[0] == pl.set_layouts[0] &&
-                    v.set_layouts[1] == pl.set_layouts[1]);
-        };
         if (GfxPipeline* const lean_now = lean_of(pl)) {
             GfxPipeline& lean = *lean_now;
             if (!lean.failed && fits(lean)) {
@@ -31176,7 +31356,7 @@ static bool draw_impl(const GpuDraw& d) {
                         const std::uint64_t storage_key = fnv1a("cb-lean-storage", 15, key);
                         if (g_async_pipelines && pl.pipeline && !g_dump_spirv) {
                             queue_lean_variant(pl, storage_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
-                                               vs_sampler_modes, ps_sampler_modes, vertex_plan, true);
+                                               vs_sampler_modes, ps_sampler_modes, vertex_plan, VariantSlot::Storage);
                         } else {
                             GfxPipeline& made = gfx_pipeline(s, storage_key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
                                                              vs_sampler_modes, ps_sampler_modes, true, vertex_plan, true, false, true);
@@ -31210,6 +31390,7 @@ static bool draw_impl(const GpuDraw& d) {
         // rewrite the stage's params and storage buffers in place (the draw's
         // sets are not bound yet).
         g_skip_rebuilds.fetch_add(1, std::memory_order_relaxed);
+        run_sources = nullptr;  // (its buffers are resolved again: drawn whole)
         std::vector<VkWriteDescriptorSet> rewrites;
         std::vector<VkDescriptorImageInfo> rewrite_infos;
         rewrite_infos.reserve(2 * image_writes + 4);
@@ -31293,6 +31474,17 @@ static bool draw_impl(const GpuDraw& d) {
             g_skip_rebuilds_lean.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    // A captured draw: the no-fallback variant's twin whose vertex stage stores. No other has the store, so where the draw
+    // binds another after all, nothing is written at its place, and the frame's list loses it again.
+    if (capturing) {
+        if (bind_pl == lean_of(pl) && fits(*capturing) && uniform_fits(*capturing)) {
+            bind_pl = capturing;
+            g_capture_drawn.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            upscale_capture_forget_locked(captured_order);
+            g_capture_unfit.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (part) {
         // Its pipeline's counts, added at the join (BBHOST_RUN_COMMIT).
         run->drew = bind_pl;
@@ -31302,6 +31494,20 @@ static bool draw_impl(const GpuDraw& d) {
         if (gx_records) ++bind_pl->gx_draws;
     }
     if (d.gx_token && !part) ++bind_pl->token_draws;
+    // The sun shadow's blur by tiles, the glow by regions: another variant than the last draw's may have no pipeline for
+    // them yet.
+    if (tiles_pass >= 0 && tiles_pass != post_tiles::kSecond && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
+    if (by_regions && (!tiles_pipeline_of(*bind_pl) || (g_glow.alpha && !bind_pl->alpha_pipeline))) by_regions = g_glow.drawn_whole(kGrPipeline);
+    if (by_regions && bind_pl->np_delta && nativeplus::delta_wanted()) by_regions = g_glow.drawn_whole(kGrHdr);
+    if (motion_pass >= 0 && (!tiles_pipeline_of(*bind_pl) || (bind_pl->np_delta && nativeplus::delta_wanted()))) {
+        motion_pass = motion_unfit_locked(motion_pass, s, *bind_pl, vertex_plan);
+    }
+    if (for_both && !mix && !pair->made_like(*bind_pl, *pl.tiles_bound)) for_both = pair->drawn_apart("its pipeline not made");
+    if ((for_both || keep_back) && bind_pl->np_delta && nativeplus::delta_wanted()) {
+        if (for_both) for_both = pair->drawn_apart("drawn again for HDR");
+        else pair->why = "drawn again for HDR";
+        keep_back = false;
+    }
     CapturePtr capture_session;
     // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose constant offsets into a buffer the lifts read
     // as a uniform buffer pass its V#'s range (what reads 0 there: the storage lean variant's lift, or, with
@@ -31321,7 +31527,7 @@ static bool draw_impl(const GpuDraw& d) {
             if (past && !capture) capture_armed.store(true, std::memory_order_relaxed);
         }
     }
-    const bool capture_this = capture && (!capture_past_range || past);
+    const bool capture_this = capture && (!capture_past_range || past) && (tiles_pass != 1 || tiles_pipeline_of(*bind_pl));
     if (capture_this && capture_past_range) capture_armed.store(false, std::memory_order_relaxed);
     if (capture_this) {
         CaptureDraw cd;
@@ -31345,9 +31551,22 @@ static bool draw_impl(const GpuDraw& d) {
             cs.uniform_layout = bind_pl->uniform_layout;
             cs.cb_uniform = bind_pl->cb_uniform[st];
         }
+        if (tiles_pass >= 0) {  // our vertex stage, which binds its params block alone, and the tiles it places
+            static const gcn::TranslateResult no_bindings;
+            static const StageImages no_images;
+            CaptureStage& cs = cd.stages[0];
+            cs.meta = &no_bindings;
+            cs.spirv = &post_tiles_vertex_spirv();
+            cs.gcn_words = nullptr;
+            cs.images = &no_images;
+            cs.buffers.clear();
+            cd.by_tiles = true;
+            cd.tiles = std::move(capture_tiles);
+        }
+        const bool captured_input = use_vertex_input && tiles_pass < 0;
         cd.gs_spirv = bind_pl->gs.module ? &bind_pl->gs.meta().spirv : nullptr;
-        cd.fetch_words = fetch_words.empty() ? nullptr : &fetch_words;
-        if (use_vertex_input) {
+        cd.fetch_words = fetch_words.empty() || tiles_pass >= 0 ? nullptr : &fetch_words;
+        if (captured_input) {
             cd.vertex_input = true;
             cd.vinput.elements = vertex_input.elements;
             cd.vinput.bindings = vertex_input.bindings;
@@ -31361,6 +31580,7 @@ static bool draw_impl(const GpuDraw& d) {
             CaptureTess& ct = cd.tess;
             ct.present = true;
             ct.hull = s.tess_hull;
+            ct.native = bind_pl->tess_native;
             ct.attrs = bind_pl->tess_attrs;
             ct.control_points = s.tess_control_points;
             ct.attr_vec4s = bind_pl->tess_attrs ? bind_pl->tess_attr_vec4s : 0;
@@ -31370,8 +31590,27 @@ static bool draw_impl(const GpuDraw& d) {
             ct.spacing = s.tess_spacing;
             std::memcpy(ct.outer, s.tess_outer, sizeof(ct.outer));
             std::memcpy(ct.inner, s.tess_inner, sizeof(ct.inner));
-            ct.vertex_spirv = ct.attrs ? bind_pl->tess_ls.meta().spirv : gcn::make_tess_passthrough_vs();
-            ct.control_spirv = ct.hull ? tess_hull_spirv(s) : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, ct.attr_vec4s);
+            ct.vertex_spirv = bind_pl->tess_ls.meta().spirv;
+            ct.control_spirv = ct.native ? bind_pl->tess_hull_spirv
+                                         : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, ct.attr_vec4s);
+            if (ct.native) {  // set 4: the LS's and hull's params and buffers, as the draw wrote them
+                ct.native_ls = &pl.tess_ls.meta();
+                ct.native_hs = &pl.tess_hs;
+                ct.native_set = kTessNativeSet;
+                ct.native_ls_params = kTessNativeLsParams;
+                ct.native_hs_params = kTessNativeHsParams;
+                // Each buffer's bytes as bound: from the first byte the shader reads (its bias in) to the range's end.
+                for (int k = 0; k < 2; ++k) {
+                    const gcn::TranslateResult& m = k ? pl.tess_hs : pl.tess_ls.meta();
+                    std::vector<CaptureTess::NativeBuffer>& out = k ? ct.native_hs_buffers : ct.native_ls_buffers;
+                    for (std::size_t i = 0; i < m.buffers.size() && i < 16 && tess_native_first[k] + i < buffer_infos.size(); ++i) {
+                        const VkDescriptorBufferInfo& info = buffer_infos[tess_native_first[k] + i];
+                        const VkDeviceSize bias = VkDeviceSize{tess_native_bias[k][i]} * 4;
+                        const bool whole = info.range == VK_WHOLE_SIZE;
+                        out.push_back({info.buffer, info.offset + bias, whole || info.range <= bias ? 0 : info.range - bias});
+                    }
+                }
+            }
             if (CachedProgram* ls = program_at(t.ls_va)) ct.ls_words = &ls->words;
             if (t.ls_fetch_va) {
                 if (const FetchProgram* f = fetch_program_at(t.ls_fetch_va)) ct.ls_fetch_words = &f->words;
@@ -31383,17 +31622,13 @@ static bool draw_impl(const GpuDraw& d) {
             ct.ls_rsrc2 = t.ls_rsrc2;
             ct.hs_rsrc1 = t.hs_rsrc1;
             ct.hs_rsrc2 = t.hs_rsrc2;
-            // The LS's user data as its stage read it: the game's hull's from the
-            // LS pass; the vertex stage's where the params' vertex-formats slot
-            // holds it (built from the GX records above).
+            // The LS's user data as its stage read it: the game's hull's from its
+            // GX records (tess_prepare_locked); the particles' vertex stage's where
+            // the params' vertex-formats slot holds it (built from the GX records
+            // above).
             std::memcpy(ct.ls_user, ct.attrs ? stage_params[0].vertex_formats : t.ls_user, sizeof(ct.ls_user));
             std::memcpy(ct.hs_user, t.hs_user, sizeof(ct.hs_user));
             std::memcpy(ct.tess_constants, t.tess_constants, sizeof(ct.tess_constants));
-            if (ct.hull) {
-                ct.lds_buffer = t.lds_buffer;
-                ct.lds_offset = t.lds_address - t.lds_ring_address;
-                ct.lds_bytes = t.lds_bytes;
-            }
             ct.index_va = t.index_va;
             ct.index_type = t.index_type;
             ct.count = t.count;
@@ -31427,6 +31662,12 @@ static bool draw_impl(const GpuDraw& d) {
         cd.index_va = d.index_va;
         cd.index_type = d.index_type;
         cd.indirect_va = d.indirect_va;
+        if (cd.by_tiles) {
+            cd.fixed.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            cd.count = cd.tiles.empty() ? 0 : static_cast<std::uint32_t>(cd.tiles.size() - post_tiles::kListHeaderBytes / 4) * post_tiles::kTileVertices;
+            cd.instances = 1;
+            cd.base_vertex = 0;
+        }
         cd.registers = draw_inputs_json(in);
         cd.translate = json::Value::make_object();
         cd.translate.set("cb_ssbo", g.cb_ssbo);
@@ -31442,14 +31683,14 @@ static bool draw_impl(const GpuDraw& d) {
         cd.translate.set("vertex_formats_from_params", bind_pl->vs_formats_from_params);
         cd.translate.set("link_by_register", true);  // gcnlift: identity output links, pixel-shader inputs at SPI_PS_INPUT_CNTL's registers
         cd.translate.set("ps_input_defaults", g_ps_input_defaults);  // gcnlift: OFFSET bit 5 reads DEFAULT_VAL (gcn::ps_input_map_entry)
-        cd.translate.set("vertex_input", use_vertex_input);
+        cd.translate.set("vertex_input", captured_input);
         cd.translate.set("vs_out_cntl", json::hex(s.vs_out_cntl));  // with the vertex_input elements, what gcnlift needs for the VS
         // The clip varying (TranslateOptions::kVsOutCntlClipVarying): the pixel
         // shader's discard, and from it the vertex shader's host bits.
         cd.translate.set("ps_clip_discard", json::hex(bind_pl->clip_discard));
         cd.translate.set("vs_invariant", g_vs_invariant);
         if (cd.tess.present) {
-            cd.translate.set("tess_lds_bound", tess_lds_bound());  // the tessellation stages' LDS checks (TranslateOptions::tess_lds_bound)
+            cd.translate.set("tess_lds_bound", kTessLdsBound);  // the tessellation stages' LDS checks (TranslateOptions::tess_lds_bound)
             cd.translate.set("bindless", g.bindless);
         }
         capture_session = capture_begin_locked(std::move(cd));
@@ -31464,10 +31705,21 @@ static bool draw_impl(const GpuDraw& d) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvStraddle);
     }
-    // Stage 4b.1b's list mode: what it samples, noted for its splice in every
-    // mode - an image that owes a clear by then is cleared before the draw,
-    // which is drawn in order for it (samples_owed_clear_locked) - with the
-    // lazy barriers' hazards, asked at that place too.
+    // BBHOST_UNREAD_MAPS=compare: whether it reads a map its view left unread.
+    if (unread_maps_comparing()) {
+        std::uint64_t colors[8] = {}, sampled[64];
+        std::size_t nsampled = 0;
+        for (int t = 0; t < 8; ++t) colors[t] = s.color[t] && s.color_mask[t] ? s.color[t]->base : 0;
+        for (int st = 0; st < 2; ++st) {
+            for (const StageImages::Image& im : stage_images[st].images) {
+                if (im.resolved && nsampled < 64) sampled[nsampled++] = image_base(im);
+            }
+        }
+        unread_maps_draw(pl.name.c_str(), colors, 8, s.depth ? s.depth->base : 0, sampled, nsampled);
+    }
+    // Stage 4b.1b's list mode: what it samples, noted for its splice - an image
+    // that owes a clear by then is cleared before the draw, which is drawn in
+    // order for it (samples_owed_clear_locked).
     if (run && run->list) {
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
@@ -31475,28 +31727,9 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
-    // Lazy pass barriers: what this draw samples against the targets written
-    // since the last barrier, and noted for the passes after it.
-    bool sample_hazard = false;
-    if (g_lazy_barriers && !(run && run->list)) {
-        for (int st = 0; st < 2; ++st) {
-            for (const StageImages::Image& im : stage_images[st].images) {
-                if (!im.resolved) continue;
-                const std::uint64_t base = image_base(im);
-                if (g_hazards.owed && g_hazards.written.count(base)) sample_hazard = true;
-                // A run part's draw notes it for its join (BBHOST_RUN_COMMIT).
-                if (part) run_note_sampled(*run, base);
-                else g_hazards.sampled.insert(base);
-            }
-        }
-        if (sample_hazard && run_part_stop(kRunStopOrder)) return false;
-    }
     if (run && run->list) {
         // Stage 4b.1b's list mode: the owed clears at its splice's place
-        // (host_gpu_splice checks the images it samples against them). A
-        // tessellated draw makes every one in order (below): its splice takes
-        // none owed (S4).
-        if (s.tess_hw || s.domain_level) run->list->all_clears = true;
+        // (host_gpu_splice checks the images it samples against them).
     } else if (!g_view_clear_list.empty() && part) {
         // A run part's draw (BBHOST_RUN_COMMIT): the owed clears read, none
         // taken or made - its attachments are the run's first draw's, which
@@ -31521,7 +31754,7 @@ static bool draw_impl(const GpuDraw& d) {
         bool load = false;
         const auto take = [&](RtImage* r, std::uint32_t layer) {
             if (!r || !r->view_clear) return;
-            if (r->width == ew && r->height == eh && r->view_clear_first == layer && r->view_clear_count == 1) {
+            if (r->width == ew && r->height == eh && r->view_clear_first == layer && r->view_clear_count == 1 && !r->view_clear_parts.n) {
                 r->view_clear_load = true;
                 load = true;
             }
@@ -31533,7 +31766,7 @@ static bool draw_impl(const GpuDraw& d) {
         // stage samples (a T# whose memory lies in the image's); a
         // tessellated draw, whose other stages sample too, makes them all.
         // The rest stay owed past this pass.
-        const bool all = s.tess_hw || s.domain_level;
+        const bool all = s.tess_hw;
         bool made = false;
         // The draw's sampled images' bases, worked out once - for the first
         // owed clear that is not an attachment - rather than for each.
@@ -31734,16 +31967,15 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
         UpscaleFrame& u = g_upscale;
-        std::uint64_t& scene_base = u.scene;
-        std::uint64_t& depth_base = u.depth;
+        const frame_rules::Learned<std::uint64_t>& scene_base = u.scene;
+        const frame_rules::Learned<std::uint64_t>& depth_base = u.depth;
         if (pl.name == "0b0acf50+ccbf44a6") {
             for (const StageImages::Image& im : stage_images[1].images) {
                 if (!im.resolved) continue;
                 const std::uint64_t b = image_base(im);
                 if (b != scene_base) {
                     host_log("upscaler: the scene is 0x%llx (YEBIS's copy samples it)", static_cast<unsigned long long>(b));
-                    scene_base = b;
-                    depth_base = 0;
+                    u.scene_is(b);
                 }
                 if (scene_look_colour_8bit()) {
                     const RtImage* named = find_render_target(b);
@@ -31794,7 +32026,7 @@ static bool draw_impl(const GpuDraw& d) {
                          s.color[1] ? s.color[1]->height : 0, s.color[2] ? "yes" : "no", s.color[2] ? static_cast<int>(s.color[2]->format) : 0);
         }
         if (writes_scene && s.depth) {
-            depth_base = s.depth->base;
+            u.learned.set(u.depth, s.depth->base);
             u.seen_flip = hle_video_flip_count() + 1;
         }
         if (scene_base && depth_base && !writes_scene) {
@@ -31823,8 +32055,7 @@ static bool draw_impl(const GpuDraw& d) {
                 if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
                     host_log("upscaler: 0x%llx is format %d now, not the scene; waiting for YEBIS's copy to name it",
                              static_cast<unsigned long long>(scene_base), static_cast<int>(scene->format));
-                scene_base = 0;
-                depth_base = 0;
+                u.scene_is(0);
                 scene = nullptr;
             }
             RtImage* depth = scene ? find_render_target(depth_base) : nullptr;
@@ -31897,14 +32128,13 @@ static bool draw_impl(const GpuDraw& d) {
                 if (b != u.scene) {
                     host_log("render: the scene is 0x%llx (YEBIS's copy samples it), for %s", static_cast<unsigned long long>(b),
                              scene_look_camera() ? "a plugin's look" : "the occlusion culling's depth (no upscaler running)");
-                    u.scene = b;
-                    u.depth = 0;
+                    u.scene_is(b);
                 }
                 break;
             }
         }
         if (u.scene && s.color[0] && s.color[0]->base == u.scene && s.depth) {
-            u.depth = s.depth->base;
+            u.learned.set(u.depth, s.depth->base);
             u.seen_flip = hle_video_flip_count() + 1;
         }
     }
@@ -32063,7 +32293,7 @@ static bool draw_impl(const GpuDraw& d) {
             return false;
         }
         run->list->pass_key = pass_key(s);
-        // Stage 4b.2: the pass's attachments' formats, as begin_pass makes the pass (a segment's inheritance).
+        // Stage 4b.2: the pass's attachments' formats, as begin_pass makes the pass (a segment's members share them).
         if (gxvk_lists::segments()) {
             ListNotes& ln = *run->list;
             int last = -1;
@@ -32079,14 +32309,16 @@ static bool draw_impl(const GpuDraw& d) {
         }
     } else if (part) {
         // The run's pass is open - its first draw began it - and a draw into
-        // its targets with no hazard begins none (BBHOST_RUN_COMMIT).
+        // its targets begins none (BBHOST_RUN_COMMIT).
         if (!g_pass.active || g_pass.key != pass_key(s) || feedback_census_on() || copy_census::on()) {
             run_part_stop(kRunStopOrder);
             return false;
         }
     } else {
         g_pass_profile_name = &bind_pl->profile_name;
-        begin_pass(s, pass_key(s), sample_hazard);
+        if (motion_pass >= 0) s.depth = g_motion.mask;  // (the pass's alone: the draw's own state has none)
+        begin_pass(s, pass_key(s));
+        if (motion_pass >= 0) s.depth = nullptr;
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
     }
@@ -32206,15 +32438,40 @@ static bool draw_impl(const GpuDraw& d) {
             bump(g_spec_w3_misses);
         }
     }
+    // The sun shadow's blur by tiles: the variant's pipeline for them. (A second pass must have it, its first being drawn.)
+    if (pl.shadow_blur) note_tiles_bound(pl, *bind_pl);
+    if (pl.glow >= kGlowBlur) glow_bound(pl, *bind_pl);
+    if (tiles_pass >= 0) {
+        if (!tiles_pipeline_of(*bind_pl)) make_tiles_pipeline(*bind_pl);
+        if (const VkPipeline tiles = tiles_pipeline_of(*bind_pl)) {
+            bind_vk = tiles;
+        } else {
+            g_blur.lost("no pipeline for a second pass");
+            tiles_pass = -1;
+        }
+    }
+    if (by_regions) bind_vk = tiles_pipeline_of(*bind_pl);  // (there: asked above, and none goes)
+    if (pl.motion) {
+        merge_input_of(*bind_pl, vertex_plan, s);
+        if (bind_pl->merge_input) note_tiles_bound(pl, *bind_pl);
+        if (motion_pass >= 0) bind_vk = tiles_pipeline_of(*bind_pl);
+    }
+    // The pair's second: for both only with the first's call still kept back - nothing has been recorded since. (Its own
+    // pipeline draws the alpha alone, and reads nothing of the scene's view in its image's place, nor the mix's numbers.)
+    if (for_both && !DrawCmds::held(pair)) for_both = pair->drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
+    const bool with_first = for_both && mix;
+    if (for_both) bind_vk = with_first ? tiles_pipeline_of(*pair->bound) : pair->pipeline_of(*bind_pl);
+    if (pl.merge == kMergeSecond || pl.merge == kMergeMix) merge_bound(*pair, pl, *bind_pl, vertex_plan, s);
+    const bool our_quads = tiles_pass >= 0 || by_regions || for_both || motion_pass >= 0;
     if (rs.pipeline != bind_vk) {
-        cmds.bind_pipeline(bind_vk, bind_pl->raster_discard);
+        cmds.bind_pipeline(bind_vk, bind_pl->raster_discard && !our_quads);
         rs.pipeline = bind_vk;
         // A pipeline with this state static (the host tessellator's are built
         // whole) leaves the dynamic values invalid: the next library draw sets
         // them all again, not only what changed.
-        if (!bind_pl->library) rs.library_set = false;
+        if (!bind_pl->library || our_quads) rs.library_set = false;
     }
-    if (bind_pl->library) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
+    if (bind_pl->library && !our_quads) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
         GfxFixedState d;
         fixed_raster_depth(s, d);
         DrawLibraryState now;
@@ -32309,9 +32566,13 @@ static bool draw_impl(const GpuDraw& d) {
     }
     const std::uint32_t params_offsets[2] = {static_cast<std::uint32_t>(ubi[0].offset), static_cast<std::uint32_t>(ubi[1].offset)};
     const VkPipelineLayout draw_layout = bind_pl->layout ? bind_pl->layout : g.gfx_pipe_layout;
-    cmds.bind_sets(draw_layout, sets, set_cache_on() ? params_offsets : nullptr, bind_pl->vs.meta().bindless);
+    if (with_first) {
+        cmds.bind_stage_set(pair->bound->merge_input->layout, kMergeAlpha.set, sets[1], set_cache_on() ? 1 : 0, &params_offsets[1]);
+    } else {
+        cmds.bind_sets(draw_layout, sets, set_cache_on() ? params_offsets : nullptr, bind_pl->vs.meta().bindless);
+    }
     if (tess_set && bind_pl == set4_pl) cmds.bind_stage_set(draw_layout, kTessNativeSet, tess_set, tess_set_dynamic, tess_set_offsets);
-    if (cb_push_on() && any_buffers) {
+    if (cb_push_on() && any_buffers && !with_first) {
         // The draw's constant buffers, each bound over its own range - a lift's uniform buffers (the bound variant's
         // cb_uniform) at their uniform slots, from their first byte.
         std::uint32_t bindings[2 * gcn::kMaxBuffers];
@@ -32399,6 +32660,8 @@ static bool draw_impl(const GpuDraw& d) {
     // both ends inside [0, 1].
     vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f);
     vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
+    // The motion blur by tiles: the depth its pass is drawn at, between those its mask holds.
+    if (motion_pass >= 0) vp.minDepth = vp.maxDepth = motion_pass ? motion_tiles::kSecondDepth : motion_tiles::kFirstDepth;
     // The upscaler's jitter (UpscaleFrame): a camera draw into the G-buffer's
     // depth, while the upscaler runs.
     if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) {
@@ -32457,7 +32720,7 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(s.depth ? s.depth->base : 0), s.depth_control, s.vte_cntl);
         }
     }
-    if (!rs.viewport_set || std::memcmp(&rs.viewport, &vp, sizeof(vp)) != 0) {
+    if (!with_first && (!rs.viewport_set || std::memcmp(&rs.viewport, &vp, sizeof(vp)) != 0)) {
         cmds.viewport(vp);
         rs.viewport = vp;
         rs.viewport_set = true;
@@ -32475,7 +32738,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (!sc.extent.width || !sc.extent.height) {
         return true;  // fully scissored out
     }
-    if (!rs.scissor_set || std::memcmp(&rs.scissor, &sc, sizeof(sc)) != 0) {
+    if (!with_first && (!rs.scissor_set || std::memcmp(&rs.scissor, &sc, sizeof(sc)) != 0)) {
         cmds.scissor(sc);
         rs.scissor = sc;
         rs.scissor_set = true;
@@ -32515,8 +32778,8 @@ static bool draw_impl(const GpuDraw& d) {
     // adds to every index before the vertex shader sees it in V0. We inline
     // the fetch shader faithfully (so any user-SGPR vertex add still applies);
     // this is the separate hardware add, passed as vertexOffset/firstVertex.
-    // The LS pass took the index buffer and base vertex; a native hull
-    // pipeline's LS is the vertex stage, and they are the draw's.
+    // A native hull pipeline's LS is the vertex stage, and the index buffer and
+    // base vertex are the draw's; the particles' draws pass none here.
     const std::int32_t vtx_off = t_tess ? (t_tess->native ? t_tess->base_vertex : 0) : in.base_vertex;
     if (vtx_off) {
         static std::atomic<int> vlogs{0};
@@ -32550,18 +32813,17 @@ static bool draw_impl(const GpuDraw& d) {
                 if (gxvk_buffers_bind_mode()) {
                     loc = hl;
                     by_handle = true;
+                    run_indices = index_handle;
                 }
             }
         }
         // Stage 7 (host/mw_native.h): a middleware draw's indices - its library's bytes, final at the call (YEBIS's
         // IASetIndexBuffer keeps the address alone: no object to prove them by, so by their bytes) - from their copy
         // (mw_copies.cpp: made once), bound as a handle's copy is.
-        if (!by_handle && (t_mw_draw || (t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 1)) && !d.indirect_va &&
+        if (!by_handle && (t_mw_draw || t_mw_lib == mw_native::kWrapper) && !d.indirect_va &&
             index_bytes && index_bytes <= (1u << 16) && !(run && run->list)) {
             Located c;
-            // (BBHOST_MW_COPIES=0, or none made: copied as the draw records, as its vertex records are.)
-            if (mw_copies::make_locked(d.index_va, static_cast<std::uint32_t>(index_bytes), c, true) ||
-                (!mw_copies::on() && shadow_snapshot_known_locked(d.index_va, index_bytes, c, true))) {
+            if (mw_copies::make_locked(d.index_va, static_cast<std::uint32_t>(index_bytes), c, true)) {
                 loc = c;
                 by_handle = true;
                 bump(g_mw_index_known);
@@ -32576,7 +32838,7 @@ static bool draw_impl(const GpuDraw& d) {
                               : igo->ib_kind == vtx_recorded::kIbDynamic          ? kOwnDynamic
                               : igo->ib_handle && index_result != gxvk::kFalls     ? kOwnHandleFell
                                                                                    : kOwnStatic;
-        const int idx_cls = d.indirect_va || !index_bytes || vertex_recorded_mode() == vtx_recorded::Mode::kOff ? -1
+        const int idx_cls = d.indirect_va || !index_bytes || !vertex_recorded_on() ? -1
                             : idx_owner == kOwnHeap                                                         ? vtx_recorded::kClassHeap
                             : idx_owner == kOwnDynamic                                                      ? vtx_recorded::kClassDynamic
                                                                                                             : -1;
@@ -32656,15 +32918,12 @@ static bool draw_impl(const GpuDraw& d) {
                                                                                            : kServedInPlace;
             if (idx_served == kServedHandle) bump(g_vtx_by_handle[1]);
             else bump(g_vtx_owner[1][idx_owner][idx_served]);
-            if (idx_cls >= 0 && vertex_recorded_compare() && !(run && run->list))
-                recorded_compare_locked(idx_cls, true, d.index_va, index_bytes, idx_served, loc);
         }
         if (slow_diag::on())
             slow_idx_where = by_handle                                           ? slow_diag::kIdxHandle
                              : version == kCopyVersionInside                      ? slow_diag::kIdxVersion
                              : index_why == kLocServed || index_why == kLocTwin ? slow_diag::kIdxMirror
                                                                                   : slow_diag::kIdxHost;
-        note_arena_read(kArenaIndex, d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2));
         if (gxvk::census())
             gxvk::census_binding(gxvk::kUseIndex, d.gx_objects ? d.gx_objects->ib_obj : 0, d.index_va, index_bytes, t_gxvk_call_seq, g.flushes);
         if (glitch_watching_draw()) glitch_watch_read_locked(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), 1);
@@ -32675,14 +32934,14 @@ static bool draw_impl(const GpuDraw& d) {
             t_run_digest.index_offset = idx_recorded ? d.index_va : loc.offset;
             t_run_digest.index_type = static_cast<std::uint32_t>(itype);
         }
-        if (rs.index_buffer != loc.buffer || rs.index_offset != loc.offset || rs.index_type != itype) {
+        if (!with_first && (rs.index_buffer != loc.buffer || rs.index_offset != loc.offset || rs.index_type != itype)) {
             cmds.index_buffer(loc.buffer, loc.offset, itype);
             rs.index_buffer = loc.buffer;
             rs.index_offset = loc.offset;
             rs.index_type = itype;
         }
     }
-    if (use_vertex_input) {
+    if (use_vertex_input && !with_first) {
         VkDeviceSize strides[16] = {};
         if (pl.dynamic_stride) {
             for (std::size_t k = 0; k < vertex_input.bindings.size() && k < 16; ++k) strides[k] = vertex_input.bindings[k].stride;
@@ -32730,6 +32989,26 @@ static bool draw_impl(const GpuDraw& d) {
         for (int t = 0; t < 8 && !colour; ++t) colour = s.color[t] != nullptr;
         if (!colour) count_vk = count_pipeline_locked(*bind_pl, bind_vk, s, vertex_plan);
     }
+    // The call - of a pair of draws made one (BBHOST_MERGE_DRAWS) the first's kept back, and over it the second's or, with the
+    // first's stages, the first's again.
+    const auto put_call = [&](const DrawCall& call) {
+        if (keep_back) {
+            pair->call = call;
+            if (!cmds.draw_held(call, pair)) pair->why = "the first draw's call not kept back";
+        } else if (for_both) {
+            cmds.draw_over(with_first ? pair->call : call, pair);
+            ++pair->as_one;
+            pair->as_one_filtered += pair->filtered;
+            if (g_merge_compare) {
+                t_merge_drawn = s.color[0]->base;
+                t_merge_pair = pair;
+            }
+        } else {
+            cmds.draw(call);
+        }
+    };
+    if (motion_pass == 0) g_motion.tiles = true;
+    if (motion_pass >= 0 && g_motion_compare) t_motion_drawn = motion_pass;
     if (pl.gs_as_vs) {
         // A geometry-shader draw as one vertex stage: indexed over its
         // particles' index list (quads, or one strip a particle) - from its
@@ -32753,7 +33032,6 @@ static bool draw_impl(const GpuDraw& d) {
             rs.index_type = VK_INDEX_TYPE_UINT32;
         }
         if (g_import_audit) audit_range(d.indirect_va, 16, kUseIndex);
-        note_arena_read(kArenaIndirect, d.indirect_va, 16);
         note_indirect_locked(d.indirect_va, 1, false);
         DrawCall call;
         const std::uint32_t per = (pl.gs_strip ? 1u : pl.gs_vertices / 4) * particle_unit_indices(key);  // a particle's indices
@@ -32795,7 +33073,6 @@ static bool draw_impl(const GpuDraw& d) {
             draw_failed(kFailIndirectArgs);
             return false;
         }
-        note_arena_read(kArenaIndirect, d.indirect_va, d.index_va ? 20 : 16);
         note_indirect_locked(d.indirect_va, d.index_va ? 2 : 1, false);
         DrawCall call;
         call.kind = d.index_va ? DrawCall::kIndexedIndirect : DrawCall::kIndirect;
@@ -32817,8 +33094,11 @@ static bool draw_impl(const GpuDraw& d) {
         glitch_draw_locked(call);
         occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
+        if (run_sources && run_indices && !call.query_pool && !call.query_pipeline && !keep_back && !for_both && !stage_params[0].lds_address)
+            cut_draw(call, d, pl, *bind_pl, vertex_input, stage_params[0], run_sources, run_indices, run && run->list ? run->list : nullptr,
+                     s.depth_control);
         t_elide_drawn = true;
-        cmds.draw(call);
+        put_call(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     } else {
         DrawCall call;
@@ -32827,12 +33107,32 @@ static bool draw_impl(const GpuDraw& d) {
         call.instances = d.instance_count;
         call.vertex_offset = vtx_off;
         if (t_elide_mutant_draw == 3 && (call.count == 4 || call.count == 6)) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
+        if (tiles_pass >= 0) {
+            call = DrawCall{};
+            call.kind = DrawCall::kIndirect;
+            call.buffer = post_tiles_buffer().buffer;
+            call.offset = post_tiles::command_at(post_tiles::list_of(tiles_pass));
+            if (tiles_pass == post_tiles::kFirst) g_blur.tiles = true;
+            if (g_blur_compare) t_blur_drawn = tiles_pass;
+        }
+        if (by_regions) {
+            call = DrawCall{};
+            call.kind = DrawCall::kRegions;
+            call.count = s.color[0]->width;
+            call.instances = s.color[0]->height;
+            rs.viewport_set = rs.scissor_set = false;  // it leaves viewports and scissors of its own
+            t_glow_drawn = t_glow_copied;
+        }
         glitch_draw_locked(call);
         occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
-        cmds.draw(call);
+        put_call(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
+        if (by_regions && g_glow.alpha) {
+            cmds.second_draw(bind_pl->alpha_pipeline, bind_vk, call);
+            ++g_glow.alphas;
+        }
     }
     if (!g.profile_passes) profile_end_locked();
     if (digest) {
@@ -32907,7 +33207,7 @@ static bool draw_impl(const GpuDraw& d) {
     bump(g.draws_ps[draw_ps_kind(*bind_pl)]);
     if (bind_pl->clip_discard) bump(g.draws_clip_discard);
     if (((s.clip_cntl >> 22) & 1) || s.topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) note_raster_census(s, *bind_pl);
-    const int vs_kind = draw_vs_kind(*bind_pl, use_vertex_input, fetch_words.empty() && !s.tess_hw && !s.domain_level);
+    const int vs_kind = draw_vs_kind(*bind_pl, use_vertex_input, fetch_words.empty() && !s.tess_hw);
     bump(g.draws_vs[vs_kind]);
     if (bind_pl->tess_hw) {
         bump(g.draws_tess[kDrawTess]);
@@ -32919,7 +33219,6 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (vs_kind == kDrawVsOther) {
         const int why = s.tess_hw                          ? kVsWhyTessHw
-                        : s.domain_level                   ? kVsWhyDomain
                         : fetch_words.empty()              ? kVsWhyNoFetch
                         : !g_vertex_input                  ? kVsWhyInputOff
                         : !(gx_geometry) && !no_gx_attempt ? kVsWhyNoGx
@@ -33448,6 +33747,8 @@ static bool draw_impl(const GpuDraw& d) {
         r.inst = d.instance_count;
         r.prim = s.prim;
         r.cut = pl.pixel_cut_on;
+        r.tiles = tiles_pass >= 0;
+        r.regions = by_regions;
         r.cb_uniform[0] = static_cast<std::uint16_t>(bind_pl->cb_uniform[0]);
         r.cb_uniform[1] = static_cast<std::uint16_t>(bind_pl->cb_uniform[1]);
         r.vp[0] = vp.x; r.vp[1] = vp.y; r.vp[2] = vp.width; r.vp[3] = vp.height;
@@ -33589,7 +33890,7 @@ const char* const kRunStopName[kRunStops] = {"params",  "targets", "tables", "pr
                                              "refresh", "store",   "ring",   "sets",     "order",     "indices", "mirrors", "rare"};
 enum RunRefusal : int { kRefuseState, kRefuseTargets, kRefuseRoom, kRefuseOcclusion, kRefuseOrder, kRefuseConfig, kRefusals };
 const char* const kRunRefusalName[kRefusals] = {"its state (recorder, capture, diagnostics)", "the first draw's targets not shared",
-                                                "no room for its params", "an occlusion query or predication", "work owed in order",
+                                                "no room for its params", "an occlusion query", "work owed in order",
                                                 "a configuration the parts were not checked against"};
 
 // A forked run's draw `i` as the walk's take of its token would give it: its
@@ -33660,8 +33961,6 @@ void run_part_fn(void* job, int part) {
 void run_compare_join_locked(RunJob& j, std::uint32_t& failed) {
     for (int k = 0; k < j.parts; ++k) {
         g_run_sinks[k].merge();
-        for (const std::uint64_t base : g_run_sampled[k]) g_hazards.sampled.insert(base);
-        g_run_sampled[k].clear();
     }
     // Compared: the draws the join keeps when on - each part's up to its
     // stop, until a stop that is not local (kRunLocalStops) or a draw whose
@@ -33788,9 +34087,9 @@ void run_report() {
              static_cast<unsigned long long>(g_run_fallback[0].load()), static_cast<unsigned long long>(g_run_fallback[1].load()),
              static_cast<unsigned long long>(g_run_fallback[2].load()), static_cast<unsigned long long>(g_run_fallback[3].load()));
     host_log("render: run commit: runs whose first draw's targets were not shared: no answer %llu, done in order since %llu, a target made "
-             "%llu, a fill or clear %llu",
+             "%llu",
              static_cast<unsigned long long>(g_run_unshared[0].load()), static_cast<unsigned long long>(g_run_unshared[1].load()),
-             static_cast<unsigned long long>(g_run_unshared[2].load()), static_cast<unsigned long long>(g_run_unshared[3].load()));
+             static_cast<unsigned long long>(g_run_unshared[2].load()));
     host_log("render: run commit: parts taken up again after a local stop %llu, the stopped draw doing more in order %llu",
              static_cast<unsigned long long>(g_run_local_resumed.load()), static_cast<unsigned long long>(g_run_local_widened.load()));
     host_log("render: run commit: %llu draws committed in parts, %llu again in order after a stop; parts done %llu, stopped %llu (%s); "
@@ -33923,8 +34222,6 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     std::uint32_t redo_from = n, kept_parts = 0;
     for (int k = 0; k < j.parts; ++k) {
         g_run_sinks[k].merge();
-        for (const std::uint64_t base : g_run_sampled[k]) g_hazards.sampled.insert(base);  // (a dropped draw's too: a barrier more at most)
-        g_run_sampled[k].clear();
     }
     const auto keep = [&](std::uint32_t lo, std::uint32_t hi) {
         // The packets in their order, and what the draws share with others:
@@ -33984,8 +34281,6 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
             const std::uint32_t from = i + 1;
             i = run_part_resume(j, k, from);
             keep(from, i);
-            for (const std::uint64_t base : g_run_sampled[k]) g_hazards.sampled.insert(base);
-            g_run_sampled[k].clear();
         }
     }
     g_run_draws_parts.fetch_add(kept_parts, std::memory_order_relaxed);
@@ -34002,7 +34297,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
 }
 
 
-// ---- Stage 4b.1b (BBHOST_GXVK_LISTS=splice): draws committed ahead, spliced ----
+// ---- Stage 4b.1b (the pool's commits, host/gxvk_lists.h): draws committed ahead, spliced ----
 //
 // (host/gxvk_lists.h.) A pool thread commits each GX-native draw a GX thread
 // stored (lists_commit) through draw_impl in its list mode: a run part's draw
@@ -34014,8 +34309,8 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
 // the command processor splices it (host_gpu_splice) where the draw falls in
 // the run it has open - the run's first draw drawn in order, its targets
 // looked up and its pass begun - and nothing the draw would meet in order
-// says otherwise: the same target names, pass and generations, no hazard on
-// what it samples, no owed clear, no refresh, no predicate or query, its
+// says otherwise: the same target names, pass and generations, no owed clear
+// on what it samples, no refresh, no query, its
 // cached sets still the cache's, its homes without a copy pending. Its params
 // go into slots of the recording it lands in, its packet into the stream (a
 // kListDraw op), and what it shares with other draws is added as a run's join
@@ -34025,7 +34320,7 @@ namespace {
 
 // A commit's state, in one word with its token's id (lc_word): the pool's
 // commit (committing, then committed or not), a segment's builder (stage 4b.2:
-// building while it records the draw into a segment's secondary, then
+// building while it takes the draw into a segment, then
 // segment), and the command processor's per-draw splice (taken). A claim is a
 // compare-and-swap of the whole word, so a record taken again for a newer
 // token is never claimed for an older one.
@@ -34044,10 +34339,11 @@ enum ListWhy : int {
     kLwNotes,             // more to note than its notes hold
     kLwFailed,            // draw_impl gave up on it (a draw that fails in order too)
     kLwNothing,           // it records nothing (an empty draw)
+    kLwRules,             // the rules it was being made by changed meanwhile (host/frame_rules.h)
     kListWhys
 };
 const char* const kListWhyName[kListWhys - kRunStops] = {"late", "kind", "configuration", "targets", "an old publication", "busy", "notes", "failed",
-                                                          "nothing"};
+                                                          "nothing", "rules changed"};
 static_assert(kListWhys <= draw_hooks::kPoolWhys, "the census by edit counts every reason apart");
 // Why a draw was drawn in order at its token.
 enum SpliceWhy : int {
@@ -34055,30 +34351,30 @@ enum SpliceWhy : int {
     kSwPending,       // the pool had not committed it yet
     kSwRunFirst,      // no run open with its target names (a run's first draw, or another run's)
     kSwChanged,       // something done in order since its run's first draw (a split)
-    kSwRunGens,       // a target made or resized, a fill or clear noted since its run's first draw
+    kSwRunGens,       // a target made or resized, a clear noted since its run's first draw
     kSwOtherTargets,  // its run's targets are not the objects it was committed with
     kSwPass,          // the pass open is not the one it was committed for
     kSwOld,           // committed too long ago
-    kSwHazard,        // it samples an image written since the last barrier
     kSwClear,         // it samples an image that owes a clear
     kSwView,          // a view it binds changed or would refresh here
     kSwSet,           // a cached set it binds is no longer the cache's
     kSwHome,          // a home it binds has a copy pending, or one it reads by address changed (gxvk_homes.h splice_holds)
     kSwArena,         // its constant-buffer copies' segment was taken again
-    kSwOcclusion,     // a predicate or a query would take it here
+    kSwOcclusion,     // a query would take it here
     kSwOther,         // windows given, a run commit or a diagnostic at the walk
-    kSwCompare,       // splice-compare: drawn in order by design
+    kSwCompare,       // segments-compare: drawn in order by design
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
     kSwRested,        // stored while the pool rested at a frame cap (gxvk_lists::resting): never fed
     kSwFrame,         // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
+    kSwRules,         // made by other rules than those at its place: a setting changed, the 3D's targets made again (host/frame_rules.h)
     kSpliceWhys
 };
 const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed yet", "a run's first draw", "a split since its run's first",
                                                  "its run's targets remade or owed work", "other target objects",
-                                                 "another pass",  "too old",           "a hazard",           "an owed clear",
-                                                 "a view",        "a set",             "a home",             "its copies' segment",
-                                                 "occlusion",     "other",             "compare",           "held by a segment",
-                                                 "the pool resting", "another frame's offset"};
+                                                 "another pass",  "too old",           "an owed clear",      "a view",
+                                                 "a set",         "a home",            "its copies' segment", "occlusion",
+                                                 "other",         "compare",           "held by a segment",  "the pool resting",
+                                                 "another frame's offset", "other rules"};
 
 struct Segment;
 struct ListCommit {
@@ -34100,7 +34396,6 @@ struct ListCommit {
     // ready (written by the builder before the draw's state says segment).
     Segment* seg = nullptr;
     std::uint64_t seg_word = 0;
-    bool tess = false;  // S4: a tessellated draw (BBHOST_GXVK_LISTS_TESS=2 compares it)
     // BBHOST_GXVK_LISTS_TIMES: when the commit began and ended (rdtsc).
     std::atomic<std::uint64_t> t0{0}, t1{0};
 };
@@ -34136,8 +34431,8 @@ struct SpliceCensus {
     std::atomic<std::uint64_t> split[list_resolve::kSplits + 1] = {};
 };
 SpliceCensus g_splice_census;
-const char* const kSplitName[list_resolve::kSplits + 1] = {"targets", "wait",  "label",      "copy",     "dispatch",  "query",      "other draw",
-                                                           "cp write", "predication", "constant engine", "call", "packet draw", "submission", "none"};
+const char* const kSplitName[list_resolve::kSplits + 1] = {"targets", "wait", "label", "copy", "dispatch", "query", "other draw", "call",
+                                                           "submission", "none"};
 // A count only the command processor adds to.
 void arr_bump(std::atomic<std::uint64_t>& a) { a.store(a.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 void commit_times_flush(CommitTimes& t) {
@@ -34201,6 +34496,7 @@ void names_of(const RunTargets& m, std::uint32_t (&n)[kTargetNames]) {
 std::atomic<std::uint64_t> g_lc_committed{0}, g_lc_why[kListWhys] = {}, g_lc_ns{0}, g_lc_looked{0};
 std::atomic<std::uint64_t> g_sp_spliced{0}, g_sp_why[kSpliceWhys] = {}, g_sp_ns{0}, g_sp_timed{0};
 std::atomic<std::uint64_t> g_sp_compared{0}, g_sp_differed{0}, g_sp_field_diff[kCmpFields] = {};
+std::atomic<std::uint64_t> g_sp_rules_moved{0};  // not compared: the settings changed between a segment's look at them and its member's draw
 // Compared draws the same but for where their copies lie (splice_compare_locked: RunDigest::*_unplaced), and by field:
 // the pipeline, the vertex input, the params.
 std::atomic<std::uint64_t> g_sp_placed{0}, g_sp_placed_field[3] = {};
@@ -34208,7 +34504,7 @@ std::atomic<std::uint64_t> g_sp_placed{0}, g_sp_placed_field[3] = {};
 // none, since the draw in order takes the commit's (host_gpu_splice_compare_begin): a check of that.
 std::atomic<std::uint64_t> g_sp_masks_moved{0};
 std::atomic<int> g_sp_diff_logs{0};
-thread_local std::uint64_t t_splice_would = 0;  // splice-compare: the token whose commit passed every check
+thread_local std::uint64_t t_splice_would = 0;  // segments-compare: the token whose commit passed every check
 // segments-compare (stage 4b.2): the would-be segment's members, compared as they are drawn in order
 // (host_gpu_splice_compare).
 constexpr std::uint32_t kSegWouldMost = 256;
@@ -34219,8 +34515,6 @@ std::atomic<std::uint64_t> g_sg_compared{0};
 // The open run's target names (the command processor's thread), worked out again only when its first draw's
 // inputs change.
 const std::uint32_t* run_names_of(const RunTargets& m);
-// Stage 4b.2 without maintenance7: the open pass begun again to hold the other kind of contents (below).
-void pass_restart_locked(VkRenderingFlags flags);
 
 }  // namespace
 
@@ -34450,6 +34744,7 @@ namespace gpu {
 const char* list_config_refused_at_start(bool bindless) {
     // (list_config_ok_locked's refusals for the configuration, as the device leaves them for the run.)
     if (bindless) return "bindless descriptors";
+    if (!cb_push_on()) return g.has_push_descriptor ? "BBHOST_SET_CACHE=0" : "a driver without push descriptors";
     if (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) return "GX's buffers compared with today's path";
     if (shadow_in_place_on()) return "the mirrors read in place";
     if (gxvk::arena_wanted() && run_commit_arena_turn_s() <= 0 && !run_commit_with_arena()) return "GX's upload heap bound in place";
@@ -34478,7 +34773,6 @@ void lists_commit(std::uint64_t id) {
     c.id = id;
     c.seg = nullptr;
     c.why = -1;
-    c.tess = false;
     c.flip = hle_video_flip_count();
     // BBHOST_GXVK_LISTS_TIMES: the commit's parts, timed.
     const bool timed = gxvk_lists::times();
@@ -34530,9 +34824,7 @@ void lists_commit(std::uint64_t id) {
         hle_gx_native_unpin(id);
         pinned = false;
     }
-    // S4 (BBHOST_GXVK_LISTS_TESS): a tessellated draw goes on to its plan (tess_list_prepare, below).
-    const bool tess = g_lists_tess && in.tess && (in.stages & 0x7);
-    if (!o.geometry || !o.count || o.indirect_va || ((in.stages & 0x7) && !tess) || in.gs || (in.tess && !tess)) {
+    if (!o.geometry || !o.count || o.indirect_va || (in.stages & 0x7) || in.gs || in.tess) {
         if (timed) {
             ++t_commit_times.kind_why[in.tess ? kKwTess : in.gs ? kKwGs : o.indirect_va ? kKwIndirect : (in.stages & 0x7) ? kKwStages
                                       : !o.count ? kKwCount : kKwGeometry];
@@ -34575,6 +34867,8 @@ void lists_commit(std::uint64_t id) {
     if (locked) lock.lock();
     cache_rw::Read rd;
     if (!list_config_ok_locked()) return finish(kLwConfig);
+    // The publication's age once more: from here to the draw's end no grave is emptied (rt_bury_locked runs under the writers' lock).
+    if (pub_flip + kRtPubAge < hle_video_flip_count()) return finish(kLwRemade);
     lap(kCpLock);
     // (A target let go since it was published is still allocated - the graveyard - with its format and size as
     // published; the splice binds the commit only to a run whose targets are these very objects.)
@@ -34604,23 +34898,7 @@ void lists_commit(std::uint64_t id) {
     t_list_targets = &targets;
     std::memcpy(t_list_names, c.names, sizeof(c.names));
     t_run_draw = &r;
-    // S4: a tessellated draw drawn as its draw in order draws it (tess_draw_one): its plan, its index count a vertex a
-    // control point, one instance - or refused ('kind') where the plan is not the pool's to make.
-    static thread_local TessDraw tess_draw;
-    bool ok = false, tess_refused = false;
-    if (!tess) {
-        ok = draw_impl(d);
-    } else if (tess_list_prepare(d, tess_draw)) {
-        d.index_count = tess_draw.count * tess_draw.control_points;
-        d.instance_count = 1;
-        t_tess = &tess_draw;
-        t_list_tess = true;
-        ok = draw_impl(d);
-        t_list_tess = false;
-        t_tess = nullptr;
-    } else {
-        tess_refused = r.stop < 0;
-    }
+    const bool ok = draw_impl(d);
     lap(kCpDraw);
     t_run_draw = nullptr;
     t_list_targets = nullptr;
@@ -34631,22 +34909,21 @@ void lists_commit(std::uint64_t id) {
     if (run_digest_on()) c.digest = t_run_digest;
     __builtin_ia32_sfence();  // its copies into write-combined memory leave this core first
     if (r.stop >= 0) return finish(r.stop);
-    if (tess_refused) {
-        if (timed) ++t_commit_times.kind_why[kKwTess];
-        return finish(kLwKind);
-    }
     if (c.notes.full) return finish(kLwNotes);
     if (!ok) return finish(kLwFailed);
     if (!r.started) return finish(kLwNothing);
+    // What it was made by beside its records: read whole after it, the same as this thread read before it began (its last
+    // commit's end) - so what it saw of them at any moment between was that (host/frame_rules.h).
+    static thread_local frame_rules::Rules rules_before;
+    c.notes.rules = frame_rules_now();
+    if (!(c.notes.rules == rules_before)) {
+        rules_before = c.notes.rules;
+        return finish(kLwRules);
+    }
     c.drew = r.drew;
     c.drew_gx = r.drew_gx;
     c.vs_other = r.vs_other;
     c.vs_other_why = r.vs_other_why;
-    c.tess = tess;
-    if (tess) {
-        g_tess_list_commits.fetch_add(1, std::memory_order_relaxed);
-        g_tess_list_patches.fetch_add(tess_draw.count, std::memory_order_relaxed);
-    }
     finish(-1);
 }
 }  // namespace gpu
@@ -34748,8 +35025,8 @@ bool segment_release_member(std::uint64_t id);  // (stage 4b.2, below)
 // The command processor at GX-native draw token `id` (gnm_exec.cpp), its slot
 // taken: true when the pool's commit of its draw was spliced into the stream -
 // the draw is done; false when it is to be drawn in order (counted by why).
-// splice-compare: always false, and host_gpu_splice_compare compares the draw
-// in order with the commit.
+// segments-compare: always false, and host_gpu_splice_compare compares the
+// draw in order with the commit.
 void host_gpu_splice_unfed(std::uint32_t n) { g_sp_why[kSwRested].fetch_add(n, std::memory_order_relaxed); }
 
 bool host_gpu_splice(std::uint64_t id) {
@@ -34790,7 +35067,7 @@ bool host_gpu_splice(std::uint64_t id) {
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSwOther);
     if (c.flip + kListMaxAge < hle_video_flip_count()) return fall(kSwOld);
     // The run open on this thread: its first draw drawn in order with these
-    // names, nothing done in order since, no target made, no fill or clear.
+    // names, nothing done in order since, no target made, no clear.
     const RunTargets& m = t_run_targets;
     if (!m.valid) {
         if (gxvk_lists::times()) arr_bump(g_splice_census.first[0]);
@@ -34806,19 +35083,13 @@ bool host_gpu_splice(std::uint64_t id) {
         if (gxvk_lists::times()) arr_bump(g_splice_census.split[std::min(list_resolve::last_split(), static_cast<int>(list_resolve::kSplits))]);
         return fall(kSwChanged);
     }
-    if (g_rt_gen != m.rt_gen || g_pending_htile_gen != m.htile_gen || g_pending_gen != m.pending_gen ||
-        (m.depth && m.depth->htile_clear_pending))
-        return fall(kSwRunGens);
+    if (g_rt_gen != m.rt_gen) return fall(kSwRunGens);
     if (m.out.reached != c.reached || std::memcmp(m.out.looked, c.looked, sizeof(c.looked)) != 0) return fall(kSwOtherTargets);
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
-    // What it samples: no hazard (written since the last barrier), no owed clear.
+    if (!(c.notes.rules == frame_rules_now())) return fall(kSwRules);
+    // What it samples: no owed clear.
     const ListNotes& n = c.notes;
-    if (g_lazy_barriers && g_hazards.owed) {
-        for (std::uint32_t k = 0; k < n.nsampled; ++k) {
-            if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
-        }
-    }
-    if (samples_owed_clear_locked(n.sampled, n.nsampled, n.all_clears)) return fall(kSwClear);
+    if (samples_owed_clear_locked(n.sampled, n.nsampled)) return fall(kSwClear);
     if (n.view_target && !g_managed_views.empty()) {
         for (std::uint32_t k = 0; k < n.nviews; ++k) {
             // A depth target's view in the managed layouts: its layout before the pass is set in order.
@@ -34842,7 +35113,7 @@ bool host_gpu_splice(std::uint64_t id) {
         if (!homes_splice_ok(n.home[k])) return fall(kSwHome);
     }
     for (std::uint32_t k = 0; k < n.nsegs; ++k) {
-        if (g_list_arena.lap[n.seg[k]].load(std::memory_order_acquire) != n.seg_lap[k]) return fall(kSwArena);
+        if (!g_list_arena.segs.lap_is(n.seg[k], n.seg_lap[k])) return fall(kSwArena);
     }
     for (std::uint32_t k = 0; k < n.ngx; ++k) {
         if (!g_list_gx.lap_is(n.gx_seg[k], n.gx_lap[k])) return fall(kSwArena);  // (its tables' segment taken again)
@@ -34852,47 +35123,45 @@ bool host_gpu_splice(std::uint64_t id) {
     if (n.place.any && !frame_place_ok_locked(n.place)) return fall(kSwFrame);
     if (!occlusion_draw_plain()) return fall(kSwOcclusion);
     if (g.queued + 2 >= kMaxQueued * kStageSlots) return fall(kSwOther);  // (a mid-frame submit: in order)
-    // (BBHOST_GXVK_LISTS_TESS=2: a tessellated commit too; BBHOST_GXVK_LISTS_VERTEX=2: one with copies from GX's upload heap.)
-    if (gxvk_lists::splice_compare() || (g_lists_tess == 2 && c.tess) || (g_lists_vertex == 2 && n.heap)) {  // drawn in order, and compared with this commit after (host_gpu_splice_compare)
+    // (BBHOST_GXVK_LISTS_VERTEX=2: a commit with copies from GX's upload heap too.)
+    if (gxvk_lists::splice_compare() || (g_lists_vertex == 2 && n.heap)) {  // drawn in order, and compared with this commit after (host_gpu_splice_compare)
         t_splice_would = id;
         return fall(kSwCompare);
     }
     // Spliced: its params into this recording's slots, its packet into the stream. Taken from a segment's builder
     // (stage 4b.2), which may want it too.
     if (std::uint64_t want = cw_now; !c.word.compare_exchange_strong(want, lc_word(id, kLcTaken), std::memory_order_acq_rel)) return fall(kSwSegment);
-    if (!occlusion_draw_entry()) return fall(kSwOcclusion);  // (issued: plain, so no predicate skips it)
     begin_recording_locked();
-    // Vertex data as recorded: its dynamic buffers' bytes as the stream has them here, into the room its commit took.
-    if (n.nfills) list_fills_make_locked(n.fill, n.nfills);
-    // Its tables' segments in the GX ring's pool arena stamped with this recording, then their laps asked again: a take
-    // claims a lap before it reads the stamp (host/gx_tables_ring.h).
+    // The segments its copies and its tables lie in stamped with this recording, then their laps asked again: a take
+    // claims a lap before it reads the stamp (host/list_segments.h, host/gx_tables_ring.h). Before anything is written
+    // into them.
+    for (std::uint32_t k = 0; k < n.nsegs; ++k) {
+        if (!g_list_arena.segs.splice(n.seg[k], n.seg_lap[k], g.flushes)) return fall(kSwArena);
+    }
     for (std::uint32_t k = 0; k < n.ngx; ++k) {
         if (!g_list_gx.splice(n.gx_seg[k], n.gx_lap[k], g.flushes)) return fall(kSwArena);
     }
-    // (Stage 4b.2 without maintenance7: a pass begun for segments holds no inline draw - begun again for it.)
-    if ((g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR))
-        pass_restart_locked(0);
+    occlusion_draw_entry();  // (counted as issued)
+    // Vertex data as recorded: its dynamic buffers' bytes as the stream has them here, into the room its commit took.
+    if (n.nfills) list_fills_make_locked(n.fill, n.nfills);
     std::uint32_t offsets[2] = {};
     for (std::uint32_t k = 0; k < n.params.n; ++k) {
         VkDescriptorBufferInfo out{};
         alloc_params_slot_locked(n.params.p[k], out);
         offsets[k] = static_cast<std::uint32_t>(out.offset);
     }
-    recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
+    // Its mesh was cut by what buffers held as it was committed: whole, where one of them has been written since.
+    bool whole = false;
+    for (std::uint32_t k = 0; k < n.ncut_homes && !whole; ++k) whole = !cut_holds(n.cut_home[k]);
+    if (n.ncut_homes) bump(g_cut_spliced);
+    if (whole) bump(g_cut_whole);
+    recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n, whole);
     if (n.place.any) frame_place_note_locked(n.place);
     call_frame_note(n.call_frame, 1);
-    for (std::uint32_t k = 0; k < n.nsegs; ++k) {
-        std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[n.seg[k]];
-        std::uint64_t cur = ms.load(std::memory_order_relaxed);
-        while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
-        // Staged rings: what of the segment's lap this draw reads and has not gone across goes with this recording.
+    // Staged rings: what of its segments' laps this draw reads and has not gone across goes with this recording.
+    for (std::uint32_t k = 0; k < n.nsegs; ++k)
         staged_note_arena(g_list_arena.base, ListCbArena::kSegment, n.seg[k], n.seg_lap[k], n.seg_end[k]);
-    }
     staged_note_arena_read(n.arena_bytes);
-    // What a run's join adds where the draws share it.
-    if (g_lazy_barriers) {
-        for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
-    }
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
         if (c.drew_gx) ++p->gx_draws;
@@ -35039,12 +35308,9 @@ std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, st
         return out;
     }
     if (part == 4) {
-        out = "times (5): vertex records the mirrors would answer ('mirrors'), by what holds them - plain draws:";
-        for (int t = 0; t < 2; ++t) {
-            if (t) out += " | tessellated draws:";
-            for (int k = 0; k < kMirrorWhys; ++k)
-                out += " " + std::string(kMirrorWhyName[k]) + " " + std::to_string(g_mirror_why[t][k].load(std::memory_order_relaxed)) + ";";
-        }
+        out = "times (5): vertex records the mirrors would answer ('mirrors'), by what holds them:";
+        for (int k = 0; k < kMirrorWhys; ++k)
+            out += " " + std::string(kMirrorWhyName[k]) + " " + std::to_string(g_mirror_why[k].load(std::memory_order_relaxed)) + ";";
         return out;
     }
     if (part == 2) {
@@ -35088,7 +35354,7 @@ std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, st
     return out;
 }
 
-// splice-compare: after the draw of token `id` drawn in order (its digest in
+// segments-compare: after the draw of token `id` drawn in order (its digest in
 // t_run_digest), the pool's commit of it compared with that.
 void host_gpu_splice_compare_begin(std::uint64_t id) {
     t_compare_commit = nullptr;
@@ -35100,7 +35366,7 @@ void host_gpu_splice_compare_begin(std::uint64_t id) {
     if (lc_id(w) != id || (lc_state(w) != kLcCommitted && lc_state(w) != kLcSegment)) return;
     t_compare_commit = &c.digest;
 }
-bool host_gpu_splice_compares() { return g_lists_tess == 2 || g_lists_vertex == 2; }
+bool host_gpu_splice_compares() { return g_lists_vertex == 2; }
 void host_gpu_splice_compare(std::uint64_t id) {
     t_compare_commit = nullptr;
     ListCommit* const all = g_list_commits;
@@ -35116,6 +35382,15 @@ void host_gpu_splice_compare(std::uint64_t id) {
     const ListCommit& c = all[id & (kListCommits - 1)];
     const std::uint64_t w = c.word.load(std::memory_order_acquire);
     if (lc_id(w) != id || (lc_state(w) != kLcCommitted && lc_state(w) != kLcSegment)) return;
+    // A segment looks at its rules once and is then spliced whole. Compared, its members are drawn one by one: the
+    // settings the game's main thread changes meanwhile are the next segment's. (What the draws themselves teach on the
+    // way - `learned` - stays in the comparison: spliced whole, the members after it would be wrong.)
+    frame_rules::Rules now = frame_rules_now();
+    now.learned = c.notes.rules.learned;
+    if (!(now == c.notes.rules)) {
+        g_sp_rules_moved.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     splice_compare_locked(c);
 }
 
@@ -35172,8 +35447,8 @@ std::string host_gpu_splice_report(bool window) {
     }
     std::snprintf(buf, sizeof(buf), " | targets published %llu; arena segments taken %llu, none free %llu, copies shared %llu (%llu not: "
                   "the bytes had changed)",
-                  static_cast<unsigned long long>(g_pub_writes.load()), static_cast<unsigned long long>(g_list_arena.takes.load()),
-                  static_cast<unsigned long long>(g_list_arena.full.load()), static_cast<unsigned long long>(g_list_arena.shared.load()),
+                  static_cast<unsigned long long>(g_pub_writes.load()), static_cast<unsigned long long>(g_list_arena.segs.takes.load()),
+                  static_cast<unsigned long long>(g_list_arena.segs.full.load()), static_cast<unsigned long long>(g_list_arena.shared.load()),
                   static_cast<unsigned long long>(g_list_arena.changed.load()));
     out += buf;
     std::snprintf(buf, sizeof(buf), "; image stops: by words %llu, a view by id not made %llu, a sampler %llu; ",
@@ -35212,10 +35487,10 @@ std::string host_gpu_call_frames_report() {
     return buf;
 }
 
-// The compares' line (splice-compare, BBHOST_GXVK_LISTS_TESS=2 or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
+// The compares' line (segments-compare or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
 // its own: with every part of the report's line in it, that one runs past a log line's 1 KiB and its end is cut.
 std::string host_gpu_splice_compare_report() {
-    if (!(gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2)) return {};
+    if (!(gxvk_lists::splice_compare() || g_lists_vertex == 2)) return {};
     char buf[256];
     std::string fields;
     for (int f = 0; f < kCmpFields; ++f) fields += std::string(f ? ", " : "") + kRunFieldName[f] + " " + std::to_string(g_sp_field_diff[f].load());
@@ -35230,6 +35505,10 @@ std::string host_gpu_splice_compare_report() {
                   static_cast<unsigned long long>(g_sp_placed.load()), static_cast<unsigned long long>(g_sp_placed_field[0].load()),
                   static_cast<unsigned long long>(g_sp_placed_field[1].load()), static_cast<unsigned long long>(g_sp_placed_field[2].load()));
     out += buf;
+    if (const std::uint64_t moved = g_sp_rules_moved.load()) {
+        std::snprintf(buf, sizeof(buf), "; %llu not compared: the settings changed under their segment", static_cast<unsigned long long>(moved));
+        out += buf;
+    }
     if (g_lists_vertex == 2) {
         std::snprintf(buf, sizeof(buf), "; vertex copies from the upload heap checked against the guest bytes %llu, differed %llu",
                       static_cast<unsigned long long>(g_sp_vbytes_checked.load()), static_cast<unsigned long long>(g_sp_vbytes_differed.load()));
@@ -35254,10 +35533,8 @@ std::string host_gpu_splice_compare_report() {
 // copies in the list arena - with the members' notes merged. At the first
 // member's token the command processor checks the stream (the members' tokens
 // follow as recorded), then the segment once as splice checks a draw, and
-// appends one op: by default the recorder replays the members' list packets
-// from it, chained (g_seg_inline); with BBHOST_GXVK_SEGMENTS_REPLAY=secondary
-// the builder has recorded them into a secondary command buffer of its own,
-// which the op executes. The members' tokens that follow are given back
+// appends one op, from which the recorder replays the members' list packets,
+// chained. The members' tokens that follow are given back
 // without a take. A segment whose checks fail gives its members back to the
 // per-draw splice, counted by why.
 
@@ -35270,7 +35547,7 @@ const std::uint32_t kSegMin = [] {
     return static_cast<std::uint32_t>(n < 2 ? 2 : n > 255 ? 255 : n);
 }();
 // BBHOST_GXVK_SEGMENTS_SPLICE=0 (a diagnostic): the segments built, none spliced - their draws back to their own
-// splices - to tell the passes' contents flags and the pool's work apart from the secondaries' execution.
+// splices - to tell the pool's work apart from the segments' replay.
 const bool g_seg_splice_off = [] {
     const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_SPLICE");
     return e && e[0] == '0';
@@ -35315,6 +35592,11 @@ struct Segment {
     };
     std::vector<Set> sets;
     std::vector<std::uint32_t> homes;
+    struct CutHome {
+        std::uint32_t member;
+        draw_runs::Cut::Home home;
+    };
+    std::vector<CutHome> cut_homes;  // the homes the members whose mesh was cut rest on (ListNotes::cut_home), member by member
     std::vector<std::pair<std::uint32_t, std::uint64_t>> cb_segs, pr_segs;  // the list arena's and the params region's segments, laps
     std::vector<std::uint64_t> cb_ends;  // how far into each of cb_segs the members' copies reach (staged rings)
     std::vector<ListNotes::Fill> fills;  // the members' dynamic buffers' ranges, filled at the splice (vertex data as recorded)
@@ -35332,18 +35614,19 @@ struct Segment {
         std::uint32_t n;
     };
     std::vector<VsOther> vs_other;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
     std::uint64_t serial = 0;  // spliced into this recording
-    std::uint32_t dyn[kSegMost][2] = {};  // replayed inline: each member's dynamic offsets
-    bool all_clears = false;  // S4: a tessellated member (ListNotes::all_clears): spliced only where no clear is owed
-    bool tess = false;        // S4: a tessellated member (BBHOST_GXVK_LISTS_TESS=2 compares the segment)
+    std::uint32_t dyn[kSegMost][2] = {};  // each member's dynamic offsets, for its replay
     bool heap = false;        // S5: a member's vertex records copied from GX's upload heap (ListNotes::heap)
     // What the members' frame has to say to them and takes from them: one for all, their frame being one (`mixed`: two of
     // them were moved by different offsets, the settings changed between their commits, or are the camera's and the
     // meshes' pass of the velocity map - not spliced as one).
     ListNotes::Place place;
     bool mixed = false;
+    std::vector<std::uint64_t> moving, still;  // each member's (Place::moving, Place::still), and the least of their still_at
+    std::uint64_t still_at = 0;
     std::uint32_t call_frame = 0;  // the members' (ListNotes::call_frame)
+    frame_rules::Rules rules;      // the members' (ListNotes::rules), one for all: `rules_mixed`, two of them had others
+    bool rules_mixed = false;
     void place_add(const ListNotes::Place& p) {
         if (p.offset) {
             mixed = mixed || (place.offset && (place.dx != p.dx || place.dy != p.dy));
@@ -35366,14 +35649,18 @@ struct Segment {
             place.velo_k[0] = p.velo_k[0];
             place.velo_k[1] = p.velo_k[1];
         }
+        if (p.moving) moving.push_back(p.moving);
+        if (p.still) {
+            still_at = still.empty() ? p.still_at : std::min(still_at, p.still_at);
+            still.push_back(p.still);
+        }
         place.reflections = place.reflections || p.reflections;
         place.any = true;
     }
 };
 
-// A pool thread's segments and the command pool their secondaries come from.
+// A pool thread's segments.
 struct SegRing {
-    VkCommandPool pool = VK_NULL_HANDLE;
     Segment segs[kSegRing];
     std::uint32_t next = 0;
 };
@@ -35407,38 +35694,26 @@ struct StampSet {
 };
 
 // The pool's region of the params buffer (Gpu::ubo_list_base, ubo_list_blocks):
-// segments of it taken whole by a pool thread, as the list arena's are - taken
-// again only once every segment written into it is too old to splice and every
-// recording one was spliced into has completed. The splice stamps them and
-// refuses one taken again.
+// segments of it taken whole by a pool thread, as the list arena's are and by
+// the same rule (host/list_segments.h): the splice stamps those a list's
+// segment was written into, then refuses one taken again.
 struct ListParamsArena {
     static constexpr std::uint32_t kSegBlocks = 1024;
     static constexpr std::uint32_t kSegments = kListParamsBlocks / kSegBlocks;
-    std::mutex mu;
-    std::uint64_t last_flip[kSegments] = {};
-    std::atomic<std::uint64_t> max_serial[kSegments] = {};
-    std::atomic<std::uint64_t> lap[kSegments] = {};
-    std::uint32_t next = 0;
-    std::atomic<std::uint64_t> takes{0}, full{0};
+    list_segments::Arena<kSegments> segs;
 };
 ListParamsArena g_list_params;
-using ListParamsCursor = list_segments::Cursor<std::uint32_t>;  // (host/list_segments.h)
-thread_local ListParamsCursor t_list_params;
+thread_local list_segments::Cursor t_list_params;
 // `n` blocks of the region in one piece: their first block's index in the
 // region, the segment and its lap noted in `sg`. False when none is free.
 bool list_params_take(std::uint32_t n, std::uint32_t& first, Segment& sg) {
-    ListParamsArena& a = g_list_params;
     if (!g.ubo_list_blocks || n > ListParamsArena::kSegBlocks) return false;
-    ListParamsCursor& c = t_list_params;
-    // Its own segment, or a new one: none yet, too little room left, or one another took meanwhile (left unused long
-    // enough to look old, as a rest leaves every segment) - never its old place in the other's (host/list_segments.h).
-    if (!list_segments::params_take(a, ListParamsArena::kSegments, ListParamsArena::kSegBlocks, c, n, hle_video_flip_count(), kListMaxAge,
-                                    [] { return g_completed_submits_seen.load(std::memory_order_acquire); })) {
-        a.full.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    first = c.seg * ListParamsArena::kSegBlocks + c.next;
-    c.next += n;
+    list_segments::Cursor& c = t_list_params;
+    // In its own segment, or a new one: none yet, or too little room left.
+    const std::uint64_t off = g_list_params.segs.take(c, ListParamsArena::kSegments, ListParamsArena::kSegBlocks, c.next, n, hle_video_flip_count(),
+                                                      kListMaxAge, g_completed_submits_seen.load(std::memory_order_acquire));
+    if (off == list_segments::kNoRoom) return false;
+    first = c.seg * ListParamsArena::kSegBlocks + static_cast<std::uint32_t>(off);
     bool noted = false;
     for (const auto& [s, l] : sg.pr_segs) noted |= s == c.seg && l == c.lap;
     if (!noted) sg.pr_segs.emplace_back(c.seg, c.lap);
@@ -35458,13 +35733,12 @@ enum SegNot : int {
     kSnClaimed,    // the command processor took it first
     kSnNoRecord,   // no free segment record
     kSnParams,     // no room in the params region
-    kSnRecording,  // its secondary could not be recorded
     kSnGone,       // a cached set it binds left the cache since its commit, or it is too old to be spliced
     kSegNots
 };
 const char* const kSegNotName[kSegNots] = {"a run's first", "not committed", "still committing", "apart",     "other targets",
                                            "not plain",     "too short",     "taken first",      "no record", "no params room",
-                                           "recording",     "a set gone"};
+                                           "a set gone"};
 // Why a segment was not spliced at its first member's token.
 enum SegFall : int {
     kSfStream,       // the stream does not hold its tokens one after another as recorded
@@ -35472,27 +35746,27 @@ enum SegFall : int {
     kSfOld,          // committed too long ago
     kSfRunFirst,     // no run open with its target names
     kSfChanged,      // something done in order since its run's first draw
-    kSfRunGens,      // a target made or resized, a fill or clear noted since
+    kSfRunGens,      // a target made or resized, a clear noted since
     kSfOtherTargets, // its run's targets are not the objects it was committed with
     kSfPass,         // another pass open
-    kSfHazard,       // it samples an image written since the last barrier
     kSfClear,        // it samples an image that owes a clear
     kSfView,         // a view it binds changed or would refresh here
     kSfSet,          // a cached set it binds is no longer the cache's
     kSfHome,         // a home it binds has a copy pending, or one it reads by address changed (gxvk_homes.h splice_holds)
     kSfArena,        // its copies' or params' segment taken again
-    kSfOcclusion,    // a predicate or a query would take its draws here
+    kSfOcclusion,    // a query would take its draws here
     kSfOther,        // windows given, a run commit, a diagnostic, the configuration
     kSfCompare,      // segments-compare: drawn in order by design
     kSfOff,          // BBHOST_GXVK_SEGMENTS_SPLICE=0
     kSfPassed,       // ready only once the walk had passed its first member: given back at a later one, spliced per draw
     kSfFrame,        // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
+    kSfRules,        // a member made by other rules than those at its place (host/frame_rules.h)
     kSegFalls
 };
 const char* const kSegFallName[kSegFalls] = {"stream",  "record lost", "too old",  "a run's first", "a split",   "run generations",
-                                             "other targets", "another pass", "a hazard", "an owed clear", "a view", "a set",
+                                             "other targets", "another pass", "an owed clear", "a view", "a set",
                                              "a home",  "an arena",     "occlusion", "other",        "compare",  "off",
-                                             "met past its first", "another frame's offset"};
+                                             "met past its first", "another frame's offset", "other rules"};
 
 std::atomic<std::uint64_t> g_sg_lists{0}, g_sg_draws{0}, g_sg_not[kSegNots] = {};
 std::atomic<std::uint64_t> g_sg_made{0}, g_sg_members{0}, g_sg_record_ns{0}, g_sg_by_len[8] = {};
@@ -35501,20 +35775,13 @@ std::atomic<std::uint64_t> g_sg_fall[kSegFalls] = {}, g_sg_fall_draws{0};
 std::atomic<std::uint64_t> g_sg_skipped{0}, g_sg_skip_ns{0}, g_sg_skip_timed{0}, g_sg_skip_lost{0};
 
 SegRing& seg_ring() {
-    if (!t_seg_ring) {
-        t_seg_ring = new SegRing;
-        VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        ci.queueFamilyIndex = g.family;
-        if (vkCreateCommandPool(g.device, &ci, nullptr, &t_seg_ring->pool) != VK_SUCCESS) t_seg_ring->pool = VK_NULL_HANDLE;
-    }
+    if (!t_seg_ring) t_seg_ring = new SegRing;
     return *t_seg_ring;
 }
 
 // A segment record of this pool thread's to build into (its state building, its
-// generation new), with a secondary command buffer; null when none is free.
+// generation new); null when none is free.
 Segment* take_segment(SegRing& ring) {
-    if (!ring.pool && !g_seg_inline) return nullptr;
     const std::uint64_t completed = g_completed_submits_seen.load(std::memory_order_acquire);
     const std::uint64_t flip = hle_video_flip_count();
     for (std::uint32_t t = 0; t < kSegRing; ++t) {
@@ -35527,17 +35794,6 @@ Segment* take_segment(SegRing& ring) {
         if (!reuse || !sg.word.compare_exchange_strong(w, sg_word(sg.gen + 1, kSgBuilding), std::memory_order_acq_rel)) continue;
         ++sg.gen;
         ring.next = (at + 1) % kSegRing;
-        if (!sg.cmd && !g_seg_inline) {
-            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            ai.commandPool = ring.pool;
-            ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-            ai.commandBufferCount = 1;
-            if (vkAllocateCommandBuffers(g.device, &ai, &sg.cmd) != VK_SUCCESS) {
-                sg.cmd = VK_NULL_HANDLE;
-                sg.word.store(sg_word(sg.gen, kSgFree), std::memory_order_release);
-                return nullptr;
-            }
-        }
         return &sg;
     }
     return nullptr;
@@ -35564,7 +35820,7 @@ bool tokens_follow(const gxvk_lists::detail::ListRec& r, std::uint32_t k) {
 }
 
 // The members [m0, m1] of list record `r` (their commits' words `words`) made a
-// segment: claimed, recorded into a secondary, their notes merged, made ready.
+// segment: claimed, their cached sets checked, their notes merged, made ready.
 void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* words, std::uint32_t m0, std::uint32_t m1) {
     ListCommit* const all = g_list_commits;
     SegRing& ring = seg_ring();
@@ -35617,24 +35873,10 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         at += lp.n;
     }
     __builtin_ia32_sfence();  // the blocks leave this core's write-combining buffers before the GPU reads them
-    // The secondary, begun for its pass: the attachments' formats as begin_pass makes it.
-    const ListNotes& hn = all[r.id[m0] & (kListCommits - 1)].notes;
-    VkCommandBufferInheritanceRenderingInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
-    inh.colorAttachmentCount = hn.ncolor;
-    inh.pColorAttachmentFormats = hn.color_fmt;
-    inh.depthAttachmentFormat = hn.depth_fmt;
-    inh.stencilAttachmentFormat = hn.stencil_fmt;
-    inh.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkCommandBufferInheritanceInfo ii{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
-    ii.pNext = &inh;
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-    bi.pInheritanceInfo = &ii;
-    if (!g_seg_inline && vkBeginCommandBuffer(sg.cmd, &bi) != VK_SUCCESS) return drop(kSnRecording);
-    // Each member recorded under the readers' lock, the cached sets it binds checked first: a set leaves the cache
-    // only with the lock taken exclusive, and is freed only after that, once the recording then current has run. One
-    // that left since its member's commit - or was made again since, even with the same handle - ends the segment
-    // before that member; so does a member too old to be spliced (what it binds may be gone).
+    // Each member's cached sets checked under the readers' lock: a set leaves the cache only with the lock taken
+    // exclusive, and is freed only after that, once the recording then current has run. One that left since its
+    // member's commit - or was made again since, even with the same handle - ends the segment before that member; so
+    // does a member too old to be spliced (what it binds may be gone).
     const std::uint64_t flip = hle_video_flip_count();
     std::uint32_t recorded = 0;
     for (; recorded < n; ++recorded) {
@@ -35643,22 +35885,13 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         cache_rw::Read rd;
         bool live = c.flip + kListMaxAge >= flip;
         // (And written: a set the command processor made writes in the packet that made it, applied when the recorder
-        // replays it; bound here before that, the write would make the secondary invalid.)
+        // replays it.)
         for (int i = 0; i < 2 && live; ++i) {
             if (c.notes.set[i]) live = set_cache_ready_locked(c.notes.set_key[i], c.notes.set[i], c.notes.set_serial[i]);
         }
         if (!live) break;
-        if (g_seg_inline) {  // (replayed by the recorder at the splice)
-            sg.dyn[recorded][0] = dyn[recorded][0];
-            sg.dyn[recorded][1] = dyn[recorded][1];
-            continue;
-        }
-        recorder_record_segment_draw(sg.cmd, index, dyn[recorded], recorded ? r.id[m0 + recorded - 1] & (kListCommits - 1) : ~0ull,
-                                     recorded ? dyn[recorded - 1] : nullptr);
-    }
-    if (!g_seg_inline) {
-        if (vkEndCommandBuffer(sg.cmd) != VK_SUCCESS) return drop(kSnRecording);
-        write_combine_fence();  // the commands in memory before another thread submits them
+        sg.dyn[recorded][0] = dyn[recorded][0];  // (replayed by the recorder at the splice)
+        sg.dyn[recorded][1] = dyn[recorded][1];
     }
     if (recorded < kSegMin) return drop(kSnGone);
     give_back(recorded, n - recorded, kSnGone);
@@ -35671,19 +35904,22 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.views.clear();
     sg.sets.clear();
     sg.homes.clear();
+    sg.cut_homes.clear();
     sg.cb_segs.clear();
     sg.cb_ends.clear();
     sg.gx_segs.clear();
     sg.pipes.clear();
     sg.vs_other.clear();
-    sg.all_clears = false;
-    sg.tess = false;
     sg.heap = false;
     sg.arena_bytes = 0;
     sg.fills.clear();
     sg.place.clear();
+    sg.moving.clear();
+    sg.still.clear();
     sg.mixed = false;
+    sg.rules_mixed = false;
     const ListCommit& head = all[r.id[m0] & (kListCommits - 1)];
+    sg.rules = head.notes.rules;
     std::memcpy(sg.names, head.names, sizeof(sg.names));
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
     sg.reached = head.reached;
@@ -35695,12 +35931,11 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         const ListNotes& ln = c.notes;
         sg.ids[k] = r.id[m0 + k];
         sg.flip = std::min(sg.flip, c.flip);
-        sg.all_clears = sg.all_clears || ln.all_clears;
-        sg.tess = sg.tess || c.tess;
         sg.heap = sg.heap || ln.heap;
         sg.arena_bytes += ln.arena_bytes;
         for (std::uint32_t i = 0; i < ln.nfills; ++i) sg.fills.push_back(ln.fill[i]);
         if (ln.place.any) sg.place_add(ln.place);
+        sg.rules_mixed = sg.rules_mixed || !(ln.rules == sg.rules);
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -35719,6 +35954,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         for (std::uint32_t i = 0; i < ln.nhomes; ++i) {
             if (!seen.find_or_put((4ull << 60) | ln.home[i], v)) sg.homes.push_back(ln.home[i]);
         }
+        for (std::uint32_t i = 0; i < ln.ncut_homes; ++i) sg.cut_homes.push_back({k, ln.cut_home[i]});
         for (std::uint32_t i = 0; i < ln.nsegs; ++i) {
             bool noted = false;
             for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
@@ -35778,39 +36014,6 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
                              std::memory_order_relaxed);
 }
 
-// Without maintenance7: the open pass ended and begun again to hold the other
-// kind of contents (`flags`: secondary command buffers for a segment, or
-// inline for a draw the command processor splices alone) - its attachments
-// loaded, their writes before ordered against those after.
-void pass_restart_locked(VkRenderingFlags flags) {
-    rec().end_rendering(false);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    const VkPipelineStageFlags st =
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    rec().pipeline_barrier(st, st, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
-    VkRenderingAttachmentInfo colors[8];
-    for (std::uint32_t k = 0; k < g_pass.ncolor; ++k) {
-        colors[k] = g_pass.colors[k];
-        colors[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    }
-    VkRenderingAttachmentInfo depth = g_pass.depth, stencil = g_pass.stencil;
-    depth.loadOp = stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.flags = flags;
-    ri.renderArea = {{0, 0}, g_pass.extent};
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = g_pass.ncolor;
-    ri.pColorAttachments = colors;
-    ri.pDepthAttachment = g_pass.has_depth ? &depth : nullptr;
-    ri.pStencilAttachment = g_pass.has_stencil ? &stencil : nullptr;
-    rec().begin_rendering(ri);
-    g_pass.flags = ri.flags;
-    g_pass_restarts[(flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
-}
-
 // A segment that will not be spliced: dropped (its record free to be taken
 // again), its members given back to the per-draw splice - unless compared, in
 // which case they stay the segment's and are compared as they are drawn.
@@ -35847,8 +36050,6 @@ bool segment_release_member(std::uint64_t id) {
 }  // namespace
 
 namespace gpu {
-bool segments_secondary() { return gxvk_lists::segments() && !g_seg_inline; }
-
 void lists_segment(std::uint32_t rec) {
     using namespace gxvk_lists::detail;
     ListRec& r = g_recs[rec % kRecs];
@@ -35972,10 +36173,10 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             return false;
         }
     }
-    // Compared (segments-compare; BBHOST_GXVK_LISTS_TESS=2: a segment with a tessellated member; BBHOST_GXVK_LISTS_VERTEX=2: one
-    // with a member's copies from GX's upload heap): its members stay
+    // Compared (segments-compare; BBHOST_GXVK_LISTS_VERTEX=2: one with a member's copies from GX's upload heap): its
+    // members stay
     // its own, each drawn in order and compared with its commit.
-    const bool compared = gxvk_lists::segments_compare() || (g_lists_tess == 2 && sg.tess) || (g_lists_vertex == 2 && sg.heap);
+    const bool compared = gxvk_lists::segments_compare() || (g_lists_vertex == 2 && sg.heap);
     const auto fall = [&](SegFall why) {
         g_sg_fall[why].fetch_add(1, std::memory_order_relaxed);
         g_sg_fall_draws.fetch_add(sg.count, std::memory_order_relaxed);
@@ -35991,17 +36192,12 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (!m.valid) return fall(kSfRunFirst);
     if (std::memcmp(run_names_of(m), sg.names, sizeof(sg.names)) != 0) return fall(kSfRunFirst);
     if (m.serial != list_resolve::run_serial()) return fall(kSfChanged);
-    if (g_rt_gen != m.rt_gen || g_pending_htile_gen != m.htile_gen || g_pending_gen != m.pending_gen || (m.depth && m.depth->htile_clear_pending))
-        return fall(kSfRunGens);
+    if (g_rt_gen != m.rt_gen) return fall(kSfRunGens);
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
-    // What its members sample: no hazard, no owed clear; their views as in order; their sets, homes, arenas.
-    if (g_lazy_barriers && g_hazards.owed) {
-        for (const std::uint64_t b : sg.sampled) {
-            if (g_hazards.written.count(b)) return fall(kSfHazard);
-        }
-    }
-    if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size(), sg.all_clears)) return fall(kSfClear);
+    if (sg.rules_mixed || !(sg.rules == frame_rules_now())) return fall(kSfRules);
+    // What its members sample: no owed clear; their views as in order; their sets, homes, arenas.
+    if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size())) return fall(kSfClear);
     if (!g_managed_views.empty()) {
         for (const Segment::View& v : sg.views) {
             if (v.target && g_managed_views.count(v.view)) return fall(kSfView);
@@ -36023,10 +36219,10 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         if (!homes_splice_ok(h)) return fall(kSfHome);
     }
     for (const auto& [s2, lap] : sg.cb_segs) {
-        if (g_list_arena.lap[s2].load(std::memory_order_acquire) != lap) return fall(kSfArena);
+        if (!g_list_arena.segs.lap_is(s2, lap)) return fall(kSfArena);
     }
     for (const auto& [s2, lap] : sg.pr_segs) {
-        if (g_list_params.lap[s2].load(std::memory_order_acquire) != lap) return fall(kSfArena);
+        if (!g_list_params.segs.lap_is(s2, lap)) return fall(kSfArena);
     }
     for (const auto& [s2, lap] : sg.gx_segs) {
         if (!g_list_gx.lap_is(s2, lap)) return fall(kSfArena);
@@ -36035,6 +36231,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     // (Vertex data as recorded: a GPU write over a member's dynamic buffer range still to land.)
     if (!sg.fills.empty() && !list_fills_ok_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()))) return fall(kSfOther);
     if (sg.place.any && (sg.mixed || !frame_place_ok_locked(sg.place))) return fall(kSfFrame);
+    if (!sg.still.empty() && upscale_moving_meshes().joined(sg.still.data(), sg.still.size(), sg.still_at)) return fall(kSfFrame);
     if (!occlusion_draw_plain()) return fall(kSfOcclusion);
     if (compared) {  // drawn in order, each member compared with its commit (host_gpu_splice_compare)
         std::memcpy(t_seg_would, sg.ids, sizeof(std::uint64_t) * sg.count);
@@ -36043,38 +36240,36 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         return fall(kSfCompare);
     }
     begin_recording_locked();
-    for (const auto& [s2, lap] : sg.gx_segs) {  // (stamped, then asked again: as host_gpu_splice)
+    // (Its members' copies, params blocks and tables: stamped, then asked again, as host_gpu_splice does.)
+    for (const auto& [s2, lap] : sg.cb_segs) {
+        if (!g_list_arena.segs.splice(s2, lap, g.flushes)) return fall(kSfArena);
+    }
+    for (const auto& [s2, lap] : sg.pr_segs) {
+        if (!g_list_params.segs.splice(s2, lap, g.flushes)) return fall(kSfArena);
+    }
+    for (const auto& [s2, lap] : sg.gx_segs) {
         if (!g_list_gx.splice(s2, lap, g.flushes)) return fall(kSfArena);
     }
     // Vertex data as recorded: the members' dynamic buffers' bytes as the stream has them here (no copy-back comes
     // between a segment's members: it would be the command processor's to make in order).
     if (!sg.fills.empty()) list_fills_make_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()));
-    if (g_seg_inline) {
-        // Replayed by the recorder into the command buffer itself, chained (a pass begun for secondaries ends first).
-        if ((g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR))
-            pass_restart_locked(0);
-        static thread_local std::uint64_t index[kSegMost];
-        for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
-        recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
-    } else {
-        // Its pass holds secondary command buffers - begun so with maintenance7; without, ended and begun again so.
-        if (!(g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))
-            pass_restart_locked(segments_mixed() ? kPassMixed : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
-        recorder_splice_segment(sg.cmd);
+    // Replayed by the recorder into the command buffer itself, chained.
+    static thread_local std::uint64_t index[kSegMost];
+    for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
+    // (As host_gpu_splice: a member whose mesh was cut by bytes that are others by now is drawn whole.)
+    static thread_local bool whole[kSegMost];
+    std::fill_n(whole, sg.count, false);
+    for (std::size_t j = 0; j < sg.cut_homes.size(); ++j) {
+        const Segment::CutHome& c = sg.cut_homes[j];
+        if (!j || sg.cut_homes[j - 1].member != c.member) bump(g_cut_spliced);
+        if (whole[c.member] || cut_holds(c.home)) continue;
+        whole[c.member] = true;
+        bump(g_cut_whole);
     }
-    for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
-        const auto& [s2, lap] = sg.cb_segs[j];
-        std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[s2];
-        std::uint64_t cur = ms.load(std::memory_order_relaxed);
-        while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
-        // Staged rings: what of the segment's lap the members read and has not gone across goes with this recording.
-        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, s2, lap, sg.cb_ends[j]);
-    }
-    for (const auto& [s2, lap] : sg.pr_segs) {
-        std::atomic<std::uint64_t>& ms = g_list_params.max_serial[s2];
-        std::uint64_t cur = ms.load(std::memory_order_relaxed);
-        while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
-    }
+    recorder_splice_list_run(index, sg.ids, sg.dyn, whole, sg.count);
+    // Staged rings: what of each segment's lap the members read and has not gone across goes with this recording.
+    for (std::size_t j = 0; j < sg.cb_segs.size(); ++j)
+        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, sg.cb_segs[j].first, sg.cb_segs[j].second, sg.cb_ends[j]);
     staged_note_arena_read(sg.arena_bytes);
     // ...and its members' params blocks in the pool's region.
     if (sg.pr_n)
@@ -36082,10 +36277,8 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
                     static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
     if (sg.place.any) frame_place_note_locked(sg.place);
+    for (const std::uint64_t va : sg.moving) upscale_moving_meshes().note(va);
     call_frame_note(sg.call_frame, sg.count);
-    if (g_lazy_barriers) {
-        for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
-    }
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;
         p.p->gx_draws += p.gx;
@@ -36098,7 +36291,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         written_run = m.acquires;
         run_targets_written_locked();
     }
-    run_forget_recorded_locked();  // a secondary leaves what the primary had bound undefined
+    run_forget_recorded_locked();  // the members' packets leave bound what the last of them bound
     sg.serial = g.flushes;
     sg.word.store(sg_word(sg.gen, kSgSpliced), std::memory_order_release);
     bump(g_sg_spliced);
@@ -36112,12 +36305,6 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     }
     return true;
 }
-
-// The walk, around a GX-native draw drawn or spliced alone: whether a segment
-// ready to splice follows it (BBHOST_GXVK_SEGMENTS_FLAGS=needed: its pass may
-// begin able to hold secondaries).
-void host_gpu_segment_follows(bool follows) { t_segment_follows = follows; }
-bool host_gpu_segment_flags_needed() { return gxvk_lists::segments() && !g_seg_flags_all; }
 
 // The walk gave back a spliced segment's member token without its take (`ns`:
 // its time, 0 untimed; `lost`: its slot was not as stored).
@@ -36141,12 +36328,11 @@ std::string host_gpu_segment_report(bool spliced_part) {
     if (spliced_part) return host_gpu_segment_report_spliced();
     const std::uint64_t made = g_sg_made.load(), members = g_sg_members.load(), draws = g_sg_draws.load();
     std::snprintf(buf, sizeof(buf), "segments: %llu lists (%llu draws) cut into %llu segments of %llu members (%.1f each, %.1f%% of the lists' draws), "
-                                    "%.2f us building a member, replayed %s; by members:",
+                                    "%.2f us building a member, replayed inline; by members:",
                   ld(g_sg_lists), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(made),
                   static_cast<unsigned long long>(members), made ? static_cast<double>(members) / static_cast<double>(made) : 0.0,
                   draws ? 100.0 * static_cast<double>(members) / static_cast<double>(draws) : 0.0,
-                  members ? static_cast<double>(g_sg_record_ns.load()) / 1000.0 / static_cast<double>(members) : 0.0,
-                  g_seg_inline ? "inline (BBHOST_GXVK_SEGMENTS_REPLAY=secondary: from secondaries)" : "from secondary command buffers");
+                  members ? static_cast<double>(g_sg_record_ns.load()) / 1000.0 / static_cast<double>(members) : 0.0);
     out += buf;
     static const char* const kLen[8] = {"1", "2-3", "4-7", "8-15", "16-31", "32-63", "64-127", "128+"};
     for (int b = 1; b < 8; ++b) {
@@ -36193,10 +36379,10 @@ std::string host_gpu_segment_report_spliced() {
                   ld(g_sg_skipped), ld(g_sg_skip_lost), static_cast<unsigned long long>(falls), ld(g_sg_fall_draws));
     out += buf;
     out += why;
-    std::snprintf(buf, sizeof(buf), " params region segments taken %llu, none free %llu; passes begun again for a segment %llu, for a draw %llu; "
+    std::snprintf(buf, sizeof(buf), " params region segments taken %llu, none free %llu; "
                                     "draws in no list record %llu; splices' views refused: gone %llu, epoch %llu, other %llu, elided %llu, pending %llu, "
                                     "remade %llu; resolved again: the same %llu, another %llu;",
-                  ld(g_list_params.takes), ld(g_list_params.full), ld(g_pass_restarts[0]), ld(g_pass_restarts[1]), ld(gxvk_lists::detail::g_rec_none),
+                  ld(g_list_params.segs.takes), ld(g_list_params.segs.full), ld(gxvk_lists::detail::g_rec_none),
                   ld(g_splice_view_why[kSpliceViewGone]), ld(g_splice_view_why[kSpliceViewEpoch]), ld(g_splice_view_why[kSpliceViewOther]),
                   ld(g_splice_view_why[kSpliceViewElided]), ld(g_splice_view_why[kSpliceViewPending]), ld(g_splice_view_why[kSpliceViewRemade]),
                   ld(g_splice_view_again[0]), ld(g_splice_view_again[1]));
@@ -36258,32 +36444,6 @@ bool dump_rt_locked(RtImage& r, const char* path);
 // that is stuck is very likely holding g.mu: read the draw ring WITHOUT the
 // lock. The values can be torn; a torn line is still better than no report.
 namespace gpu {
-std::string tess_lds_describe(std::uint64_t addr, std::uint64_t precision) {
-    std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-    if (!g_tess_ring_address && !g_tess_regions_made) return {};
-    TessLdsUse uses[kTessLdsUses];
-    const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(g_tess_lds_next, kTessLdsUses));
-    for (std::size_t k = 0; k < n; ++k) uses[k] = g_tess_lds_uses[(g_tess_lds_next - 1 - k) % kTessLdsUses];  // newest first
-    if (!g_tess_ring_address) {
-        // A ring that grows: against the region holding the address, else the
-        // nearest one below it (the first made when none is).
-        std::uint64_t region = 0;
-        for (std::uint64_t a : g_tess_region_address) {
-            if (a && a <= addr && a > region) region = a;
-        }
-        if (!region) {
-            for (std::uint64_t a : g_tess_region_address) {
-                if (a) {
-                    region = a;
-                    break;
-                }
-            }
-        }
-        return tess_lds_where(region, kTessRegionBytes, kTessRegionBytes, uses, n, addr, precision);
-    }
-    return tess_lds_where(g_tess_ring_address, kTessRingBytes, kTessRegionBytes, uses, n, addr, precision);
-}
-
 void describe_draw_record(std::uint64_t index) {
     if (index >= g_draw_rec_next || (g_draw_rec_next - index) > kDrawRecs) {
         host_log("    draw %llu is no longer in the ring", static_cast<unsigned long long>(index));
@@ -36411,22 +36571,529 @@ const char* host_gpu_capture_ext() {
     return png ? ".png" : ".ppm";
 }
 
-// BBHOST_RT_REFILL_TEST=1 (video.cpp, once): the blood layers' lost clear on
-// the real device, at an address no guest resource uses. A 128x128 sRGB
-// target takes a fill of a 256x256 RGBA8 target's bytes, then a 256x256 UNORM
-// target is asked for there: every texel must be the fill. Then the same with
-// a fill too small for the new target, which must not be carried.
-void host_gpu_refill_selftest() {
+namespace {
+// Clears kept with a resource that has no image yet (host/kept_clears.h), on
+// the real device: random clears of a view nothing has drawn into - whole, of
+// some layers, of one plane, of a rectangle, of the four quarters one after
+// another (one clear of them all: host/clear_parts.h), a few or more than are
+// kept - each painted on a picture here as well; then the first use, by a draw,
+// a texture or a copy. The image it makes must hold the picture wherever a clear
+// reached. And it must differ from the same clears painted wrong (Wrong),
+// which says that the comparison would see such a fault.
+void kept_clears_selftest_locked() {
+    constexpr std::uint64_t kBase = 0x7e10000000ull;  // outside the guest's windows
+    constexpr std::uint32_t kSide = 64, kTexels = kSide * kSide, kMostLayers = 6, kRounds = 240;
+    constexpr std::uint64_t kBytes = kTexels * 4;
+    enum Wrong { kRight, kOtherOrder, kWiderRects, kBothPlanes, kEveryLayer, kWithoutLast, kWrongs };
+    std::uint64_t seed = 20261224;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    const auto view_token = [&](bool depth, bool stencil, std::uint32_t first, std::uint32_t last, std::uint32_t gen) {
+        GpuClearView c;
+        c.depth = depth;
+        c.extent = (kSide << 16) | kSide;
+        c.gen = gen;
+        if (depth) {
+            c.z_info = 3;
+            c.stencil_info = stencil ? 1 : 0;
+            c.z_read_base = static_cast<std::uint32_t>(kBase >> 8);
+            c.depth_size = (kSide / 8 - 1) | ((kSide / 8 - 1) << 11);
+            c.depth_view = first | (last << 13);
+        } else {
+            c.color[0] = static_cast<std::uint32_t>(kBase >> 8);
+            c.color[1] = kSide / 8 - 1;
+            c.color[2] = kTexels / 64 - 1;
+            c.color[3] = first | (last << 13);
+            c.color[4] = 10u << 2;  // 8_8_8_8 UNORM
+        }
+        return c;
+    };
+    struct Picture {
+        std::vector<std::uint32_t> texel = std::vector<std::uint32_t>(kTexels * kMostLayers);  // RGBA8, or the depth's bits
+        std::vector<std::uint8_t> stencil = std::vector<std::uint8_t>(kTexels * kMostLayers), reached = stencil;  // 1 the texel, 2 its stencil
+    };
+    const auto paint = [&](Picture& p, const std::vector<GpuClearView>& clears, int wrong) {
+        std::fill(p.texel.begin(), p.texel.end(), 0u);
+        std::fill(p.stencil.begin(), p.stencil.end(), std::uint8_t{0});
+        std::fill(p.reached.begin(), p.reached.end(), std::uint8_t{0});
+        const std::size_t n = clears.size() - (wrong == kWithoutLast);
+        for (std::size_t i = 0; i < n; ++i) {
+            const GpuClearView& c = clears[wrong == kOtherOrder ? n - 1 - i : i];
+            const std::uint32_t view = c.depth ? c.depth_view : c.color[3];
+            std::uint32_t first = view & 0x7ff, end = ((view >> 13) & 0x7ff) + 1, x0 = 0, y0 = 0, x1 = kSide, y1 = kSide;
+            if (c.rect[2]) {
+                first = 0, end = 1, x0 = c.rect[0], y0 = c.rect[1], x1 = x0 + c.rect[2], y1 = y0 + c.rect[3];
+                if (wrong == kWiderRects) x1 = std::min(x1 + 1, kSide);
+            }
+            if (wrong == kEveryLayer) first = 0, end = kMostLayers;
+            std::uint32_t texel = 0, stencil = c.htile && !c.tile_stencil_off ? c.om_stencil : c.stencil;
+            bool sets = !c.depth || c.htile || (c.flags & 1), sets_stencil = c.depth && ((c.htile && !c.tile_stencil_off) || (c.flags & 2));
+            if (c.depth) {
+                std::memcpy(&texel, c.htile ? &c.om_depth : &c.depth_value, 4);
+                if (wrong == kBothPlanes) sets = sets_stencil = true;
+            } else {
+                for (int k = 0; k < 4; ++k) texel |= static_cast<std::uint32_t>(std::lround(c.rgba[k] * 255.0f)) << (8 * k);
+            }
+            for (std::uint32_t layer = first; layer < end; ++layer) {
+                for (std::uint32_t y = y0; y < y1; ++y) {
+                    for (std::uint32_t x = x0; x < x1; ++x) {
+                        const std::size_t at = static_cast<std::size_t>(layer) * kTexels + y * kSide + x;
+                        if (sets) p.texel[at] = texel, p.reached[at] |= 1;
+                        if (sets_stencil) p.stencil[at] = static_cast<std::uint8_t>(stencil), p.reached[at] |= 2;
+                    }
+                }
+            }
+        }
+    };
+    // Every layer of an image: its texels, then its stencil's bytes. Clears still owed to it are made first.
+    const auto read_back = [&](RtImage& r, Picture& p) {
+        const std::uint32_t layers = std::min(r.layers, kMostLayers);
+        const bool has_stencil = r.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+        DevBuffer staging;
+        if (!create_dev_buffer(staging, kTexels * 5 * kMostLayers, true)) return false;
+        if (r.view_clear) view_clear_apply_locked(r, kVcwReadback);
+        begin_recording_locked();
+        render_end_pass_locked();
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {static_cast<VkImageAspectFlags>(r.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, layers};
+        region.imageExtent = {kSide, kSide, 1};
+        vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        region.bufferOffset = kTexels * 4 * kMostLayers;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (has_stencil) vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        flush_locked();
+        const auto* bytes = static_cast<const std::uint8_t*>(staging.map);
+        std::memcpy(p.texel.data(), bytes, kTexels * 4 * layers);
+        if (has_stencil) std::memcpy(p.stencil.data(), bytes + region.bufferOffset, kTexels * layers);
+        vkDestroyBuffer(g.device, staging.buffer, nullptr);
+        vkFreeMemory(g.device, staging.memory, nullptr);
+        return true;
+    };
+    // The texels and stencil bytes of `image` that are not `want`'s, of those `reached`; `held` those that are.
+    const auto differing = [&](const Picture& image, const Picture& want, const std::vector<std::uint8_t>& reached, bool depth, bool stencil,
+                               std::uint32_t layers, std::uint64_t* held) {
+        std::uint64_t n = 0;
+        for (std::size_t at = 0; at < static_cast<std::size_t>(layers) * kTexels; ++at) {
+            if (reached[at] & 1) {
+                bool same = image.texel[at] == want.texel[at];
+                for (int k = 0; !depth && !same && k < 4; ++k) {  // (a clear's rounding may differ by one)
+                    if (std::abs(static_cast<int>((image.texel[at] >> (8 * k)) & 0xff) - static_cast<int>((want.texel[at] >> (8 * k)) & 0xff)) > 1) break;
+                    same = k == 3;
+                }
+                ++(same ? *held : n);
+            }
+            if (stencil && (reached[at] & 2)) ++(image.stencil[at] == want.stencil[at] ? *held : n);
+        }
+        return n;
+    };
+    const auto drop = [&] {
+        if (auto it = g_rts.find(kBase); it != g_rts.end()) {
+            cache_rw::Write rts_cw(cache_rw::kTargets);
+            destroy_rt_image(it->second);
+            rt_unlink_locked(it);
+        }
+        ++g_rt_gen;
+        bump_view_epoch();
+    };
+    const auto as_a_draw = [&](bool depth, bool stencil, std::uint32_t layers, std::uint32_t gen) {
+        const VkFormat f = depth ? db_format(3, stencil ? 1 : 0) : VK_FORMAT_R8G8B8A8_UNORM;
+        return target_image(depth ? 8 : 0, kBase, f, kSide, kSide, 0, 0, depth, layers, kBytes, (kSide << 16) | kSide, gen);
+    };
+    Picture want, wrong, image;
+    std::uint64_t held = 0, bad = 0, clears_run = 0, lost = 0, told[kWrongs] = {}, uses[3] = {}, at_once = 0, owed = 0, unused = 0;
+    const std::uint64_t joined_before = g_vc_parts_joined;
+    int logs = 0;
+    drop();
+    for (std::uint32_t round = 0; round < kRounds; ++round) {
+        const bool depth = lot(3) != 0, stencil = depth && lot(4) != 0, many = depth && lot(10) == 0;
+        const std::uint32_t layers = lot(2) ? 1 : 1 + lot(kMostLayers);
+        const int use = static_cast<int>(lot(3));                         // a draw, a texture, a copy
+        const std::uint32_t gen = use == 1 ? 0 : 0x7fff0000u + round;     // (the T# below names no resource)
+        std::vector<GpuClearView> clears(many ? 70 + lot(40) : 1 + lot(10));
+        for (GpuClearView& c : clears) {
+            const std::uint32_t last = lot(layers), first = lot(last + 1);
+            c = view_token(depth, stencil, first, last, gen);
+            for (float& v : c.rgba) v = static_cast<float>(lot(256)) / 255.0f;
+            c.flags = 1 + lot(3);
+            c.depth_value = static_cast<float>(lot(1025)) / 1024.0f;
+            c.om_depth = static_cast<float>(lot(1025)) / 1024.0f;
+            c.stencil = lot(256);
+            c.om_stencil = lot(256);
+            if (depth && (many || lot(3) == 0)) {
+                for (int k = 0; k < 2; ++k) c.rect[k] = static_cast<std::uint16_t>(lot(kSide));
+                for (int k = 2; k < 4; ++k) c.rect[k] = static_cast<std::uint16_t>(1 + lot(many ? std::min(4u, kSide - c.rect[k - 2]) : kSide - c.rect[k - 2]));
+            } else if (depth && lot(4) == 0) {
+                c.htile = true;
+                c.tile_stencil_off = lot(2) != 0;
+            }
+            clear_view_locked(c, true, nullptr);
+        }
+        if (depth && !many && lot(4) == 0) {
+            GpuClearView c = view_token(depth, stencil, 0, 0, gen);
+            c.flags = 1 + 2 * lot(2);
+            c.depth_value = static_cast<float>(lot(1025)) / 1024.0f;
+            c.stencil = lot(256);
+            const std::uint32_t from = lot(4), step = 1 + 2 * lot(2);  // (any of them first, either way round)
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                const std::uint32_t q = (from + k * step) & 3;
+                c.rect[0] = static_cast<std::uint16_t>((q & 1) * kSide / 2);
+                c.rect[1] = static_cast<std::uint16_t>((q >> 1) * kSide / 2);
+                c.rect[2] = c.rect[3] = kSide / 2;
+                clears.push_back(c);
+                clear_view_locked(c, true, nullptr);
+            }
+        }
+        clears_run += clears.size();
+        at_once += find_render_target(kBase) != nullptr;
+        const bool kept = g_kept.any(kBase) || find_render_target(kBase);
+        if (use == 0) {
+            const RtImage* r = as_a_draw(depth, stencil, layers, gen);
+            owed += r && r->view_clear;
+        } else if (use == 1) {
+            const std::uint32_t t[8] = {static_cast<std::uint32_t>(kBase >> 8), static_cast<std::uint32_t>(kBase >> 40) | (depth ? 4u << 20 | 7u << 26 : 10u << 20),
+                                        (kSide - 1) | ((kSide - 1) << 14), 0xfacu | (9u << 28), (kSide - 1) << 13, 0, 0, 0};
+            bool dims_ok = false, arrayed = false;
+            std::uint32_t dim = 0;
+            // (only where there is an image to be had: what is no target is read from memory, and there is none here)
+            if (kept) lost += texture_view(t, false, dims_ok, dim, arrayed) == VK_NULL_HANDLE;
+        } else {
+            RtImage* const there = find_render_target(kBase);  // (more clears than are kept made it)
+            kept_clears_before_copy_locked(kBase + (1u << 24), kBase, kBytes, 0, gen);
+            if (there && there->view_clear) view_clear_apply_locked(*there, kVcwCopy);  // as a copy does for the image it finds
+        }
+        ++uses[use];
+        RtImage* r = find_render_target(kBase);
+        paint(want, clears, kRight);
+        // The layers any of them reaches: what the image has to hold. (Their views may name more: a clear by rectangle is of layer
+        // 0 alone, one of a plane the format does not have of nothing, and one a later clear covers is not kept.)
+        std::uint32_t reached = 0;
+        for (std::size_t at = 0; at < want.reached.size(); ++at)
+            if (want.reached[at] & (stencil || !depth ? 3 : 1)) reached = static_cast<std::uint32_t>(at / kTexels) + 1;
+        if (!r && !reached) {
+            ++unused;  // of a plane the format does not have, all of them
+            continue;
+        }
+        if (!r || g_kept.count(kBase, gen) || r->layers < reached || (use && (!r->initialised || r->view_clear)) || !read_back(*r, image)) {
+            ++lost;
+            if (logs++ < 6) {
+                host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %s", round, clears.size(),
+                         depth ? "depth" : "colour", layers, use, !r ? "no image" : "an image with clears left or layers short");
+            }
+            drop();
+            g_kept.drop(kBase, 1, gen);
+            continue;
+        }
+        const std::uint64_t n = differing(image, want, want.reached, depth, stencil, r->layers, &held);
+        bad += n;
+        if (n && logs++ < 6) {
+            host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %llu texels wrong", round, clears.size(),
+                     depth ? "depth" : "colour", layers, use, static_cast<unsigned long long>(n));
+        }
+        std::uint64_t other = 0;
+        for (int w = kRight + 1; w < kWrongs; ++w) {
+            paint(wrong, clears, w);
+            told[w] += differing(image, wrong, want.reached, depth, stencil, r->layers, &other) != 0;
+        }
+        drop();
+    }
+    const bool sees = std::all_of(told + 1, told + kWrongs, [](std::uint64_t n) { return n >= 10; });
+    const std::uint64_t joined = g_vc_parts_joined - joined_before;
+    host_log("kept clears test: four quarters of a depth target %llu times one clear of it%s", static_cast<unsigned long long>(joined),
+             joined >= 10 || !clear_parts_on() ? "" : " - FAIL");
+    host_log("kept clears test: %u rounds, %llu clears, first used by a draw %llu times (the clear still owed at %llu), a texture %llu, a copy %llu, "
+             "%llu with an image before (more clears than are kept), %llu with nothing to clear: %llu texels as painted, %llu not, %llu images "
+             "missing; painted wrong it is told apart in %llu rounds (the other order), %llu (wider rectangles), %llu (both planes), %llu (every "
+             "layer), %llu (without the last) - %s",
+             kRounds, static_cast<unsigned long long>(clears_run), static_cast<unsigned long long>(uses[0]), static_cast<unsigned long long>(owed),
+             static_cast<unsigned long long>(uses[1]), static_cast<unsigned long long>(uses[2]), static_cast<unsigned long long>(at_once),
+             static_cast<unsigned long long>(unused), static_cast<unsigned long long>(held), static_cast<unsigned long long>(bad),
+             static_cast<unsigned long long>(lost), static_cast<unsigned long long>(told[kOtherOrder]), static_cast<unsigned long long>(told[kWiderRects]),
+             static_cast<unsigned long long>(told[kBothPlanes]), static_cast<unsigned long long>(told[kEveryLayer]),
+             static_cast<unsigned long long>(told[kWithoutLast]), !bad && !lost && sees && at_once && owed && held > 1000000 ? "PASS" : "FAIL");
+
+    // One clear to red, then what is not a first use of its resource. `red`, `blue`: the texels of the image a draw then finds.
+    constexpr std::uint32_t kGen = 0x7ffe0001u, kOther = 0x7ffe0002u;
+    std::uint64_t red = 0, blue = 0;
+    const auto red_kept = [&](std::uint32_t gen) {
+        red = blue = 0;
+        GpuClearView c = view_token(false, false, 0, 0, gen);
+        c.rgba[0] = c.rgba[3] = 1.0f;
+        clear_view_locked(c, true, nullptr);
+        return g_kept.count(kBase, gen) == 1 && !find_render_target(kBase);
+    };
+    const auto drawn = [&](std::uint32_t gen) {
+        red = blue = 0;
+        RtImage* r = as_a_draw(false, false, 1, gen);
+        if (!r || !read_back(*r, image)) return false;
+        for (std::size_t at = 0; at < kTexels; ++at) {
+            red += image.texel[at] == 0xff0000ffu;
+            blue += image.texel[at] == 0xffff0000u;
+        }
+        return true;
+    };
+    const auto told_as = [&](const char* what, bool pass) {
+        host_log("kept clears test: %s: %llu of %u texels red, %llu blue - %s", what, static_cast<unsigned long long>(red), kTexels,
+                 static_cast<unsigned long long>(blue), pass ? "PASS" : "FAIL");
+        for (const std::uint32_t gen : {0u, kGen, kOther}) g_kept.drop(kBase, 1, gen);  // (none left where it passed)
+        drop();
+    };
+    GpuClearView none = view_token(true, false, 0, 0, kGen);
+    none.flags = 2;
+    clear_view_locked(none, true, nullptr);
+    bool ok = !g_kept.any(kBase) && !find_render_target(kBase);
+    told_as("the stencil of a view without one: nothing to keep", ok);
+    ok = red_kept(kGen) && drawn(kOther) && !red && g_kept.count(kBase, kGen) == 1;
+    render_retire_generation_locked(kBase, kBytes, kGen, 0, false);
+    told_as("another resource's first draw does not take it, and it goes with its own", ok && !g_kept.any(kBase) && find_render_target(kBase));
+    ok = red_kept(kGen);
+    kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes, kGen, 0);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
+    told_as("a copy over the whole of it leaves none", ok && !red);
+    ok = red_kept(kGen);
+    kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes / 2, kGen, 0);
+    const RtImage* const under = find_render_target(kBase);
+    ok = ok && !g_kept.any(kBase) && under && under->initialised && !under->view_clear && drawn(kGen);
+    told_as("a copy over half of it: its image is made first", ok && red == kTexels);
+    // A shader's store, or an upload: into the texture's own image, which is given the clears (textures.cpp). Of a colour
+    // view with their colour and their slices, in their order, and no target is made for them.
+    ok = red_kept(kGen);
+    GpuClearView later = view_token(false, false, 1, 2, kGen);
+    later.rgba[2] = later.rgba[3] = 1.0f;
+    clear_view_locked(later, true, nullptr);
+    const std::vector<KeptColour> own = kept_clears_for_own_image_locked(kBase, kBytes, kGen);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && own.size() == 2 && own[0].place == kBase && own[1].place == kBase &&
+         own[0].format == VK_FORMAT_R8G8B8A8_UNORM && !own[0].first && own[0].count == 1 && own[1].first == 1 && own[1].count == 2 &&
+         own[0].rgba[0] == 1.0f && own[0].rgba[2] == 0.0f && own[1].rgba[0] == 0.0f && own[1].rgba[2] == 1.0f;
+    told_as("a shader's store: for the texture's own image", ok);
+    none = view_token(true, false, 0, 0, kGen);
+    none.flags = 1;
+    clear_view_locked(none, true, nullptr);
+    ok = g_kept.count(kBase, kGen) == 1 && kept_clears_for_own_image_locked(kBase, kBytes, kGen).empty() && !g_kept.any(kBase) && !find_render_target(kBase);
+    told_as("a depth view's has no such image: it goes", ok);
+}
+
+// The clears a texture's own image is given (textures.cpp, own_image_clears_locked), on the real device: textures of
+// several levels and slices, and volumes, each cleared through random views of it before it has an image, against a
+// picture the clears are painted on. What has no place in the image - a level it leaves out, some of a volume's slices -
+// changes nothing.
+void own_image_clears_selftest_locked() {
+    constexpr std::uint64_t kBase = 0x7e30000000ull;  // outside the guest's windows
+    constexpr std::uint32_t kRounds = 160;
+    enum Wrong { kRight, kOtherOrder, kEverySlice, kOtherLevel, kWithoutLast, kWrongs };
+    std::uint64_t seed = 20261227;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    struct Clear {
+        std::uint32_t level, first, count, texel;
+    };
+    std::uint64_t clears = 0, placeless = 0, right = 0, wrong = 0, left = 0, no_image = 0, told[kWrongs] = {};
+    for (std::uint32_t round = 0; round < kRounds; ++round) {
+        OwnImageShape s;
+        s.volume = lot(4) == 0;
+        s.slices = 1 + lot(4);
+        s.levels = s.volume ? 1 : 1 + lot(3);
+        s.drop = s.levels > 1 && lot(3) == 0 ? 1 : 0;
+        std::uint64_t place[4] = {kBase};
+        for (std::uint32_t l = 0; l < s.levels; ++l) place[l + 1] = place[l] + std::uint64_t{4} * (s.side >> l) * (s.side >> l) * s.slices;
+        std::vector<Clear> painted;
+        for (std::uint32_t n = 1 + lot(8); n; --n) {
+            Clear k;
+            k.level = lot(s.levels);
+            k.first = lot(s.slices);
+            k.count = 1 + lot(s.slices - k.first);
+            k.texel = lot(1u << 16) << 16 | lot(1u << 16);
+            const std::uint32_t side = s.side >> k.level;
+            GpuClearView c;
+            c.extent = (side << 16) | side;
+            c.gen = 0x7ff00000u + round;
+            c.color[0] = static_cast<std::uint32_t>(place[k.level] >> 8);
+            c.color[1] = side / 8 - 1;
+            c.color[2] = side * side / 64 - 1;
+            c.color[3] = k.first | ((k.first + k.count - 1) << 13);
+            c.color[4] = (10u << 2) | (lot(2) ? 6u << 8 : 0u);  // 8_8_8_8, UNORM or SRGB
+            for (int i = 0; i < 4; ++i) c.rgba[i] = static_cast<float>((k.texel >> (8 * i)) & 0xff) / 255.0f;
+            clear_view_locked(c, true, nullptr);
+            ++clears;
+            if (k.level < s.drop || (s.volume && k.count < s.slices)) {
+                ++placeless;
+            } else {
+                painted.push_back(k);
+            }
+        }
+        const std::vector<std::uint32_t> image = textures_own_clears_selftest_locked(kBase, 0x7ff00000u + round, s);
+        for (std::uint32_t l = 0; l < s.levels; ++l) left += g_kept.any(place[l]);
+        no_image += image.empty();
+        for (int how = kRight; how < kWrongs && !image.empty(); ++how) {
+            std::vector<std::uint32_t> want(image.size());
+            const std::size_t n = painted.size() - (how == kWithoutLast && !painted.empty());
+            for (std::size_t i = 0; i < n; ++i) {
+                Clear k = painted[how == kOtherOrder ? n - 1 - i : i];
+                if (how == kEverySlice) k.first = 0, k.count = s.slices;
+                if (how == kOtherLevel) k.level = s.drop + (k.level - s.drop + 1) % (s.levels - s.drop);
+                std::size_t at = 0;
+                for (std::uint32_t l = s.drop; l < k.level; ++l) at += static_cast<std::size_t>(s.side >> l) * (s.side >> l) * s.slices;
+                const std::size_t slice = static_cast<std::size_t>(s.side >> k.level) * (s.side >> k.level);
+                std::fill_n(want.begin() + static_cast<std::ptrdiff_t>(at + k.first * slice), k.count * slice, k.texel);
+            }
+            std::uint64_t differ = 0;
+            for (std::size_t at = 0; at < image.size(); ++at) {
+                bool same = true;
+                for (int i = 0; i < 4; ++i)  // (a clear's rounding may differ by one)
+                    same = same && std::abs(static_cast<int>((image[at] >> (8 * i)) & 0xff) - static_cast<int>((want[at] >> (8 * i)) & 0xff)) <= 1;
+                differ += !same;
+            }
+            if (how == kRight) {
+                wrong += differ;
+                right += image.size() - differ;
+            }
+            told[how] += differ != 0;
+        }
+    }
+    host_log("clears test: a texture's own image: %u textures, %llu clears, %llu of them with no place there: %llu texels as painted, %llu not, "
+             "%llu images not made, %llu places with clears left; painted wrong it is told apart in %llu rounds (the other order), %llu (every "
+             "slice), %llu (another level), %llu (without the last) - %s",
+             kRounds, static_cast<unsigned long long>(clears), static_cast<unsigned long long>(placeless), static_cast<unsigned long long>(right),
+             static_cast<unsigned long long>(wrong), static_cast<unsigned long long>(no_image), static_cast<unsigned long long>(left),
+             static_cast<unsigned long long>(told[kOtherOrder]), static_cast<unsigned long long>(told[kEverySlice]),
+             static_cast<unsigned long long>(told[kOtherLevel]), static_cast<unsigned long long>(told[kWithoutLast]),
+             !wrong && !no_image && !left && placeless >= 10 && std::all_of(told + 1, told + kWrongs, [](std::uint64_t n) { return n >= 10; })
+                 ? "PASS" : "FAIL");
+}
+
+float half_to_float(std::uint16_t h);  // below
+
+// Colour clears by a pass of their own (clear_colours_locked), on the real device: twelve targets of two sizes and five
+// formats, each cleared to a colour of its own, some again, and now and then one of them used. What others of its size
+// are owed goes along, up to eight in all; what one of another size is owed stays; and each holds its own last colour in
+// the end. (BBHOST_CLEAR_PASS_LEAST=0: these are small.)
+void clear_pass_selftest_locked() {
+    constexpr std::uint64_t kBase = 0x7e20000000ull, kStep = 1u << 20;  // outside the guest's windows
+    constexpr std::uint32_t kTargets = 12, kSteps = 600;
+    struct Target {
+        RtImage* r = nullptr;
+        float rgba[4] = {};
+        bool owed = false;
+    } targets[kTargets];
+    std::uint64_t seed = 20261226;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    static constexpr VkFormat kFormats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB,
+                                            VK_FORMAT_R16G16B16A16_SFLOAT};
+    for (std::uint32_t i = 0; i < kTargets; ++i) {
+        targets[i].r = rt_image(kBase + i * kStep, kFormats[lot(5)], i < 10 ? 64 : 96, 64, false);
+        if (!targets[i].r) {
+            host_log("clear pass test: no target - FAIL");
+            return;
+        }
+        clear_image_locked(*targets[i].r, targets[i].rgba);
+    }
+    const std::uint64_t along_before = g_cp_along;
+    std::uint64_t cleared = 0, used = 0, wrong_owed = 0;
+    const auto use = [&](std::uint32_t at) {
+        // As the renderer goes about it: the one used, then the others in the order in which their clears came.
+        const bool by_pass = clear_by_pass(*targets[at].r);
+        std::uint32_t made = 0;
+        for (const Target& o : targets) made += o.owed && o.r->width == targets[at].r->width;
+        view_clear_apply_locked(*targets[at].r, kVcwOther);
+        ++used;
+        std::uint32_t left = 0;
+        for (Target& o : targets) {
+            const bool same = o.r->width == targets[at].r->width;
+            if (o.owed && same) left += o.r->view_clear;
+            wrong_owed += !same && o.owed != o.r->view_clear;
+            o.owed = o.r->view_clear;
+        }
+        wrong_owed += targets[at].owed || left != (by_pass ? made - std::min(made, 8u) : made - 1);
+    };
+    for (std::uint32_t step = 0; step < kSteps; ++step) {
+        Target& t = targets[lot(kTargets)];
+        if (lot(8) == 0) {
+            if (t.owed) use(static_cast<std::uint32_t>(&t - targets));
+            continue;
+        }
+        GpuClearView c;
+        for (int k = 0; k < 4; ++k) c.rgba[k] = t.rgba[k] = static_cast<float>(lot(256)) / 255.0f;
+        clear_view_run_locked(c, t.r, 0, 1);
+        t.owed = true;
+        ++cleared;
+    }
+    view_clears_flush_locked(kVcwOther);
+    std::uint64_t right = 0, wrong = 0;
+    DevBuffer staging;
+    if (!create_dev_buffer(staging, 96 * 64 * 8, true)) return;
+    for (const Target& t : targets) {
+        RtImage& r = *t.r;
+        wrong_owed += r.view_clear;
+        begin_recording_locked();
+        render_end_pass_locked();
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {r.width, r.height, 1};
+        vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        flush_locked();
+        for (std::uint32_t at = 0; at < r.width * r.height; ++at) {
+            bool same = true;
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                float v = 0;  // (a clear's numbers lie in a texel in their order and as they are, whatever its format: clear_colour.h)
+                if (r.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                    v = half_to_float(static_cast<const std::uint16_t*>(staging.map)[4 * at + k]);
+                } else {
+                    v = static_cast<float>(static_cast<const std::uint8_t*>(staging.map)[4 * at + k]) / 255.0f;
+                }
+                same = same && std::fabs(v - t.rgba[k]) <= 1.01f / 255.0f;  // (a clear's rounding may differ by one)
+            }
+            ++(same ? right : wrong);
+        }
+    }
+    vkDestroyBuffer(g.device, staging.buffer, nullptr);
+    vkFreeMemory(g.device, staging.memory, nullptr);
+    for (const Target& t : targets) {
+        if (auto it = g_rts.find(t.r->base); it != g_rts.end()) {
+            cache_rw::Write rts_cw(cache_rw::kTargets);
+            destroy_rt_image(it->second);
+            rt_unlink_locked(it);
+        }
+    }
+    ++g_rt_gen;
+    bump_view_epoch();
+    host_log("clear pass test (%s): %u targets, %llu clears, %llu of the targets used, %llu clears made along with another's; %llu texels right, "
+             "%llu wrong, %llu clears owed or made that should not be - %s",
+             g.clear_pass ? "BBHOST_CLEAR_PASS=1" : "off", kTargets, static_cast<unsigned long long>(cleared), static_cast<unsigned long long>(used),
+             static_cast<unsigned long long>(g_cp_along - along_before), static_cast<unsigned long long>(right), static_cast<unsigned long long>(wrong),
+             static_cast<unsigned long long>(wrong_owed), right && !wrong && !wrong_owed && cleared && used > 10 ? "PASS" : "FAIL");
+}
+}  // namespace
+
+// BBHOST_CLEARS_TEST=1 (video.cpp, once): the clears of targets and textures on
+// the real device, at addresses no guest resource uses.
+void host_gpu_clears_selftest() {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok) return;
     constexpr std::uint64_t kBase = 0x7e00000000ull;  // outside the guest's windows
-    const float rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
-    const std::uint8_t want[4] = {64, 128, 191, 255};  // UNORM of rgba
-    // The texels of a target that match `want`, or -1.
+    // A clear token of a view of a square RGBA8 target.
+    const auto clear_token = [](std::uint64_t base, std::uint32_t side, bool srgb, const float colour[4]) {
+        GpuClearView c;
+        c.extent = (side << 16) | side;
+        c.color[0] = static_cast<std::uint32_t>(base >> 8);
+        c.color[1] = side / 8 - 1;
+        c.color[2] = side * side / 64 - 1;
+        c.color[4] = (10u << 2) | (srgb ? 6u << 8 : 0u);  // 8_8_8_8, UNORM or SRGB
+        std::copy(colour, colour + 4, std::begin(c.rgba));
+        return c;
+    };
+    // The texels of a target that match `want`, or -1. A clear still owed to it is made first.
     auto matching = [&](RtImage& r, const std::uint8_t* want) -> long {
         DevBuffer staging;
         const std::uint64_t n = static_cast<std::uint64_t>(r.width) * r.height;
         if (!create_dev_buffer(staging, n * 4, true)) return -1;
+        if (r.view_clear) view_clear_apply_locked(r, kVcwReadback);
         begin_recording_locked();
         render_end_pass_locked();
         VkBufferImageCopy region{};
@@ -36445,90 +37112,64 @@ void host_gpu_refill_selftest() {
         vkFreeMemory(g.device, staging.memory, nullptr);
         return same;
     };
-    auto drop = [&] {
-        if (auto it = g_rts.find(kBase); it != g_rts.end()) {
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-            destroy_rt_image(it->second);
-            rt_bury_locked(it);
-            ++g_rt_gen;
-            bump_view_epoch();
-        }
+    const auto drop = [](std::uint64_t base) {
+        const auto it = g_rts.find(base);
+        if (it == g_rts.end()) return;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        destroy_rt_image(it->second);
+        rt_unlink_locked(it);
+        ++g_rt_gen;
+        bump_view_epoch();
     };
-    struct Case {
-        const char* name;
-        std::size_t fill_bytes;
-        bool carried;
-    };
-    const Case cases[] = {{"a fill covering the new target", 256 * 256 * 4, true},
-                          {"a fill smaller than the new target", 128 * 128 * 4, false}};
-    for (const Case& c : cases) {
-        drop();
-        if (!rt_image(kBase, VK_FORMAT_R8G8B8A8_SRGB, 128, 128, false)) {
-            host_log("refill test: no target");
-            return;
+
+    // A clear through a view of an sRGB format writes its numbers as they are,
+    // and a view in the format's linear twin finds them in the same bytes.
+    {
+        const float rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        const std::uint8_t want[4] = {64, 128, 191, 255};
+        clear_view_locked(clear_token(kBase, 128, true, rgba), true, nullptr);
+        for (const VkFormat f : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM}) {
+            RtImage* r = rt_image(kBase, f, 128, 128, false);
+            const long same = r ? matching(*r, want) : -1;
+            host_log("clears test: a clear through an sRGB view, its target drawn in %s: %ld of 16384 texels hold its numbers - %s",
+                     f == VK_FORMAT_R8G8B8A8_SRGB ? "that format" : "its linear twin", same, same == 128 * 128 ? "PASS" : "FAIL");
         }
-        render_handle_fill_locked(kBase, c.fill_bytes, rgba, 0, 0);
-        const std::uint64_t before = g_rt_refilled.load();
-        RtImage* fresh = rt_image(kBase, VK_FORMAT_R8G8B8A8_UNORM, 256, 256, false);
-        if (!fresh) {
-            host_log("refill test: no re-created target");
-            drop();
-            return;
-        }
-        const bool carried = g_rt_refilled.load() != before;
-        // Only a carried fill initialised the image; an uncarried one may sit
-        // on the memory the last case filled, so its texels prove nothing.
-        const long same = carried ? matching(*fresh, want) : -1;
-        const bool pass = carried == c.carried && (!carried || same == 256 * 256);
-        host_log("refill test: %s: %s%s - %s", c.name, carried ? "carried" : "not carried",
-                 carried ? (", " + std::to_string(same) + " of 65536 texels hold it").c_str() : "", pass ? "PASS" : "FAIL");
+        drop(kBase);
     }
-    drop();
 
     // The rat's case (F12 flip 16124): a drawn 256x256 sRGB target, a clear
     // of a 256x256 target's bytes starting 0x28000 into it, then that target.
     // The new one must start with the clear, and the old one keep its pixels.
     {
         constexpr std::uint64_t kInside = kBase + 0x28000;
-        // Colours of 0 and 1 only: the targets are sRGB, and these are the
-        // same bytes whichever way they are encoded.
         const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
         const std::uint8_t want_red[4] = {255, 0, 0, 255};
         const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
         const std::uint8_t want_magenta[4] = {255, 0, 255, 255};
         RtImage* old = rt_image(kBase, VK_FORMAT_R8G8B8A8_SRGB, 256, 256, false);
         if (!old) {
-            host_log("refill test: no target");
+            host_log("clears test: no target - FAIL");
             return;
         }
         clear_image_locked(*old, red, 0, ~0u);  // what was drawn there
-        old->initialised = true;
-        old->fill_last = false;
-        render_handle_fill_locked(kInside, 256 * 256 * 4, magenta, 0, 0);
+        clear_view_locked(clear_token(kInside, 256, true, magenta), true, nullptr);
         RtImage* fresh = rt_image(kInside, VK_FORMAT_R8G8B8A8_SRGB, 256, 256, false);
-        old = pick_rt(kBase);
+        old = find_render_target(kBase);
         if (!fresh || !old) {
-            host_log("refill test: lost a target");
+            host_log("clears test: lost a target - FAIL");
         } else {
             const long fresh_same = matching(*fresh, want_magenta), old_red = matching(*old, want_red);
             const bool pass = fresh_same == 256 * 256 && old_red == 256 * 256;
-            host_log("refill test: a clear starting inside a drawn target: the new target holds it in %ld of 65536 texels, "
+            host_log("clears test: a clear starting inside a drawn target: the new target holds it in %ld of 65536 texels, "
                      "the old one kept its pixels in %ld - %s",
                      fresh_same, old_red, pass ? "PASS" : "FAIL");
         }
-        for (const std::uint64_t b : {kBase, kInside}) {
-            if (auto it = g_rts.find(b); it != g_rts.end()) {
-                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-                destroy_rt_image(it->second);
-                rt_bury_locked(it);
-            }
-            if (g_pending_clears.erase(b)) ++g_pending_gen;
-        }
-        ++g_rt_gen;
-        bump_view_epoch();
+        drop(kBase);
+        drop(kInside);
     }
+    kept_clears_selftest_locked();
+    own_image_clears_selftest_locked();
+    clear_pass_selftest_locked();
 }
 
 // BBHOST_DUMP_ALL=1 also writes every colour target as build/rt-<base>.ppm.
@@ -36669,7 +37310,7 @@ void host_gpu_watch_display(std::uint64_t display_va) {
         f.format = rt->format;
         f.width = rt->width;
         f.height = rt->height;
-        f.snapshot = g_rts.find(display_va) == g_rts.end();
+        f.snapshot = rt->snapshot;
         f.depth = rt->depth;
         f.mutable_format = rt->mutable_format;
         f.layers = rt->layers;
@@ -36743,10 +37384,6 @@ void host_gpu_watch_display(std::uint64_t display_va) {
         const bool quiet_one = had_bright && !had_quiet && mean > 0.05 && mean < bright * 0.4;
         if (quiet_one) had_quiet = true;
         if (mean > bright) had_bright = true;
-        // Keep the patches of the flips around a bright one.
-        static std::uint64_t patches_until = 0;
-        if (mean > bright) patches_until = hle_video_flip_count() + 2;
-        g_dump_patches.store(hle_video_flip_count() <= patches_until, std::memory_order_relaxed);
         ++g_frames_watched;
         if (mean > bright) ++g_frames_bright;
         const bool jumped = change > 0 && moved > change;
@@ -37087,8 +37724,11 @@ bool host_gpu_dump_display(std::uint64_t display_va, const char* path, bool all_
                      static_cast<unsigned long long>(i), r.name, r.count, r.inst, r.prim, r.vp[0], r.vp[1], r.vp[2], r.vp[3], r.sc[0],
                      r.sc[1], r.sc[2], r.sc[3], static_cast<unsigned long long>(r.rt0), static_cast<unsigned long long>(r.depth),
                      static_cast<unsigned long long>(r.tex[0]), static_cast<unsigned long long>(r.tex[1]), static_cast<unsigned long long>(r.tex[2]),
-                     static_cast<unsigned long long>(r.tex[3]), r.blend0, r.depth_ctl, r.mask0, r.indexed ? " idx" : "");
+                     static_cast<unsigned long long>(r.tex[3]), r.blend0, r.depth_ctl, r.mask0, r.indexed ? " idx" : r.tiles ? " tiles" : r.regions ? " regions" : "");
         }
+        if (const std::string tiles = post_tiles_last_locked(); !tiles.empty()) host_log("  %s", tiles.c_str());
+        if (const std::string regions = glow_regions_last_locked(); !regions.empty()) host_log("  %s", regions.c_str());
+        if (const std::string motion = motion_tiles_last_locked(); !motion.empty()) host_log("  %s", motion.c_str());
     }
     // F12 (all_targets): the draw list and every texture it sampled, into a
     // file beside the images - so a dump is readable without the run's log.
@@ -37130,7 +37770,7 @@ bool host_gpu_dump_display(std::uint64_t display_va, const char* path, bool all_
                              static_cast<unsigned long long>(i), r.name, r.count, r.inst, r.prim, r.vp[0], r.vp[1], r.vp[2],
                              r.vp[3], static_cast<unsigned long long>(r.rt0), static_cast<unsigned long long>(r.depth), r.blend0,
                              r.depth_ctl, r.mask0, r.indexed ? " idx" : "");
-                std::fprintf(f, "smask=%08x colfmt=%08x %s", r.shader_mask, r.col_format, r.cut ? "cut " : "");
+                std::fprintf(f, "smask=%08x colfmt=%08x %s", r.shader_mask, r.col_format, r.cut ? "cut " : r.tiles ? "tiles " : r.regions ? "regions " : "");
                 for (int k = 0; k < 7; ++k) {
                     if (r.rt[k]) std::fprintf(f, "rt%d=0x%llx ", k + 1, static_cast<unsigned long long>(r.rt[k]));
                 }
@@ -37911,9 +38551,14 @@ void stage_manifest_load(const std::string& path) {
     if (data.size() < 12 || r.u32() != manifest_file::kMagic || r.u32() != manifest_file::kVersion) return;
     const std::uint32_t n = r.u32();
     std::vector<std::shared_ptr<const ManifestStage>> stages;
+    std::size_t skipped = 0;
     for (std::uint32_t k = 0; k < n && k < kManifestMax; ++k) {
         auto m = std::make_shared<ManifestStage>();
-        if (!manifest_file::read(r, *m)) break;
+        if (!manifest_file::read(r, *m)) {
+            if (!r.ok) break;  // the file ends early or is not one this build reads
+            ++skipped;         // a record read whole that no build replays now (a grid domain's): the next one
+            continue;
+        }
         stages.push_back(std::move(m));
     }
     Precompiler& w = precompiler();
@@ -37933,7 +38578,8 @@ void stage_manifest_load(const std::string& path) {
     }
     g_manifest.loaded.store(stages.size());
     w.cv.notify_all();
-    host_log("render: stage manifest: %zu stages from earlier runs queued for their compile", stages.size());
+    host_log("render: stage manifest: %zu stages from earlier runs queued for their compile%s", stages.size(),
+             skipped ? (" (" + std::to_string(skipped) + " records of a form no build replays left out)").c_str() : "");
 }
 
 // The whole manifest, when stages were recorded since the last write.
@@ -37974,10 +38620,12 @@ void stage_manifest_save(const std::string& path) {
 // what GX creates. Without pipeline libraries too: there the whole pipelines
 // it builds are what a draw would compile.
 // One recipe file: this player's manifest or a shipped list. False when it is
-// not one this build reads.
+// not one this build reads. A recipe without the three state descriptions
+// (recorded from a draw whose state came from its register words, before
+// v0.2.41) is left out, counted in `stateless`.
 bool read_recipe_file(const std::string& path, std::uint32_t& run, recipe_file::Origin& origin,
                       std::vector<std::shared_ptr<PipelineRecipe>>& recipes, std::vector<std::shared_ptr<ComputeRecipe>>& computes,
-                      std::uint32_t& unread) {
+                      std::uint32_t& unread, std::uint32_t& stateless) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     const std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -38001,11 +38649,13 @@ bool read_recipe_file(const std::string& path, std::uint32_t& run, recipe_file::
             continue;
         }
         auto rc = std::make_shared<PipelineRecipe>();
-        if (recipe_file::read(r, *rc)) {
+        if (!recipe_file::read(r, *rc)) {
+            ++unread;
+        } else if (!rc->s.gx_blend || !rc->s.gx_depth || !rc->s.gx_raster) {
+            ++stateless;
+        } else {
             rc->loaded = true;
             recipes.push_back(std::move(rc));
-        } else {
-            ++unread;
         }
     }
     return true;
@@ -38031,17 +38681,17 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     ours.driver = props.driverVersion;
     std::memcpy(ours.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
     ours.libraries = use_pipeline_library();
-    std::uint32_t run = 0, unread = 0;
+    std::uint32_t run = 0, unread = 0, stateless = 0;
     recipe_file::Origin theirs = ours;
     std::vector<std::shared_ptr<PipelineRecipe>> recipes;
     std::vector<std::shared_ptr<ComputeRecipe>> computes;
-    const bool have_own = read_recipe_file(path, run, theirs, recipes, computes, unread);
+    const bool have_own = read_recipe_file(path, run, theirs, recipes, computes, unread, stateless);
     // The last start's in the order its draws first took them, which this
     // start's draws likely follow, then the older ones, the most recent first.
     std::stable_sort(recipes.begin(), recipes.end(), [](const auto& a, const auto& b) {
         return a->last_run != b->last_run ? a->last_run > b->last_run : a->order < b->order;
     });
-    std::size_t own = 0, listed = 0, list_unread = 0;
+    std::size_t own = 0, listed = 0, list_unread = 0, list_stateless = 0;
     std::vector<std::shared_ptr<PipelineRecipe>> queue;
     std::vector<std::shared_ptr<ComputeRecipe>> compute_queue;
     {
@@ -38054,15 +38704,15 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
         for (const auto& c : computes) {
             if (g_pmanifest.compute.emplace(c->key, c).second) compute_queue.push_back(c);
         }
-        if (unread) g_pmanifest.dirty = true;
+        if (unread || stateless) g_pmanifest.dirty = true;
         own = queue.size();
     }
     if (!list_path.empty()) {
-        std::uint32_t list_run = 0, bad = 0;
+        std::uint32_t list_run = 0, bad = 0, no_state = 0;
         recipe_file::Origin list_origin;
         std::vector<std::shared_ptr<PipelineRecipe>> list;
         std::vector<std::shared_ptr<ComputeRecipe>> list_computes;
-        if (read_recipe_file(list_path, list_run, list_origin, list, list_computes, bad)) {
+        if (read_recipe_file(list_path, list_run, list_origin, list, list_computes, bad, no_state)) {
             std::lock_guard<std::mutex> lk(g_pmanifest.mu);
             std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
             for (auto& rc : list) {
@@ -38080,6 +38730,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
             }
             listed = queue.size() - own;
             list_unread = bad;
+            list_stateless = no_state;
         }
     }
     g_pmanifest.loaded.store(queue.size());
@@ -38119,13 +38770,15 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     const bool same_device = theirs.vendor == ours.vendor && theirs.device == ours.device && theirs.driver == ours.driver &&
                              !std::memcmp(theirs.uuid, ours.uuid, VK_UUID_SIZE);
     std::string list_note;
-    if (listed || list_unread) {
+    if (listed || list_unread || list_stateless) {
         list_note = "; " + std::to_string(listed) + " more from the list " + list_path +
-                    (list_unread ? " (" + std::to_string(list_unread) + " of its entries not in this game's bundles or unreadable)" : "");
+                    (list_unread ? " (" + std::to_string(list_unread) + " of its entries not in this game's bundles or unreadable)" : "") +
+                    (list_stateless ? " (" + std::to_string(list_stateless) + " recorded with their state from register words dropped)" : "");
     }
     if (!compute_queue.empty()) list_note += "; " + std::to_string(compute_queue.size()) + " compute pipelines ahead of them (their records)";
-    host_log("render: pipeline manifest: %zu pipelines from earlier runs (run %u)%s queued for their build%s%s%s%s", own, g_pmanifest.run,
+    host_log("render: pipeline manifest: %zu pipelines from earlier runs (run %u)%s queued for their build%s%s%s%s%s", own, g_pmanifest.run,
              list_note.c_str(), unread ? (", " + std::to_string(unread) + " unreadable dropped").c_str() : "",
+             stateless ? (", " + std::to_string(stateless) + " recorded with their state from register words dropped").c_str() : "",
              !have_own || same_translator ? "" : "; recorded with another translator: every stage is translated again",
              !have_own || same_device ? "" : "; recorded on another device or driver: the driver compiles them all again",
              !have_own || theirs.libraries == ours.libraries ? "" : ours.libraries ? "; recorded without pipeline libraries" : "; recorded with pipeline libraries");

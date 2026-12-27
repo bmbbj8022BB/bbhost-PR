@@ -8,10 +8,9 @@
 // GX-native draws: how many draws a run holds, what ends each run, how many
 // draws a GX command list (a GX context's stretch of draws) holds, and how
 // many flips lie between a draw's GX call and the command processor reaching
-// it. GX's pipeline drains (barrier tokens) are counted but end no run: they
-// order the command processor's own writes after the work before them, and
-// no draw's resolution reads them. Off by default (0): nothing is counted and
-// nothing changes.
+// it. GX's pipeline drains (barrier tokens) are counted but end no run: the
+// command processor does nothing at one. Off by default (0): nothing is
+// counted and nothing changes.
 #pragma once
 
 #include <atomic>
@@ -98,9 +97,9 @@ bool commit_by_default();
 void commit_give_way();
 // The run commit's duty (host/gxvk_rest.h, the draw pool's rule, driven once a
 // frame by gxvk_lists::frame_paced): where it is on by the platform's default
-// and has not given way - Windows with the constant buffers' homes off, on an
-// integrated GPU, with tight memory, or with BBHOST_GXVK_HOMES_SMALL=0 a card
-// under 5,000 MiB free - it forks a
+// and has not given way - Windows with the constant buffers' homes off, with
+// BBHOST_GXVK_HOMES_SMALL=0 a card under 5,000 MiB free or with tight memory, or
+// with BBHOST_GXVK_HOMES_APU=0 an integrated GPU - it forks a
 // run's parts only where that shortens the frame. Resting, no run is forked:
 // the command processor draws every draw in order and the workers sleep (a run
 // forked before the rest began is taken as it was). It rests while a frame cap
@@ -131,8 +130,7 @@ constexpr bool duty_wanted(bool by_default, bool forking, int rest_mode) { retur
 bool duty_always();
 // Whether draws are committed off the order at all: a run's parts (the
 // commit on or compare) or stage 4b.1b's pool committing draws ahead of the
-// command processor (BBHOST_GXVK_LISTS=splice or splice-compare,
-// host/gxvk_lists.h). The part machinery (render.cpp RunDraw, run_part_stop,
+// command processor (the segments, host/gxvk_lists.h). The part machinery (render.cpp RunDraw, run_part_stop,
 // the draw contexts, the counters' sinks) reads it; the run commit's own
 // fork and join read commit_draws().
 extern std::atomic<bool> g_parts;
@@ -162,7 +160,6 @@ enum Count : int {
     kBatchMissSplit,        // not shared: something done in order since that draw
     kBatchMissLock,         // not shared: the GPU mutex taken by another since
     kBatchMissRemade,       // not shared: a target made or resized since (g_rt_gen)
-    kBatchMissFill,         // not shared: an HTILE fill noted or taken since
     kBatchMissInputs,       // not shared: other targets, scissors or depth state
     kBatchMissKind,         // not shared: a draw that does not share (tessellation, a geometry shader, YEBIS, a packet draw)
     kBatchCompared,         // compare mode: shared answers checked against the lookup
@@ -197,14 +194,10 @@ enum Split : int {
     kSplitWait,            // WAIT_REG_MEM
     kSplitLabel,           // EVENT_WRITE_EOP / EOS, RELEASE_MEM
     kSplitCopy,            // a GX copy, fill, upload, image copy, clear or CopyStructureCount token
-    kSplitDispatch,        // a dispatch token or packet
-    kSplitQuery,           // an occlusion query's token, a pixel-pipe dump
+    kSplitDispatch,        // a dispatch token
+    kSplitQuery,           // an occlusion query's token
     kSplitOtherDraw,       // a YEBIS or Scaleform draw token
-    kSplitCpWrite,         // WRITE_DATA, DMA_DATA
-    kSplitPredication,     // SET_PREDICATION
-    kSplitConstantEngine,  // the constant engine's RAM and counters
-    kSplitCall,            // INDIRECT_BUFFER(_CONST)
-    kSplitPacketDraw,      // a draw packet the hooks did not take
+    kSplitCall,            // INDIRECT_BUFFER, or a list's spans
     kSplitSubmission,      // the end of a submission's walk
     kSplits
 };

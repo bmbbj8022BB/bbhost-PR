@@ -8,11 +8,14 @@
 #include "decomp/insn.h"
 #include "decomp/name_lines.h"
 #include "engine/addr.h"
+#include "engine/entry_jump.h"
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -32,8 +35,17 @@ struct Placed {
     const DecompFunction* fn;
     bool compared;
 };
-std::vector<Placed> g_placed;
+std::vector<Placed> g_placed;                // decomp_install's: room for them all, then one after the other
+std::atomic<std::size_t> g_placed_count{0};  // how many are in
 bool g_comparing = false;
+
+// Those placed so far, for any thread, also while more are being placed: the
+// list itself is looked at only once one is in, behind the room's making.
+std::span<const Placed> placed() {
+    const std::size_t n = g_placed_count.load(std::memory_order_acquire);
+    if (!n) return {};
+    return {g_placed.data(), n};
+}
 
 // Trampolines are carved from executable pages within a rel32 of the whole
 // image: the displaced instructions run there re-aimed (decomp/insn.h), then
@@ -156,7 +168,7 @@ bool place(ElfImage* image, const DecompFunction& fn, bool compare) {
     // The trampoline: the displaced instructions, re-aimed, at most 64 bytes
     // (a short branch grows to its rel32 form; an instruction a routine
     // stands for, its routine); the jump back; the far leg.
-    const std::size_t kMoved = legacy_cpu_on() ? 192 : 64, kNeed = kMoved + 5 + 14;
+    const std::size_t kMoved = legacy_cpu_on() ? 192 : 64, kNeed = kMoved + 5 + 7 + entry_jump::kBytes;
     std::uint8_t* t = carve(image->mem, kNeed);
     if (!t) {
         host_log("decomp: %s refused, no executable page within reach of the image", fn.name);
@@ -166,7 +178,8 @@ bool place(ElfImage* image, const DecompFunction& fn, bool compare) {
     const std::size_t moved = legacy_cpu_on() ? legacy_relocate(fn.entry, fn.entry_len, at, t, reinterpret_cast<std::uint64_t>(t), kMoved)
                                               : x86_relocate(fn.entry, fn.entry_len, at, t, reinterpret_cast<std::uint64_t>(t), kMoved);
     std::uint8_t* back = t + moved;
-    std::uint8_t* leg = back + 5;
+    std::uint8_t* leg = back + 5;  // its address in one cache line: a plugin's hook moves it (engine/graphics_patch.cpp leads_by)
+    while (!entry_jump::in_one_line(reinterpret_cast<std::uint64_t>(leg))) *leg++ = 0xcc;
     if (!moved || !rel32_reaches(back, at + fn.entry_len) || !rel32_reaches(p, reinterpret_cast<std::uint64_t>(leg))) {
         host_log("decomp: %s refused, the first %zu bytes at 0x%llx cannot run from a trampoline (decomp/insn.h)", fn.name,
                  fn.entry_len, static_cast<ull>(fn.bn));
@@ -177,12 +190,8 @@ bool place(ElfImage* image, const DecompFunction& fn, bool compare) {
                  : fn.kind == DecompKind::Leaf        ? fn.ours
                  : fn.kind == DecompKind::HostedFrame ? thunk_wrap_capture_frame(fn.ours)
                                                       : thunk_wrap(fn.ours);
-    const std::uint64_t d = reinterpret_cast<std::uint64_t>(dest);
-    leg[0] = 0xff;
-    leg[1] = 0x25;  // jmp [rip+0]
-    std::memset(leg + 2, 0, 4);
-    std::memcpy(leg + 6, &d, 8);
-    carve_commit(moved + 5 + 14);
+    entry_jump::jump(leg, reinterpret_cast<std::uint64_t>(dest));
+    carve_commit(static_cast<std::size_t>(leg + entry_jump::kBytes - t));
     const std::uint64_t lo = at & ~0xfffull, hi = (at + fn.entry_len + 0xfff) & ~0xfffull;
     if (!guest_protect_rwx(&image->mem, lo, hi - lo)) return false;
     // The trampoline is published before the jump that can lead to it.
@@ -213,7 +222,7 @@ void decomp_add(const DecompFunction& fn) { g_added.push_back(fn); }
 bool decomp_comparing() { return g_comparing; }
 
 int decomp_placed(const char* name) {
-    for (const Placed& p : g_placed)
+    for (const Placed& p : placed())
         if (std::strcmp(p.fn->name, name) == 0) return p.compared ? 2 : 1;
     return 0;
 }
@@ -238,6 +247,7 @@ void decomp_install(ElfImage* image) {
     const char* cmp = std::getenv("BBHOST_DECOMP_COMPARE");
     g_comparing = cmp && cmp[0] == '1';
     std::vector<std::string> ours, kept, kept_required;
+    g_placed.reserve(g_placed.size() + g_added.size());
     for (const DecompFunction& fn : g_added) {
         if (!fn.required && (all_off || listed(off, fn.name))) {
             kept.emplace_back(fn.name);
@@ -250,6 +260,7 @@ void decomp_install(ElfImage* image) {
             continue;
         }
         g_placed.push_back({&fn, compare});
+        g_placed_count.store(g_placed.size(), std::memory_order_release);
         ours.push_back(compare ? std::string(fn.name) + " (compared)" : std::string(fn.name));
     }
     // The count first, then the names in parts: the game's (switched off or not placed), then ours.
@@ -269,18 +280,12 @@ std::vector<std::string> decomp_required_names() {
 
 std::vector<std::string> decomp_placed_names() {
     std::vector<std::string> out;
-    for (const Placed& p : g_placed) out.emplace_back(p.fn->name);
+    for (const Placed& p : placed()) out.emplace_back(p.fn->name);
     return out;
 }
 
-bool decomp_placed_at(std::uint64_t bn) {
-    for (const Placed& p : g_placed)
-        if (p.fn->bn == bn) return true;
-    return false;
-}
-
 void decomp_report() {
-    for (const Placed& p : g_placed) {
+    for (const Placed& p : placed()) {
         if (p.fn->report) p.fn->report();
         if (!p.compared) continue;
         host_log("decomp: %s (%s, 0x%llx): %llu calls compared with the game's, %llu differ", p.fn->name, p.fn->area,

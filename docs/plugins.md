@@ -13,9 +13,14 @@ be under a GPL-compatible license, with its source.
 
 ## Where plugins live
 
-bbhost loads every plugin in `<exe dir>/plugins` and `<data>/plugins`. A file
-in a later directory replaces one with the same name in an earlier one.
-`BBHOST_PLUGINS=0` loads none.
+bbhost loads every plugin in `<exe dir>/plugins`, in the player's own folder
+(`%APPDATA%/bbhost/plugins`, `~/.config/bbhost/plugins`), where the setup
+window's Get the official plugins puts its copies, and in `<data>/plugins`. A
+file in a later directory replaces one with the same name in an earlier one -
+but an official copy, signed with the release key, only while it is not the
+older of the two: an update of bbhost brings its own plugins, and a copy
+fetched for an earlier version does not take their place (the log says so:
+`plugin: ... is loaded in its place`). `BBHOST_PLUGINS=0` loads none.
 
 Plugins are enabled and disabled by name under `[plugins]` in `bbhost.toml`:
 
@@ -77,14 +82,19 @@ BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
 | `int bb_plugin_init(const BbHostApi*)` | before the eboot is loaded | `log`, `config`, `register_hle` |
 | `int bb_plugin_image(const BbHostApi*)` | after the eboot is loaded and bbhost's patches are in | everything else |
 
-Either entry point may be missing. Returning nonzero unloads the plugin with a
-log line. Everything a plugin logs is prefixed with `plugin:`.
+Either entry point may be missing. A plugin that returns nonzero is out, with a
+log line, and the game goes on as without it: its callbacks, its hooks, the
+bytes it has written or patched and the functions it has replaced until then
+go with it. Only what a call sets without the plugin's name stays
+(`draw_style`, `scene_filter`, `set_time_scale` and their like): make those
+calls when the start can no longer fail. Everything a plugin logs is prefixed
+with `plugin:`.
 
 The API only ever grows. A plugin checks that `api->version` is at least the
 version whose calls it makes, and `api->size` for fields a newer host
 appended. Do not compare `api->size` with `sizeof(BbHostApi)`: that is the
 size of the header you built with, so the plugin would refuse every older
-bbhost, also one that has all the calls it makes. The current version is 31
+bbhost, also one that has all the calls it makes. The current version is 32
 (`BB_PLUGIN_API_VERSION`).
 
 ## Addresses
@@ -117,8 +127,15 @@ gives the Binary Ninja address.
   integer argument registers and returns nonzero to skip the function.
   `prologue` is the function's first `n` bytes (at least 14, none of them
   rip-relative).
+  Place hooks in `bb_plugin_image` where you can: the game does not run yet
+  then. From a callback it works too (since v0.2.42 also with a game thread
+  inside the function at that moment) where the function begins with a one-byte
+  push: `55`, as nine in ten of the game's larger functions do. Another entry
+  is written over whole, and a thread inside those bytes then may crash.
 - `hook2(...)` (v8): the same with a `BbHookCtx`: integer and float argument
-  registers, both writable, and the value a skipped call returns.
+  registers, both writable, and the value a skipped call returns. With a NULL
+  `prologue` it also takes a function another plugin has hooked, or one bbhost
+  has rewritten: the newest hook runs first and goes on to what was there.
 - `call_guest(addr, regs)` (v8): calls a game function with up to six integer
   arguments, eight float registers and four stack arguments; returns rax and
   xmm0. Call it from the main thread.
@@ -127,12 +144,24 @@ gives the Binary Ninja address.
 - `register_hle(name, fn)`: replaces bbhost's implementation of a PS4 system
   function by its export name. Only from `bb_plugin_init`. The game calls `fn`
   with the SysV ABI, so it must be declared `BB_GUEST_ABI` (Clang or GCC; not
-  possible with MSVC).
+  possible with MSVC). Before v0.3.0 bbhost's own implementation won wherever
+  it has one.
 
 **The engine's state**
 
 - `on_frame(fn, user)` (v2): once per game frame, on the game's main thread.
   This is where game state may be touched safely.
+- `on_task(name, group, when, fn, user)` (v32): a point inside the frame,
+  before or after any of the groups of tasks the main loop runs - once the pad
+  has been read, once the characters have moved, before the drawing
+  ([below](#the-points-of-a-frame-v32)).
+- `event_instruction`, `event_condition`, `talk_function`, `talk_command`
+  (v32): lines of the maps' event scripts and the NPCs' talk scripts that the
+  game does not have, carried out by the plugin
+  ([below](#lines-of-the-scripts-v32)).
+- `on_chr_update(name, fn, user)` (v33): how long each character's frame is, for
+  the plugin to change: one character slowed, hurried or held still
+  ([below](#a-characters-own-time-v33)).
 - `param_row`, `param_get`, `param_set`, `param_ids` (v2, v8): param rows by
   table name and id, and fields by the game's own field names, checked against
   the paramdefs the game ships.
@@ -141,7 +170,12 @@ gives the Binary Ninja address.
   state as numbered flags (bosses killed, doors opened, NPC progress), and a
   callback for every flag a setter changes.
 - `player_stat_get`, `player_stat_set` (v3): level, echoes, insight, the six
-  attributes, HP and stamina, and the save's counters, by name.
+  attributes, HP and stamina, and the save's counters, by name. HP and stamina are
+  set on the character in the world and kept within their maximum; 0 HP kills the
+  hunter. A maximum is set as it comes out with the runes and effects that are on,
+  and lasts until the next loading screen or level-up; `on_world_load` is the place
+  to set it again. Raising the maximum HP gives as much HP as it adds, as a rune
+  does: set `hp` after `max_hp`.
 - `player_position`, `camera_get` (v5), `player_block` (v6): where the player
   and the camera are, and the map block.
 - `player_warp` (v6) and `lamp_warp` (v7): move the player within a block or
@@ -615,6 +649,207 @@ only meet others with the same rules. `set_rules` updates the plugin's entry
 plugin flagged `BB_PLUGIN_ADOPTS_RULES` play by a host's rules when summoned
 into another player's modded world.
 
+## The points of a frame (v32)
+
+The game's main loop is one list of 76 task groups. Every frame walks it once,
+in the same order, on the main thread: in the world, at the title and in a
+loading screen. `on_task(name, group, when, fn, user)` calls `fn(task, user)`
+before the tasks of a group (`BB_TASK_BEFORE`) or after them
+(`BB_TASK_AFTER`), whether or not the group has a task in that frame.
+
+```c
+static float g_angle;
+
+static void after_the_map(const BbTask* task, void* user) {
+    g_angle += 90.0f * task->step; /* 90 degrees a second at any frame rate */
+}
+
+api->on_task("mine", "MoveMapStep", BB_TASK_AFTER, after_the_map, NULL);
+```
+
+`task->step` is the time the frame moves the game by, in seconds: what the
+game hands each of its own tasks.
+
+| To come | Point |
+|---|---|
+| first of all | `on_frame`, before the list |
+| once the pad has been read | after `PadStep` |
+| before the characters move | before `MoveMapStep` |
+| once the player's camera has been placed | `on_camera`: it comes inside `MoveMapStep` |
+| once the characters, the map and its event scripts have been updated | after `MoveMapStep` |
+| once physics has moved everything | after `HavokWorldUpdate_Post` |
+| before the frame is drawn | before `DrawBegin` |
+
+A group goes by the game's name for it, or by the name's last part:
+`TaskLineIdx_InGame_MoveMapStep` is `MoveMapStep` too. In the order they run
+(C++: `bb::SPRJ_TASK_GROUP_NAMES` in `bbhost/engine/sprj/task.hpp`, by number;
+`FileStep` runs after the drawing though its number is 2):
+
+```text
+FrameBegin, SystemStep, ResStep, PadStep, ObjResUpdate, DungeonGateUpdate,
+GameFlowStep, MenuMan, GameMan, TaskLineIdx_Sys, TaskLineIdx_Test,
+TaskLineIdx_NetworkFlowStep, TaskLineIdx_InGame_InGameStep,
+TaskLineIdx_InGame_InGameStayStep, TaskLineIdx_InGame_RemoStep,
+TaskLineIdx_InGame_RemoManStep, RemoStep, TaskLineIdx_InGame_MoveMapStep,
+TaskLineIdx_InGame_FieldAreaStep, TaskLineIdx_InGame_TestNetStep,
+TaskLineIdx_InGame_InGameMenuStep, TaskLineIdx_InGame_TitleMenuStep,
+TaskLineIdx_InGame_CommonMenuStep, TaskLineIdx_FrpgNet_Sys,
+TaskLineIdx_FrpgNet_Lobby, TaskLineIdx_FrpgNet_ConnectMan,
+TaskLineIdx_FrpgNet_Connect, TaskLineIdx_FrpgNet_Other, SfxMan, FaceGenMan,
+FrpgNetMan, LuaConsoleServer, RmiMan, ResMan, SfxDebugger, REMOTEMAN,
+DarkSight, InGameDebugViewer, ScaleformStep, LocationStep, DamageStep,
+HavokWorldUpdate_Pre, HavokWorldUpdate_Post,
+HavokClothUpdate_Pre_AddRemoveRigidBody, HavokClothUpdate_Pre_ClothModelIns,
+HavokClothUpdate_Pre_ClothModelIns_Thread, HavokClothUpdate_Pre_ClothManager,
+CameraStep, DrawParamUpdate, NetworkClient, GetNPAuthCode, SoundStep,
+HavokClothUpdate_Post_ClothManager, HavokClothUpdate_Post_ClothModelIns,
+HavokClothUpdate_Post_ClothModelIns_Thread,
+HavokClothUpdate_Post_UpdateVertex, HavokClothVertexUpdateFinishWait,
+GraphicsStep, DrawSafeArea, DebugDrawMemoryBar, DbgMenuStep, DbgRemoteStep,
+PlaylogSystemStep, ReviewMan, ReportSystemStep, DbgDispStep,
+CSEzWork_DeleteList, DrawStep, DrawBegin, GameSceneDraw, AdhocDraw, DrawEnd,
+FileStep, Flip, DelayDeleteStep, FrameEnd
+```
+
+- `name` is the plugin's `BbPluginInfo` name. Its callbacks are not called
+  while the plugin is off, and go with it.
+- `fn` may do what an `on_frame` callback may: it is on the game's main thread,
+  between two of the game's tasks.
+- The same `fn` and `user` again for a point change nothing. `fn` `NULL` takes
+  away what has that `user` there; once that returns, it is not running and is
+  not called again. A callback may take itself away, or register another, which
+  is called from the next time its point is reached.
+- One that throws a C++ exception is caught where the host can catch it, named
+  in the log and not called until it is registered again.
+- It returns 1 for a group there is not, and 2 where the list is the game's
+  own (another eboot than 1.09's, `BBHOST_DECOMP=0`). From `bb_plugin_image`
+  on, on any thread.
+- What the plugins' callbacks take in a frame, `on_frame`'s too, stands in the
+  log's performance lines as `plugins' callbacks`
+  ([performance](performance.md#reading-it)).
+
+`examples/plugins/frame_points` logs what one frame was made of: every group in
+its order, how long it took, and in which of them the other callbacks came.
+
+## Lines of the scripts (v32)
+
+The maps' event scripts (`event/*.emevd`) are lists of instructions, each a
+bank, an id and arguments: `2003[2]`. The NPCs' talk scripts
+(`script/talk/*.talkesdbnd`) call functions and commands by number. A modder's
+script can use numbers the game does not have. The game leaves such an
+instruction or command out, and such a function is 0. A plugin can give each
+one a meaning:
+
+```c
+/* 3000[0] (s32 count, f32 seconds): waits, then does its work. */
+static void strike(BbEventCall* call, void* user) {
+    if (call->waited < bb_event_f32(call, 4)) {
+        call->then = BB_EVENT_AGAIN; /* the event waits at this line */
+        return;
+    }
+    lightning(bb_event_i32(call, 0));
+}
+
+api->event_instruction("mine", 3000, 0, strike, NULL);
+```
+
+| Call | Free numbers | What `fn` does |
+|---|---|---|
+| `event_instruction(name, bank, id, fn, user)` | banks from 3000 | the line's work, when the event comes to it |
+| `event_condition(name, bank, id, fn, user)` | banks from 3000; a number is an instruction's or a condition's | answers whether it holds: as the event comes to it, then every frame while it is waited for |
+| `talk_function(name, id, fn, user)` | from 63 | gives the number the expression goes on with (`call->result`) |
+| `talk_command(name, id, fn, user)` | from 88 | what the script asks as one of its states begins, goes on or ends |
+
+An instruction says in `call->then` how its event goes on:
+
+| `call->then` | The event |
+|---|---|
+| `BB_EVENT_NEXT` | goes on with the next line, or leaves out the next `call->skip` |
+| `BB_EVENT_AGAIN` | waits here: this line is called again in the next frame. `call->calls` counts that, `call->waited` the game's seconds since the first time |
+| `BB_EVENT_END` | ends |
+| `BB_EVENT_RESTART` | starts over from its first line in the next frame |
+
+- `bb_event_u8`, `_i8`, `_i16`, `_i32` and `_f32(call, at)` read an argument
+  `at` bytes into the line, 0 where it has none. What the event was started
+  with is already in its place.
+- A condition's first argument is a byte, its group, as in the game's own: at
+  0 the event waits for it there; 1 to 15 are groups that hold when all of
+  their conditions do, -1 to -15 when one does.
+- `call->map`, `event`, `slot` and `line` say where the line stands. `map` has
+  a byte for each of the four numbers in a map's name: `m24_01_00_00` is
+  `0x18010000`. A byte `0xff` stands for them all: `0x18ffffff` is an area's
+  script (`m24.emevd`), `0xffffffff` `common.emevd`. `slot` is which of the
+  event's copies this is, -1 in events 0 and 50, which the game starts itself.
+- A callback may have the game end or restart the very event it is asked for,
+  through a function of the game's: that happens once it has returned, as if it
+  had answered `BB_EVENT_END` or `BB_EVENT_RESTART`.
+- A talk's arguments are numbers (`i` the whole number, `f` with its fraction)
+  or texts (UTF-16); `call->entity` is the entity id of the one who talks.
+- `name` is the plugin's `BbPluginInfo` name, and the plugin must say that it
+  changes the game (`BB_PLUGIN_GAMEPLAY`): online its worlds are then its own.
+- `fn` may do what an `on_frame` callback may: it is on the game's main thread.
+- What nobody has claimed, or whose plugin is off, does what it does in the
+  game: nothing. The log says so once for each number, and where the line is.
+  An event that already waits for such a condition waits on, until the number
+  is claimed again or the plugin is back on.
+- The same number again replaces the plugin's `fn`; `fn` `NULL` gives it back,
+  and once that returns it is not running and is not called again. One that
+  throws a C++ exception is caught where the host can catch it, named in the
+  log and not called until it is claimed again.
+- The calls return 1 for a number that is the game's or another bad argument,
+  2 where the scripts run with the game's own interpreter (another eboot than
+  1.09's, `BBHOST_DECOMP=0`), 3 when another plugin has the number. From
+  `bb_plugin_image` on, on any thread.
+
+Where the changed scripts go: [modding](modding.md#event-scripts-and-talk-scripts).
+`examples/plugins/script_lines` has a few lines of each kind.
+
+## A character's own time (v33)
+
+In each frame the game gives every character the seconds that have passed for
+it, and what the character does goes by them: its AI, its moves and falls, its
+animations and attacks, its stamina, the effects on it. The short pause as a
+blow lands is the game holding some of that back. A plugin can change it for
+any character:
+
+```c
+/* Everybody but the player at half speed. */
+static void half(BbChrUpdate* update, void* user) {
+    if (!update->chr->is_player) update->step *= 0.5f;
+}
+
+api->on_chr_update("mine", half, NULL);
+```
+
+- `fn` is called with each character whose turn it is in this frame, before any
+  of them begins it. `update->chr` says who it is, in `chr_list`'s fields. The
+  player and those near have their turn in every frame. The game updates some
+  of those far away only in every second or fifth frame, with the time of all
+  of those frames. `update->game_step` is what it gave.
+- Multiply `update->step` rather than set it: with several plugins each finds
+  it as the one before left it. 0 is a step like any other, and the character
+  stands still. One below 0, or no number, is not taken, and the log says so
+  once.
+- What a character has shot, thrown or cast goes by the game's own time, and so
+  does all that is no character. `set_time_scale` is for the whole game.
+- `fn` is on the game's main thread. It may read, change a character's values
+  and call the game, but not load or remove characters or maps: do that from
+  `on_frame`.
+- `name` is the plugin's `BbPluginInfo` name, and the plugin must say that it
+  changes the game (`BB_PLUGIN_GAMEPLAY`): online its worlds are then its own.
+- The same `fn` and `user` again change nothing. `fn` `NULL` takes away the one
+  with that `user`, and once that returns it is not running and is not called
+  again. One that throws a C++ exception is caught where the host can catch it,
+  named in the log and not called until it is registered again.
+- It returns 1 for a plugin without the flag or another bad argument, and 2
+  where the characters' frame is the game's own (another eboot than 1.09's,
+  `BBHOST_DECOMP=0`). From `bb_plugin_image` on, on any thread.
+- What the callbacks take in a frame stands in the log at exit, as `the plugins`
+  in the line of [the characters' frame](decomp.md#characters-srcdecompchr).
+
+`examples/plugins/own_time` gives everybody but the player, or the characters of
+one model, a speed of their own, and can stop them while the player stands.
+
 ## In-game menus (v29)
 
 A plugin can have menus that are the game's own: pages of its options dialog,
@@ -983,9 +1218,8 @@ pass, the flip's). `BbDraw::from` says which. A later call with the same `fn`
 and `user` changes nothing; `fn` `NULL` takes the hook with that `user` away,
 and once that returns `fn` is not running anywhere and is not called again.
 The hook is not called while the plugin is off. It returns 2, logged, where
-the game's draws are not offered at all - their state as register words
-(`BBHOST_GX_STATE=0`), or another eboot - rather than being kept and never
-called.
+the game's draws are not offered at all - another eboot, or the draw trace
+off - rather than being kept and never called.
 
 `fn` runs on the thread that records the draw - GX's worker threads, several
 at once, and the main thread - before bbhost takes the draw, so it must be
@@ -1041,6 +1275,12 @@ The host zeroes it before each call and applies it to that draw alone:
   carried or one `draw_state_make(kind, desc, size)` made from a description
   of the plugin's own. Making one may take a lock: make them once, never per
   draw. An id stays valid for the run, after the plugin is unloaded too.
+  What plugins make of a kind - `draw_state_make`'s descriptions and the
+  styles' copies of a draw's - stops at 12,288 of the 16,384 descriptions a
+  kind holds: from there `draw_state_make` returns 0, as for a description it
+  refuses, and a style leaves the draw's own state (logged once), so the
+  game's own states always have room. A description animated each frame - a
+  depth bias, say - reaches that in minutes: keep the set of them small.
 - `variant` (1-65535): the plugin's sources named `<shader>#<variant>` take
   the shader's place in this draw - "this shader, edited, for these draws".
   A draw with no such source for its shaders keeps its own and builds nothing;
@@ -1121,7 +1361,7 @@ C++ plugins can use `include/bbhost/`:
 
 | Header | Contents |
 |---|---|
-| `bbhost/sdk.hpp` | `bb::Plugin`: the API with lambdas (`every_frame`, `on_world_load`, `on_event_flag`, `on_camera`), typed params, characters, flags, stats, messages, `loading_screen()` (on a host older than v12 it makes the same test from the game's memory), `gravity()`, `call("SYMBOL", args...)`; `bb::Rng` |
+| `bbhost/sdk.hpp` | `bb::Plugin`: the API with lambdas (`every_frame`, `on_task`, `on_chr_update`, `on_world_load`, `on_event_flag`, `on_camera`), typed params, characters, flags, stats, messages, `loading_screen()` (on a host older than v12 it makes the same test from the game's memory), `gravity()`, `call("SYMBOL", args...)`; `bb::Rng` |
 | `bbhost/params.hpp` | a struct for every param row type and a tag for every table, generated from the game's own paramdefs, with offsets checked by `static_assert` |
 | `bbhost/engine/` | engine layouts and addresses for 1.09: characters, the world, matchmaking and sessions, GX, YEBIS and more |
 
@@ -1155,6 +1395,13 @@ extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
   each once `loading_screen()` is 0. Count waits in seconds, not frames: a
   loading screen can flip hundreds of times a second.
 - Physics and time: `gravity()` and the time scale.
+- The time of some characters only (a slowing spell, haste, a freeze):
+  `on_chr_update`.
+- Something at a certain point of every frame (after the characters have moved,
+  before the drawing): `on_task`.
+- Something a map's event script or an NPC's talk should do and the game has no
+  instruction for: a line of the plugin's own in the script (`event_instruction`
+  and the three beside it).
 - One of the game's draws (hide it, draw it as lines, other state, an edited
   shader or another texture for some draws): `on_draw`.
 - Anything else: the engine layouts, `hook2` and `call_guest`.

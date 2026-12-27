@@ -58,18 +58,13 @@ struct GxResourceInfo {
     // wrote it (the words' hash): one T#, one id, never reused for other words.
     std::uint32_t view_id = 0;
     std::uint64_t view_words = 0;
-    // The census of BBHOST_TEX_NODATA=census: a texture made without data, its memory's hash (gx_memory_hash) as it
-    // was made - what the texture cache compares at its first upload; 0 otherwise.
-    std::uint64_t nodata_hash = 0;
     // A texture made with data from a TPF: its entry's name and the pack it is in (texture_origin's names, by
     // texture_name_of); 0 when not known.
     std::uint32_t name = 0;
 };
-// A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
-// 0; 0 when not mapped.
-std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes);
-// BBHOST_TEX_NODATA=census: the registry hashes textures made without data as they are made.
-bool gx_nodata_census();
+// D3D11_BIND_DEPTH_STENCIL: drawn into and cleared as depth, and nothing without it ever is (the game's and YEBIS's
+// textures alike).
+inline bool gx_bound_as_depth(const GxResourceInfo& r) { return (r.bind & 0x40) != 0; }
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
 
@@ -113,9 +108,11 @@ bool gx_resource_overlapping(std::uint64_t va, std::size_t bytes, GxResourceInfo
 // device made (1) or a Scaleform texture's plane (2) - not GX's - holds any
 // of [va, va + bytes); 0 for neither, and without the census.
 int gx_middleware_at(std::uint64_t va, std::size_t bytes);
-// Whether the live GX buffer whose memory starts at `memory` is a constant
-// buffer (bind flags exactly 4): its renamed copies hold constants only.
-bool gx_constant_buffer_at(std::uint64_t memory);
+// The live GX buffer whose memory starts at `memory` as a word
+// (engine/buffers_at.h: a constant buffer, whose renamed copies hold constants
+// only; vertex data the CPU rewrites), 0 when none does. Any thread, without the
+// registry's lock.
+std::uint64_t gx_buffer_at(std::uint64_t memory);
 // The registry's write sequence now (bumped by every creation with data and
 // every Map), and the latest of the live resources overlapping [va, va +
 // bytes) (0: none overlaps) - whether GX wrote any of them since a moment
@@ -184,7 +181,7 @@ void gx_resources_report();
 // is the prologue hook's (r9 r8 rcx rdx rsi rdi, then the return address).
 void gx_objects_watch_creator(std::uint64_t* frame);
 // The id of the object at `object`; 0 for one the registry did not see
-// created (made before the hooks, or the table full).
+// created (made before the hooks).
 std::uint32_t gx_object_id(std::uint64_t object);
 // Render-target and depth-stencil views (0x25667a0 / 0x2566610,
 // (ctx, view** out, texture holder, D3D11-shaped description, ...)) are
@@ -199,7 +196,8 @@ std::uint32_t gx_view_extent(std::uint64_t view);
 // did not know its resource.
 std::uint64_t gx_view_gen(std::uint64_t view);
 // The same by the view's id (gx_object_id: what a draw's records carry), for
-// the command processor; 0 when not known.
+// the command processor; 0 when not known, or its resource ended a second ago
+// and more.
 std::uint64_t gx_view_gen_by_id(std::uint32_t id);
 // gx_view_extent and gx_view_gen in one lookup: a draw's targets take both.
 std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen);
@@ -208,6 +206,11 @@ std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen);
 // objects; ids stable across re-creations of the same description). False:
 // not known (made before the hooks, or its slot taken by a newer view).
 bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen);
+// The same for a view a draw has bound or a clear names, where a lock may be
+// taken: one whose slot a newer view took is registered again, from the view
+// itself as at its creation, and found from then on. `what`: 1 a
+// shader-resource view, 2 a render-target view, 3 a depth-stencil view.
+bool gx_yebis_bound_view(std::uint64_t view, std::uint32_t what, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen);
 // Shader-resource views (0x25669a0) and samplers (0x2565b40)
 // are registered too, with their T# (at +0x10) or S# (at +0x0) hashed at
 // creation (gx_words_hash of the 32 bytes). The id of `object` and that hash.

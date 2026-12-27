@@ -21,6 +21,7 @@
 #include "host/gpu_internal.h"
 #include "host/gxvk.h"
 #include "host/gxvk_lists.h"
+#include "host/home_bytes.h"
 #include "host/list_resolve.h"
 #include "host/memory_policy.h"
 #include "log.h"
@@ -97,9 +98,9 @@ struct Home {
     // copies it in, and what in flight reads or writes the home's own bytes. While its capture is set the home counts a
     // copy pending (`pending`): stage 4b's pool, which reads no capture, draws it in order.
     Settle settle;
-    // BBHOST_GXVK_HOMES_WAIT (copies put first, or waiting until read): the newest recording (+1) whose walk read or wrote the
+    // Copies waiting until read (BBHOST_GXVK_HOMES_WAIT): the newest recording (+1) whose walk read or wrote the
     // home's own bytes - a binding by handle or address, a spliced segment's, a copy back - and the newest with a copy
-    // into it in order; its copy put first or waiting, at g_hoist[hz_at] while hz_has. hz_read atomic: a run part's
+    // into it in order; its copy waiting, at g_hoist[hz_at] while hz_has. hz_read atomic: a run part's
     // binding (BBHOST_RUN_COMMIT, while the command processor waits at its fork) stamps it too, several at once.
     std::atomic<std::uint64_t> hz_read{0};
     std::uint64_t hz_order = 0;
@@ -110,7 +111,14 @@ struct Home {
     std::uint8_t* hz_gpu = nullptr;
     std::uint64_t hz_mem = 0;  // ...made for the home at this memory, of hz_bytes
     std::uint32_t hz_bytes = 0;
+    // The bytes of a home of 4 KiB at most as the walk has them, for the CPU (host/home_bytes.h; under g.mesh_runs).
+    home_bytes::Kept kept;
 };
+// [dst, +bytes) of home e are now `from`'s (null: what was written cannot be read here).
+void kept_change(Home& e, std::uint64_t dst, const void* from, std::uint64_t bytes) {
+    if (g.mesh_runs)
+        home_bytes::change(e.kept, e.bytes, static_cast<std::uint32_t>(dst - e.memory), from, static_cast<std::uint32_t>(bytes), hle_video_flip_count());
+}
 inline std::uint32_t state_of(std::uint32_t w) { return w & 0xff; }
 inline std::uint32_t gen_of(std::uint32_t w) { return (w >> 8) & 0xff; }
 // A home's pending copies: written under g.mu only (one writer at a time: a load and a store), anyone's to read.
@@ -234,6 +242,7 @@ bool g_pend_overlap = false;     // two pending copies may share bytes: the flus
 SettleList g_settle;
 VkBuffer g_ring_buf = VK_NULL_HANDLE;
 VkDeviceAddress g_ring_addr = 0;
+bool g_ring_cached = false;  // it lies in host-cached memory
 std::atomic<bool> g_settle_policy{false};
 // Whether copy-backs are settled now: the policy, with the pool's segments off - its list-mode draws read no capture, and
 // a commit made before a copy-back would bind the home's old bytes at its splice.
@@ -444,6 +453,7 @@ void recycle(std::uint32_t index) {
     delete[] e->mirror;
     e->mirror = nullptr;
     e->settle.reset();
+    if (g.mesh_runs) home_bytes::start(e->kept);
     e->differs.store(false, std::memory_order_relaxed);
     e->filled.store(false, std::memory_order_relaxed);  // (made again, it is published by its word's release)
     e->pending.store(0, std::memory_order_relaxed);
@@ -469,19 +479,14 @@ void recycle(std::uint32_t index) {
 // as before, and puts a waiting one first, ahead of itself. No home waits on a pending copy, so the pool's segments and
 // list-mode draws take it; every read still binds the home itself. Where the CPU settles the homes (an integrated GPU
 // with the pool's segments off) it does nothing.
-// Unset or 1: on. 0: off (today's path: copies pending until the next pass's start, or the flush's policy). first: put
-// first in their own recording, no waiting. check: on, and at every read of a home the bytes the GPU will hold there (a
-// CPU model of the copies as recorded) against those the walk's order gives it, counted, the first differences logged.
-const int g_hoist_mode = [] {
+// BBHOST_GXVK_HOMES_WAIT=check: at every read of a home the bytes the GPU will hold there (a CPU model of the copies as
+// recorded) against those the walk's order gives it, counted, the first differences logged. (0, the copies pending until
+// the next pass's start, and first, each put first in its own recording without waiting, are gone.)
+const bool g_hoist_check = [] {
     const char* e = std::getenv("BBHOST_GXVK_HOMES_WAIT");
-    if (!e || !*e || std::strcmp(e, "1") == 0) return 2;
-    if (std::strcmp(e, "first") == 0) return 1;
-    if (std::strcmp(e, "check") == 0) return 3;
-    return 0;
+    return e && std::strcmp(e, "check") == 0;
 }();
-const bool g_hoist_on = g_hoist_mode != 0;
-inline bool hz_waits() { return g_hoist_mode >= 2; }
-inline bool hz_checks() { return g_hoist_mode == 3; }
+inline bool hz_checks() { return g_hoist_check; }
 constexpr std::uint64_t kHzAgeFlips = 4;
 struct Hoist {
     VkBuffer src = VK_NULL_HANDLE;
@@ -497,11 +502,10 @@ struct Hoist {
     bool force = false;    // into this recording's uploads whatever reads come
     bool applied = false;  // =check: in the model's GPU bytes already (at its first read, or forced)
 };
-std::vector<Hoist> g_hoist;  // put first in the open recording (=1), or waiting (=2)
-std::uint64_t g_hoist_ser = 0;
+std::vector<Hoist> g_hoist;  // waiting
 thread_local std::uint32_t t_hz_piece = cb_capture::kNone;  // (homes_hz_piece: the copy-back's ring piece)
 enum {
-    kHzFirst, kHzReplaced, kHzOrderRead, kHzOrderSeen, kHzOrderBehind, kHzOrderRange, kHzOrderSource, kHzOrderNoCmd, kHzOrderNow,
+    kHzFirst, kHzReplaced, kHzOrderRead, kHzOrderSeen, kHzOrderBehind, kHzOrderRange, kHzOrderSource, kHzOrderNow,
     kHzSubs, kHzRecorded, kHzBegun,
     // =2's copies by why each went into a recording's uploads, or never did
     kHzNeedRead, kHzNeedOrder, kHzNeedAged, kHzNeedOnce, kHzNeedRing, kHzDropEnded, kHzDropGen, kHzPieceDead, kHzCarried,
@@ -546,7 +550,6 @@ void hz_model_apply(Home& e) {
 }
 // The home's own bytes read or written at this point of the walk, by `who` (kHzBy...).
 inline void hz_stamp(Home& e, int who) {
-    if (!g_hoist_on) return;
     const std::uint64_t ser = hz_ser_now();
     // A load, and a store only at the recording's first read: no locked instruction at every binding. (Two run parts
     // reading the same home first may both count it: the report's first reads by who can be one high; the stamp is the
@@ -634,12 +637,16 @@ void unsettle_locked(std::uint32_t index, Home& e) {
 // where a GPU write of the memory's last user could still land.
 bool fill_locked(Home& e) {
     if (!hle_kernel_va_mapped(e.memory, e.bytes)) return false;
+    // (Read once, for the home and for what is kept of it here.)
+    std::uint8_t once[home_bytes::kMost];
+    const void* from = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory));
+    if (g.mesh_runs && e.bytes <= sizeof(once)) from = std::memcpy(once, from, e.bytes);
     if (e.map) {
         // A home in host memory: its bytes written here by the CPU - no staging copy, no transfer. Nothing on the GPU
         // reads the home yet (this is its first use: no copy into it has been recorded either, ready_for_copy fills
         // first) or still reads its range (a range is freed once the work that read it has run), and the recording
         // that binds it is submitted after this write, which the memory's coherence makes visible to it.
-        std::memcpy(e.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
+        std::memcpy(e.map, from, e.bytes);
         g_fills_cpu.fetch_add(1, std::memory_order_relaxed);
     } else {
         begin_recording_locked();
@@ -648,7 +655,7 @@ bool fill_locked(Home& e) {
         DevBuffer sb;
         VkDeviceSize so = 0;
         if (!acquire_staging_locked(sb, e.bytes, so)) return false;
-        std::memcpy(sb.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
+        std::memcpy(sb.map, from, e.bytes);
         const VkBufferCopy region{so, e.offset, e.bytes};
         vkCmdCopyBuffer(cmd, sb.buffer, e.buffer, 1, &region);
         VkMemoryBarrier mb{};
@@ -657,6 +664,7 @@ bool fill_locked(Home& e) {
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    kept_change(e, e.memory, from, e.bytes);
     if (compare_on()) {
         if (!e.mirror) e.mirror = new std::uint8_t[e.bytes];
         std::memcpy(e.mirror, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
@@ -708,7 +716,7 @@ void sync_one_locked(std::uint32_t index, Home& e) {
 namespace {
 
 // BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switches): unset the device's values (unset_for:
-// RATE 1, APU 1 on a smaller integrated GPU under Linux and 0 elsewhere, SMALL 1 under 5,000 MiB free and 0 with tight
+// RATE 1, APU 1 on an integrated GPU and 0 elsewhere, SMALL 1 under 5,000 MiB free and 0 with tight
 // memory), 0 the rule before them, 1 the setup's homes, 2 (or "compare") made in compare mode there.
 RuleSwitches rule_switches_read(const RuleSwitches& unset) {
     return rule_switches(std::getenv("BBHOST_GXVK_HOMES_RATE"), std::getenv("BBHOST_GXVK_HOMES_APU"), std::getenv("BBHOST_GXVK_HOMES_SMALL"),
@@ -813,12 +821,7 @@ void homes_decide(const DeviceInfo& d) {
     const char* budget_env = std::getenv("BBHOST_GXVK_HOMES_BUDGET_MB");
     const bool budget_given = budget_env && *budget_env;
     const ull free_mib = d.free_mib;
-#if defined(_WIN32)
-    constexpr bool kWindowsHost = true;
-#else
-    constexpr bool kWindowsHost = false;
-#endif
-    const RuleSwitches unset = unset_for(d, kWindowsHost);
+    const RuleSwitches unset = unset_for(d);
     const RuleSwitches sw = rule_switches_read(unset);
     const Memory forced = memory_forced();
     // Whether homes may be made here (the device rule of before, unless a setup's switch or a forced memory lets them
@@ -846,9 +849,8 @@ void homes_decide(const DeviceInfo& d) {
     if (gave_way) list_resolve::commit_give_way();
     char switches[160] = "";
     if (sw.rate != unset.rate || sw.apu != unset.apu || sw.small != unset.small || sw.tight != unset.tight || forced != Memory::kNone)
-        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s%s", sw.rate, sw.apu, sw.small,
-                      sw.tight != sw.small ? " (unset: 0 with tight memory)" : "", forced != Memory::kNone ? ", _MEMORY=" : "",
-                      forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
+        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s", sw.rate, sw.apu, sw.small,
+                      forced != Memory::kNone ? ", _MEMORY=" : "", forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
     // The default (BBHOST_GXVK_HOMES unset): on as 1 turns them on, in compare mode where a setup's switch at 2 lets them
     // in, or off with its reasons in one line.
     char by_default[512] = "";
@@ -861,8 +863,7 @@ void homes_decide(const DeviceInfo& d) {
                 why += w;
             };
             if (def.off & kDefaultOffIntegrated) add("an integrated GPU");
-            if (def.off & kDefaultOffTight)
-                add(d.integrated ? "tight memory" : "tight memory, kept on the old path until measured: BBHOST_GXVK_HOMES_SMALL=1 lets them in");
+            if (def.off & kDefaultOffTight) add("tight memory");
             if (def.off & kDefaultOffSmall) {
                 std::snprintf(b, sizeof(b), "small video memory, %llu MiB free at the start", free_mib);
                 add(b);
@@ -874,14 +875,14 @@ void homes_decide(const DeviceInfo& d) {
             if (def.off & kDefaultOffRunCommit) add("the run commit on by BBHOST_RUN_COMMIT, which the pool's segments give way to");
             host_log("gxvk homes: off by default here (%s%s) - the constant buffers' homes, and with them the draw segments prepared on "
                      "the pool's threads, are on by default with a graphics card - with room, or %llu MiB of video memory free at the "
-                     "start, or in host memory with less (BBHOST_GXVK_HOMES_SMALL unset or 1) or with tight memory (=1) - at any frame rate "
+                     "start, or in host memory with less or with tight memory (BBHOST_GXVK_HOMES_SMALL unset or 1) - at any frame rate "
                      "(with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by Windows' default; where it is, "
-                     "it gives way to them), and the homes alone on a smaller integrated GPU under Linux. Decided at start: a frame rate "
+                     "it gives way to them), and on an integrated GPU. Decided at start: a frame rate "
                      "changed in play applies at the next start. BBHOST_GXVK_HOMES=1 turns them on%s",
                      why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
                      (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
-                         ? " where the device takes them; BBHOST_GXVK_HOMES_APU=1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL=1 (a card "
-                           "with tight memory, or under 5,000 MiB free, where unset does too: homes in host memory) let them in"
+                         ? " where the device takes them; BBHOST_GXVK_HOMES_APU unset or 1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL "
+                           "unset or 1 (a card with tight memory, or under 5,000 MiB free: homes in host memory) let them in"
                          : (def.off & kDefaultOffRate) ? "; BBHOST_GXVK_HOMES_RATE unset or 1 at any frame rate"
                                                        : "");
             return;
@@ -891,7 +892,7 @@ void homes_decide(const DeviceInfo& d) {
         if (d.integrated)
             std::snprintf(card, sizeof(card), "an integrated GPU%s (BBHOST_GXVK_HOMES_APU)", d.integrated_room ? " with 8 GiB of video memory or more" : "");
         else if (d.tight)
-            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL=%d)", sw.tight);
+            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL; =0 keeps the old path)");
         else if (d.small_vram)
             std::snprintf(card, sizeof(card), "a graphics card with %llu MiB of video memory free at the start%s", free_mib,
                           free_mib < kSmallHomesFreeMiB && !budget_given ? " (BBHOST_GXVK_HOMES_SMALL; =0 keeps the old path)" : "");
@@ -926,7 +927,7 @@ void homes_decide(const DeviceInfo& d) {
                  : d.tight    ? "tight memory"
                               : "small video memory under 5,000 MiB free at the start: their pool would take the room the images and the mirrors need",
                  d.integrated ? "BBHOST_GXVK_HOMES_APU=1 makes them there (in host memory under 8 GiB of video memory)"
-                 : d.tight    ? "BBHOST_GXVK_HOMES_SMALL=1 makes them in host memory"
+                 : d.tight    ? "BBHOST_GXVK_HOMES_SMALL unset or 1 makes them in host memory"
                               : "BBHOST_GXVK_HOMES_SMALL unset or 1 makes them in host memory, BBHOST_GXVK_HOMES_BUDGET_MB=N in video memory with that budget");
         return;
     }
@@ -1173,7 +1174,10 @@ bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceA
     const VkDeviceAddress at = e->address + (va - e->memory);
     if (e->word.load(std::memory_order_acquire) != w) return stop(kRunStopOrder);  // (ended, or taken back and made again, meanwhile)
     t_run_draw->list->note_home(addr_note(h.index, gen_of(w)));
-    if (out || address) e->differs.store(true, std::memory_order_relaxed);  // (what the draw does with it is not known here)
+    if (out || address) {  // (what the draw does with it is not known here)
+        e->differs.store(true, std::memory_order_relaxed);
+        home_bytes::lose(e->kept);
+    }
     if (out) *out = loc;
     if (address) *address = at;
     g_bound_addr.fetch_add(1, std::memory_order_relaxed);
@@ -1208,7 +1212,10 @@ bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, V
         return true;
     }
     if (pending_of(*e)) bump(g_addr_pending);  // (a copy into it pending: the callers that bind ask the copies first - counted)
-    if ((out || address) && !reads) e->differs.store(true, std::memory_order_relaxed);
+    if ((out || address) && !reads) {
+        e->differs.store(true, std::memory_order_relaxed);
+        home_bytes::lose(e->kept);
+    }
     if (out) *out = {e->buffer, e->offset + (va - e->memory), class_bytes(e->cls) - (va - e->memory)};
     if (address) *address = e->address + (va - e->memory);
     if ((out || address) && settle_on()) e->settle.stamp_read(g.flushes);
@@ -1394,6 +1401,20 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
     return kHomeBound;
 }
 
+std::uint32_t homes_read_bytes(std::uint32_t handle, std::uint64_t base, std::uint32_t dwords, std::uint32_t* to, std::uint32_t* number) {
+    Home* e = home_at(gxvk_homes::handle_index(handle));
+    if (!e) return 0;
+    const std::uint32_t w = e->word.load(std::memory_order_acquire), st = state_of(w);
+    if (gen_of(w) != gxvk_homes::handle_gen(handle) || (st != kLive && st != kEnded)) return 0;
+    if (base < e->memory || base - e->memory >= e->bytes || ((base - e->memory) & 3)) return 0;
+    return home_bytes::read(e->kept, static_cast<std::uint32_t>(base - e->memory) / 4, dwords, to, number);
+}
+
+bool homes_bytes_hold(std::uint32_t handle, std::uint32_t number) {
+    const Home* e = home_at(gxvk_homes::handle_index(handle));
+    return e && home_bytes::holds(e->kept, number);
+}
+
 bool homes_splice_ok(std::uint32_t note) {
     Home* e = home_at(gxvk_homes::handle_index(note));
     if (!e) return false;
@@ -1412,7 +1433,7 @@ bool homes_splice_ok(std::uint32_t note) {
 }
 
 namespace {
-// Home e's copy put first or waiting, or null (none, or one made for an earlier home at its index).
+// Home e's copy waiting, or null (none, or one made for an earlier home at its index).
 Hoist* hz_entry(std::uint32_t index, Home& e) {
     if (!e.hz_has) return nullptr;
     if (e.hz_at < g_hoist.size() && g_hoist[e.hz_at].index == index && g_hoist[e.hz_at].gen == gen_of(e.word.load(std::memory_order_acquire)))
@@ -1421,7 +1442,7 @@ Hoist* hz_entry(std::uint32_t index, Home& e) {
     return nullptr;
 }
 
-// The copy of [dst, +bytes) into home `index` put first in its recording or waiting (BBHOST_GXVK_HOMES_WAIT), or false: in
+// The copy of [dst, +bytes) into home `index` waiting until read (BBHOST_GXVK_HOMES_WAIT), or false: in
 // order, the home marked so for the rest of the recording - and a copy of it waiting put first in this recording, ahead
 // of this one.
 bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map) {
@@ -1441,7 +1462,7 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
     if (!src || !src_map) return in_order(kHzOrderSource);  // (only a source the CPU wrote is whole at the recording's start)
     const bool read_now = e.hz_read.load(std::memory_order_relaxed) == ser;
     if (h) {
-        // (=1: made in this recording. =2: made in this one or carried, unread since - a read would have put it first.)
+        // (Made in this recording or carried, unread since - a read would have put it first.)
         if (read_now) return in_order(kHzOrderSeen);  // its bytes read since: this one after that read
         // (One put first by a copy in order has that copy's recording in hz_order: answered above.)
         if (h->to != e.buffer || h->to_off != to_off || h->bytes != bytes) return in_order(kHzOrderRange);
@@ -1452,22 +1473,11 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
         h->flip = hle_video_flip_count();
         h->piece = t_hz_piece;
         h->applied = false;
-        h->force = g_hoist_mode == 1 || t_hz_piece == cb_capture::kNone;
+        h->force = t_hz_piece == cb_capture::kNone;
         hz_bump(kHzReplaced);
         return true;
     }
     if (read_now) return in_order(kHzOrderRead);
-    if (g_hoist_mode == 1) {
-        begin_recording_locked();
-        const bool begun = shadow_upload_open_locked() == VK_NULL_HANDLE;
-        if (!shadow_upload_cmd_locked()) return in_order(kHzOrderNoCmd);
-        if (begun) hz_bump(kHzBegun);
-        if (g_hoist_ser != ser) {
-            if (!g_hoist.empty()) host_log("gxvk homes: %zu copies put first were left from an earlier recording (dropped)", g_hoist.size());
-            g_hoist.clear();
-            g_hoist_ser = ser;
-        }
-    }
     Hoist n;
     n.src = src;
     n.src_off = src_off;
@@ -1481,7 +1491,7 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
     n.index = index;
     n.gen = gen_of(e.word.load(std::memory_order_acquire));
     n.piece = t_hz_piece;
-    n.force = g_hoist_mode == 1 || t_hz_piece == cb_capture::kNone;  // (another source's copy: put first at once)
+    n.force = t_hz_piece == cb_capture::kNone;  // (another source's copy: put first at once)
     e.hz_has = true;
     e.hz_at = static_cast<std::uint32_t>(g_hoist.size());
     g_hoist.push_back(n);
@@ -1494,13 +1504,12 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
 void homes_hz_piece(std::uint32_t piece) { t_hz_piece = piece; }
 void homes_hz_copy_source() { hz_bump(kHzCopySource); }
 
-// The copies put first or waiting, at the recording's submission (gpu.cpp, before the rings join its uploads and they
-// end): those to go now recorded into its uploads - one command a source and home block, no barrier of their own (the
-// uploads' first barrier waits for every earlier submission's reads, their last orders the copies before every later
-// read, a later batch's first barrier waits for their writes; their destinations are distinct homes, so any order). =1:
-// all of them. =2: those read in this recording (or put first by a copy in order, or of another source), those waited
-// kHzAgeFlips flips; the others wait on, their pieces held through the next submission; those whose home ended unread
-// dropped.
+// The copies waiting, at the recording's submission (gpu.cpp, before the rings join its uploads and they end): those to
+// go now recorded into its uploads - one command a source and home block, no barrier of their own (the uploads' first
+// barrier waits for every earlier submission's reads, their last orders the copies before every later read, a later
+// batch's first barrier waits for their writes; their destinations are distinct homes, so any order): those read in
+// this recording (or put first by a copy in order, or of another source), those waited kHzAgeFlips flips; the others
+// wait on, their pieces held through the next submission; those whose home ended unread dropped.
 void homes_hoist_submit_locked() {
     if (g_hoist.empty()) return;
     const std::uint64_t ser = hz_ser_now();
@@ -1511,66 +1520,54 @@ void homes_hoist_submit_locked() {
     order.clear();
     pieces.clear();
     std::uint64_t aged = 0;
-    if (g_hoist_mode == 1) {
-        if (g_hoist_ser != ser) {
-            g_hoist.clear();
-            return;
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < g_hoist.size(); ++i) {
+        Hoist& h = g_hoist[i];
+        Home* e = home_at(h.index);
+        if (!e || !e->hz_has || e->hz_at != i) continue;  // (another home's at that index now)
+        const std::uint32_t w = e->word.load(std::memory_order_acquire);
+        if (gen_of(w) != h.gen) {  // taken back and made again since
+            e->hz_has = false;
+            hz_bump(kHzDropGen);
+            continue;
         }
-        for (const Hoist& h : g_hoist) {
-            if (Home* e = home_at(h.index)) e->hz_has = false;
+        const bool read = e->hz_read.load(std::memory_order_relaxed) == ser;
+        const std::uint32_t st = state_of(w);
+        const bool alive = st == kLive || st == kEnded;
+        if (h.force || read) {
+            hz_bump(h.force && h.piece == cb_capture::kNone ? kHzNeedOnce : h.force ? kHzNeedOrder : kHzNeedRead);
+            order.push_back(h);
+            e->hz_has = false;
+            continue;
         }
-        order.assign(g_hoist.begin(), g_hoist.end());
-        g_hoist.clear();
-    } else {
-        std::size_t keep = 0;
-        for (std::size_t i = 0; i < g_hoist.size(); ++i) {
-            Hoist& h = g_hoist[i];
-            Home* e = home_at(h.index);
-            if (!e || !e->hz_has || e->hz_at != i) continue;  // (another home's at that index now)
-            const std::uint32_t w = e->word.load(std::memory_order_acquire);
-            if (gen_of(w) != h.gen) {  // taken back and made again since
-                e->hz_has = false;
-                hz_bump(kHzDropGen);
-                continue;
-            }
-            const bool read = e->hz_read.load(std::memory_order_relaxed) == ser;
-            const std::uint32_t st = state_of(w);
-            const bool alive = st == kLive || st == kEnded;
-            if (h.force || read) {
-                hz_bump(h.force && h.piece == cb_capture::kNone ? kHzNeedOnce : h.force ? kHzNeedOrder : kHzNeedRead);
-                order.push_back(h);
-                e->hz_has = false;
-                continue;
-            }
-            if (!alive) {  // ended, its bytes never read since: nothing reads them
-                e->hz_has = false;
-                hz_bump(kHzDropEnded);
-                continue;
-            }
-            // Its piece two or fewer before its writer comes to it again (the ring's lap), or waited kHzAgeFlips flips.
-            const bool ring = cb_capture::pieces_before_reuse(h.piece) <= 2;
-            if (ring || flip >= h.flip + kHzAgeFlips) {
-                hz_bump(ring ? kHzNeedRing : kHzNeedAged);
-                ++aged;
-                order.push_back(h);
-                e->hz_has = false;
-                continue;
-            }
-            if (keep != i) g_hoist[keep] = h;
-            e->hz_at = static_cast<std::uint32_t>(keep);
-            ++keep;
-            if (std::find(pieces.begin(), pieces.end(), h.piece) == pieces.end()) pieces.push_back(h.piece);
+        if (!alive) {  // ended, its bytes never read since: nothing reads them
+            e->hz_has = false;
+            hz_bump(kHzDropEnded);
+            continue;
         }
-        g_hoist.resize(keep);
-        hz_bump(kHzCarried, keep);
-        for (std::uint64_t m = g_hz_carried_max.load(std::memory_order_relaxed); keep > m && !g_hz_carried_max.compare_exchange_weak(m, keep);) {
+        // Its piece two or fewer before its writer comes to it again (the ring's lap), or waited kHzAgeFlips flips.
+        const bool ring = cb_capture::pieces_before_reuse(h.piece) <= 2;
+        if (ring || flip >= h.flip + kHzAgeFlips) {
+            hz_bump(ring ? kHzNeedRing : kHzNeedAged);
+            ++aged;
+            order.push_back(h);
+            e->hz_has = false;
+            continue;
         }
-        // Their pieces held through the next recording's submission too (bound again at each one while they wait).
-        for (const std::uint32_t p : pieces) cb_capture::bound(p, g.flushes + 1);
-        if (aged > g_hz_burst.load(std::memory_order_relaxed)) {
-            g_hz_burst.store(aged, std::memory_order_relaxed);
-            g_hz_burst_flip.store(flip, std::memory_order_relaxed);
-        }
+        if (keep != i) g_hoist[keep] = h;
+        e->hz_at = static_cast<std::uint32_t>(keep);
+        ++keep;
+        if (std::find(pieces.begin(), pieces.end(), h.piece) == pieces.end()) pieces.push_back(h.piece);
+    }
+    g_hoist.resize(keep);
+    hz_bump(kHzCarried, keep);
+    for (std::uint64_t m = g_hz_carried_max.load(std::memory_order_relaxed); keep > m && !g_hz_carried_max.compare_exchange_weak(m, keep);) {
+    }
+    // Their pieces held through the next recording's submission too (bound again at each one while they wait).
+    for (const std::uint32_t p : pieces) cb_capture::bound(p, g.flushes + 1);
+    if (aged > g_hz_burst.load(std::memory_order_relaxed)) {
+        g_hz_burst.store(aged, std::memory_order_relaxed);
+        g_hz_burst_flip.store(flip, std::memory_order_relaxed);
     }
     if (order.empty()) return;
     const bool begun = shadow_upload_open_locked() == VK_NULL_HANDLE;
@@ -1581,7 +1578,7 @@ void homes_hoist_submit_locked() {
             host_log("gxvk homes: %zu copies put first with no uploads at the submission (dropped)", order.size());
         return;
     }
-    if (begun && g_hoist_mode != 1) hz_bump(kHzBegun);
+    if (begun) hz_bump(kHzBegun);
     for (const Hoist& h : order) {
         if (h.piece != cb_capture::kNone) {
             if (!cb_capture::piece_live(h.piece)) hz_bump(kHzPieceDead);
@@ -1612,40 +1609,37 @@ void homes_hoist_submit_locked() {
 }
 
 std::string homes_hoist_report() {
-    if (!g_hoist_on) return {};
     using ull = unsigned long long;
     const double flips = static_cast<double>(std::max<std::uint64_t>(1, hle_video_flip_count()));
     ull v[kHzCounts];
     for (int k = 0; k < kHzCounts; ++k) v[k] = g_hz[k].load();
-    const ull order = v[kHzOrderRead] + v[kHzOrderSeen] + v[kHzOrderBehind] + v[kHzOrderRange] + v[kHzOrderSource] + v[kHzOrderNoCmd];
+    const ull order = v[kHzOrderRead] + v[kHzOrderSeen] + v[kHzOrderBehind] + v[kHzOrderRange] + v[kHzOrderSource];
     std::string out;
     char b[1600];
     std::snprintf(b, sizeof(b),
-                  "gxvk homes: copies %s (BBHOST_GXVK_HOMES_WAIT=%s): %llu (%.2f a flip), %llu more taking an earlier one's place "
+                  "gxvk homes: copies waiting until read%s: %llu (%.2f a flip), %llu more taking an earlier one's place "
                   "(%.2f a flip), %llu recorded at %llu submissions (%.2f a flip; %.2f copies a flip; %llu uploads begun for them); "
                   "in order %llu (%.2f a flip): the home read earlier in the recording %llu, a later copy with a read of the "
-                  "first between %llu, behind a copy in order %llu, another range %llu, a source the GPU writes %llu, no uploads "
-                  "%llu; into an open batch %llu",
-                  g_hoist_mode == 1 ? "put first" : "waiting until read", g_hoist_mode == 1 ? "first" : g_hoist_mode == 2 ? "on" : "check",
+                  "first between %llu, behind a copy in order %llu, another range %llu, a source the GPU writes %llu; "
+                  "into an open batch %llu",
+                  g_hoist_check ? " (BBHOST_GXVK_HOMES_WAIT=check)" : "",
                   v[kHzFirst], v[kHzFirst] / flips, v[kHzReplaced], v[kHzReplaced] / flips, v[kHzRecorded], v[kHzSubs], v[kHzSubs] / flips,
                   v[kHzRecorded] / flips, v[kHzBegun], order, order / flips, v[kHzOrderRead], v[kHzOrderSeen], v[kHzOrderBehind],
-                  v[kHzOrderRange], v[kHzOrderSource], v[kHzOrderNoCmd], v[kHzOrderNow]);
+                  v[kHzOrderRange], v[kHzOrderSource], v[kHzOrderNow]);
     out += b;
-    if (hz_waits()) {
-        std::snprintf(b, sizeof(b),
-                      "\ngxvk homes: copies waiting until read: recorded because read in their recording %llu (%.2f a flip), put first by "
-                      "a copy in order %llu, of another source %llu, its ring piece two or fewer before reuse %llu, waited %llu flips %llu "
-                      "(%.2f a flip; the two at most %llu at one submission, flip %llu); never made: their home ended unread %llu, taken back %llu; a piece not live at its "
-                      "copy %llu; waiting at a submission %.1f on average, %llu at most; first reads of a home with a copy waiting - by "
-                      "handle %llu, in a run part %llu, a spliced draw's or segment's handle %llu, its address %llu, by address %llu, a "
-                      "copy back %llu; copy tokens whose source lies in a home %llu",
-                      v[kHzNeedRead], v[kHzNeedRead] / flips, v[kHzNeedOrder], v[kHzNeedOnce], v[kHzNeedRing], static_cast<ull>(kHzAgeFlips), v[kHzNeedAged],
-                      v[kHzNeedAged] / flips, static_cast<ull>(g_hz_burst.load()), static_cast<ull>(g_hz_burst_flip.load()), v[kHzDropEnded],
-                      v[kHzDropGen], v[kHzPieceDead], static_cast<double>(v[kHzCarried]) / std::max<ull>(1, g.flushes),
-                      static_cast<ull>(g_hz_carried_max.load()), v[kHzByHandle], v[kHzByPart], v[kHzBySplice], v[kHzBySpliceAddr],
-                      v[kHzByAddress], v[kHzByCopyBack], v[kHzCopySource]);
-        out += b;
-    }
+    std::snprintf(b, sizeof(b),
+                  "\ngxvk homes: copies waiting until read: recorded because read in their recording %llu (%.2f a flip), put first by "
+                  "a copy in order %llu, of another source %llu, its ring piece two or fewer before reuse %llu, waited %llu flips %llu "
+                  "(%.2f a flip; the two at most %llu at one submission, flip %llu); never made: their home ended unread %llu, taken back %llu; a piece not live at its "
+                  "copy %llu; waiting at a submission %.1f on average, %llu at most; first reads of a home with a copy waiting - by "
+                  "handle %llu, in a run part %llu, a spliced draw's or segment's handle %llu, its address %llu, by address %llu, a "
+                  "copy back %llu; copy tokens whose source lies in a home %llu",
+                  v[kHzNeedRead], v[kHzNeedRead] / flips, v[kHzNeedOrder], v[kHzNeedOnce], v[kHzNeedRing], static_cast<ull>(kHzAgeFlips), v[kHzNeedAged],
+                  v[kHzNeedAged] / flips, static_cast<ull>(g_hz_burst.load()), static_cast<ull>(g_hz_burst_flip.load()), v[kHzDropEnded],
+                  v[kHzDropGen], v[kHzPieceDead], static_cast<double>(v[kHzCarried]) / std::max<ull>(1, g.flushes),
+                  static_cast<ull>(g_hz_carried_max.load()), v[kHzByHandle], v[kHzByPart], v[kHzBySplice], v[kHzBySpliceAddr],
+                  v[kHzByAddress], v[kHzByCopyBack], v[kHzCopySource]);
+    out += b;
     if (hz_checks()) {
         std::snprintf(b, sizeof(b),
                       "\ngxvk homes: copies waiting check: reads whose home the GPU would hold as the walk's order has it %llu, "
@@ -1656,7 +1650,8 @@ std::string homes_hoist_report() {
     return out;
 }
 
-int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map, bool into_open_batch) {
+int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map, bool into_open_batch,
+                         const void* cpu) {
     if (!gxvk_homes::made_on() || !bytes) return kHomeCopyNotHome;
     drain_locked();
     if (!g_ix.may_meet(dst, bytes)) return kHomeCopyNotHome;
@@ -1676,6 +1671,8 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
     }
     unsettle_locked(index, *e);  // (a settled home's capture goes first, on the GPU: this copy is newer)
     if (e->mirror && src_map) std::memcpy(e->mirror + (dst - e->memory), src_map, bytes);
+    // (The captures' ring lies in memory the CPU reads well, or it is not read here: `src_map` may be write-combined.)
+    kept_change(*e, dst, cpu ? cpu : src == g_ring_buf && g_ring_cached ? src_map : nullptr, bytes);
     e->differs.store(true, std::memory_order_relaxed);
     bump(g_copies_in);
     // Into the transfer batch open now (where the homes' copies defer: the caller's `into_open_batch`), at this point of
@@ -1685,18 +1682,16 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
         hz_model(*e);
         std::memcpy(e->hz_cp + (dst - e->memory), src_map, bytes);
     }
-    if (into_open_batch && !pending_of(*e) && (!g_hoist_on || !hz_entry(index, *e)) &&
+    if (into_open_batch && !pending_of(*e) && !hz_entry(index, *e) &&
         copy_in_stream_locked(src, src_off, e->buffer, e->offset + (dst - e->memory), bytes)) {
         e->settle.stamp_gpu(g.flushes);
-        if (g_hoist_on) {
-            e->hz_order = hz_ser_now();
-            hz_bump(kHzOrderNow);
-            hz_model_gpu(*e, e->offset + (dst - e->memory), src_map, bytes);
-        }
+        e->hz_order = hz_ser_now();
+        hz_bump(kHzOrderNow);
+        hz_model_gpu(*e, e->offset + (dst - e->memory), src_map, bytes);
         bump(g_copies_now);
         return kHomeCopyTaken;
     }
-    if (g_hoist_on && !settle_on() && hoist_locked(index, *e, dst, bytes, src, src_off, src_map)) return kHomeCopyTaken;
+    if (!settle_on() && hoist_locked(index, *e, dst, bytes, src, src_off, src_map)) return kHomeCopyTaken;
     // A newer copy over the same bytes takes the older one's place, as its batch would leave only it (a copy-back writes
     // its buffer whole: a constant buffer copied back twice between two passes is one copy). A draw that bound the older
     // one's source keeps it.
@@ -1708,14 +1703,14 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
             p.map = src_map;
             if (src && std::find(g_pend_bufs.begin(), g_pend_bufs.end(), src) == g_pend_bufs.end()) g_pend_bufs.push_back(src);
             bump(g_copies_replaced);
-            if (g_hoist_on) e->hz_order = hz_ser_now();
+            e->hz_order = hz_ser_now();
             return kHomeCopyTaken;
         }
         g_pend_overlap = true;
     }
     pend_push(index, *e, dst, bytes, src, src_off, src_map);
     pending_add(*e, 1);
-    if (g_hoist_on) e->hz_order = hz_ser_now();
+    e->hz_order = hz_ser_now();
     return kHomeCopyTaken;
 }
 
@@ -1733,6 +1728,7 @@ int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t
     }
     if (!ready_for_copy(*e, dst, bytes)) return kHomeCopyNotHome;  // (a whole copy-back: a new home counts as filled)
     if (e->mirror) std::memcpy(e->mirror, cb_capture::bytes_at(at), bytes);
+    kept_change(*e, dst, cb_capture::bytes_at(at), bytes);  // (host-cached here)
     if (!e->settle.settling()) pending_add(*e, 1);
     e->differs.store(true, std::memory_order_relaxed);
     e->settle.set(at, piece, static_cast<std::uint32_t>(bytes));
@@ -1759,9 +1755,10 @@ void homes_retired_locked(std::uint64_t completed) {
     if (n) g_settled.fetch_add(n, std::memory_order_relaxed);
 }
 
-void homes_ring_made(VkBuffer buffer, VkDeviceAddress address) {
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address, bool cached) {
     g_ring_buf = buffer;
     g_ring_addr = address;
+    g_ring_cached = cached;
 }
 
 bool homes_ring_cached() { return g_settle_policy.load(std::memory_order_relaxed); }
@@ -1775,8 +1772,11 @@ int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const vo
     DevBuffer sb;
     VkDeviceSize so = 0;
     if (dst >= e->memory && dst + bytes <= e->memory + e->bytes && acquire_staging_locked(sb, bytes, so)) {
+        std::uint8_t once[home_bytes::kMost];  // (read once, for the home and for what is kept of it here)
+        const void* cpu = nullptr;
+        if (g.mesh_runs && bytes <= sizeof(once)) from = cpu = std::memcpy(once, from, bytes);
         std::memcpy(sb.map, from, bytes);
-        const int r = homes_copy_in_locked(dst, bytes, sb.buffer, so, sb.map);
+        const int r = homes_copy_in_locked(dst, bytes, sb.buffer, so, sb.map, false, cpu);
         if (r == kHomeCopyTaken) bump(g_copies_staged);
         return r;
     }

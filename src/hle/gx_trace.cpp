@@ -27,16 +27,19 @@
 #include "host/draw_digest.h"
 #include "host/host_lists.h"
 #include "engine/addr.h"
+#include "engine/buffers_at.h"
 #include "host/gpu.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
 #include "host/gnm_usage.h"
 #include "host/gxvk_lists.h"
 #include "host/mw_native.h"
+#include "host/screen_pass.h"
 #include "host/vertex_recorded.h"
 #include "engine/gx_resources.h"
 #include "engine/hud_layout.h"
 #include "engine/live_resolution.h"
+#include "engine/scene_copy.h"
 #include "engine/gx_state.h"
 #include "log.h"
 
@@ -92,15 +95,14 @@ enum Kind : std::uint8_t {
     kEmitDispatchQueue,
     // GX UpdateSubresource (how constant buffers are written).
     kUpdateSubresource,
-    // GX buffer-copy passes (copy tokens, BBHOST_GX_NATIVE_COPIES).
+    // GX buffer-copy passes (copy tokens).
     kCopyBuffers,
     kCopyBuffer,
     // YEBIS's own D3D11-shaped context draw (YEBIS tokens).
     kYebisDraw,
     // GX's deferred colour-clear pass, timed to size up the clear family.
     kClearColour,
-    // The fill primitive and the per-slice colour clear, as fill tokens.
-    kFill,
+    // The colour clear (clear tokens).
     kClearRtv,
     kUploadTexture,
     kCopyTexture,
@@ -171,10 +173,10 @@ enum Kind : std::uint8_t {
     kCreatePixelShader,  // 0x25672d0: type 2
     kCreateComputeShader,  // 0x25673e0: type 4
     // GX's CopyStructureCount (0x2568be0: ctx, -, destination holder, offset,
-    // UAV view): a count copy token (BBHOST_GX_COUNT_COPIES).
+    // UAV view): a count copy token.
     kCopyStructureCount,
     // YEBIS's compute pass (yebis_gnm_dispatch 0x15fbd10: ctx, x, y, z): a
-    // dispatch token from YEBIS's own state (BBHOST_GX_YEBIS_DISPATCH).
+    // dispatch token from YEBIS's own state.
     kYebisDispatch,
     // GX's hull-shader creator (0x2566e10: ctx, object** out, container,
     // size - the domain creator's shape): the native hull pipelines' prebuild
@@ -187,7 +189,7 @@ const char* const kKindName[kKinds] = {
     "Dispatch", "DispatchIndirect", "emit DRAW_INDEX_AUTO", "emit DRAW_INDEX_OFFSET_2", "emit DRAW_INDIRECT",
     "emit DRAW_INDEX_INDIRECT", "emit DRAW_INDEX_2", "emit DRAW_INDEX_2 (b)", "emit DISPATCH_DIRECT",
     "emit DISPATCH_INDIRECT", "emit DISPATCH_DIRECT (compute queue)", "UpdateSubresource", "copy buffers", "copy buffer", "YEBIS draw", "deferred colour clear",
-    "fill", "clear render target", "texture upload", "texture copy",
+    "clear render target", "texture upload", "texture copy",
     "Scaleform draw", "Scaleform instanced draw", "Scaleform non-indexed draw", "set index buffer", "set user data",
     "set user data (4)", "set user data (8)", "set user data (4b)", "set user data (1)", "set user data pointer", "set VS", "set PS",
     "set render target", "set depth target", "set viewport", "set screen scissor", "set VTE", "set SC mode", "set blend", "set target mask",
@@ -242,7 +244,6 @@ const Hook kHooks[kKinds] = {
     {0x2ab2670, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x48}},  // ...; sub rsp, 0x48
     {0x15fbc40, 16, {BB_YEBIS_DRAW}},                     // YEBIS draw wrapper
     {0x2ab5a70, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x78}},  // deferred colour clear
-    {0x2ab5380, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x58}},  // the fill primitive
     {0x2ab4ef0, 20, {BB_PUSH6, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00}},  // the colour clear (sub rsp, 0xb8)
     {0x2ab35e0, 20, {BB_PUSH6, 0x48, 0x81, 0xec, 0xa8, 0x01, 0x00, 0x00}},  // the texture upload (sub rsp, 0x1a8)
     {0x2ab2f40, 20, {BB_PUSH6, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00}},  // the texture copy (sub rsp, 0xc8)
@@ -372,19 +373,16 @@ Tally<> g_native_call_switches;
 //
 // The decompress passes have nothing to do on the host (the images are
 // their own storage; skipping the colour pass left frames unchanged)
-// and are skipped. The clear pass fills HTILE with the clear word
-// and draws a quad that writes depth and stencil: the fill token carries
-// the depth and stencil, which is what the host's HTILE clear applies, and
-// the draw is skipped. The gamma pass and the present draw are draws whose
+// and are skipped. The clear pass, which fills HTILE with the clear word
+// and draws a quad that writes depth and stencil, is a clear token
+// (native_clear_dsv). The gamma pass and the present draw are draws whose
 // inputs the wrapper's setters were given: the host keeps the wrapper's
 // context state per command buffer as the setters are called - the
 // programs (0x1475480, 0x14753c0), the user data (0x14761a0, 0x1476240,
 // 0x14762f0, 0x1476420, 0x1476390, 0x14764a0), the targets (0x14738b0,
 // 0x14739b0), the viewport (0x14765e0), the scissors, the blend,
 // depth-stencil, primitive and rasterizer words - and at the draw's
-// emitter writes a token built from it instead of the packet. GX's depth
-// decompress and colour eliminate passes are skipped, and its depth-stencil
-// clear pass is a fill token.
+// emitter writes a token built from it instead of the packet.
 // A YEBIS draw is completed from the wrapper's context state - targets, blend,
 // depth-stencil, viewport, scissors, primitive and rasterizer words.
 bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t* index_type);
@@ -401,10 +399,8 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
 // records' user data, tables included, 0 of 848,260 dwords and table entries
 // (2026-10-14).
 constexpr std::uint64_t kGammaPassDraw = 0x2ab70ff, kPresentDraw = 0x25d84a2;
-constexpr std::uint64_t kHtileSizeGetter = 0x1472630;
 
-std::atomic<std::uint64_t> g_wd_taken[3] = {}, g_wd_refused{0}, g_wd_skipped_depth{0}, g_wd_skipped_colour{0}, g_wd_clear_tokens{0},
-    g_wd_clear_refused{0}, g_wd_clear_no_htile{0}, g_wd_clear_nothing{0};
+std::atomic<std::uint64_t> g_wd_taken[3] = {}, g_wd_refused{0}, g_wd_skipped_depth{0}, g_wd_skipped_colour{0};
 std::map<std::uint64_t, std::uint64_t> g_wd_other_callers;  // under g_sf_mu: wrapper draws from callers no token is built for
 std::map<std::uint64_t, std::uint64_t> g_wd_taken_callers;  // under g_sf_mu: other callers whose draws took a token
 
@@ -708,6 +704,14 @@ bool safe_read(std::uint64_t va, void* out, std::size_t n) {
                              std::memory_order_relaxed);
     return ok;
 }
+
+// Something being recorded takes the texture of this descriptor (the scene's
+// copy is made where a draw of its view does: engine/scene_copy.h).
+inline void texture_taken(const void* words) {
+    std::uint32_t first;
+    std::memcpy(&first, words, 4);
+    scene_copy::read(first);
+}
 int tid() {
     static thread_local int t = static_cast<int>(host_thread_id());
     return t;
@@ -746,7 +750,7 @@ struct alignas(16) GxRec {
     std::int32_t sc[4] = {};
     std::uint64_t raster = 0;
     std::uint32_t blend_id = 0, ds_id = 0, raster_id = 0;  // engine/gx_state.h, at the call
-    std::uint32_t frame = 0;  // hle_gnm_flip_calls at the call
+    std::uint32_t frame = 0;  // hle_gnm_call_frame at the call
     bool gbuffer = false;  // restyled kGxDrawGbuffer at the call
     std::uint8_t style = 0;  // the plugin's style at the call (gx_draw_style_now)
     // The vertex-stage program's object (the domain shader's in a
@@ -1315,12 +1319,8 @@ shaders_done:
     // The colour targets' write masks from the blend state's description
     // (engine/gx_state.h): what GX encoded the word from - and a plugin's
     // restyled copy of it (kGxDrawDepthOnly writes no colour), which the
-    // word knows nothing of. The compare mode keeps the word and checks the
-    // two against each other (render.cpp compare_gx_state).
-    if (gx_state_mode() == 1) {
-        std::uint32_t m = 0;
-        if (gx_blend_target_mask(r.blend_id, &m)) in.target_mask = m;
-    }
+    // word knows nothing of.
+    if (std::uint32_t m = 0; gx_blend_target_mask(r.blend_id, &m)) in.target_mask = m;
     for (int t = 0; t < 8; ++t) in.blend[t] = rd32(blend + 4 + 4 * static_cast<std::uint64_t>(t));
     std::memcpy(in.blend_const, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(s + 0x568)), sizeof(in.blend_const));
     for (int t = 0; t < 8; ++t) {
@@ -1830,6 +1830,7 @@ GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
             const int j = __builtin_ctzll(m);
             if (const std::uint64_t view = object(group + 0x80 + 8 * static_cast<std::uint64_t>(j), 0x30)) {
                 std::memcpy(s.obj_tex + j * 32, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + 0x10)), 32);
+                texture_taken(s.obj_tex + j * 32);
                 s.obj_tex_set |= 1ull << j;
                 s.obj_tex_id[j] = g_view_check ? check_object_words(view, s.obj_tex + j * 32, 0) : gx_object_id(view);
                 if (gxvk::census()) gxvk::census_view_bound(view, 3);
@@ -2547,10 +2548,7 @@ void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDraw
     o.blend_id = ids[0];
     o.depth_stencil_id = ids[1];
     o.raster_id = ids[2];
-    if (gx_state_mode() == 1) {
-        std::uint32_t m = 0;
-        if (gx_blend_target_mask(o.blend_id, &m)) in.target_mask = m;
-    }
+    if (std::uint32_t m = 0; gx_blend_target_mask(o.blend_id, &m)) in.target_mask = m;
 }
 
 // The hooks' texture swaps on a GX draw's records, before they are packed:
@@ -2586,6 +2584,7 @@ void apply_draw_swaps(const draw_hooks::Edits& e, const GxRec& r, GxDrawRecords&
             continue;
         }
         std::memcpy(s->obj_tex + w.slot * 32, words, sizeof words);
+        texture_taken(words);
         s->obj_tex_id[w.slot] = w.id;
         o.edited |= draw_hooks::kEditedSwap;
         draw_hooks::count_swapped(draw_hooks::kGx);
@@ -2722,7 +2721,7 @@ bool native_draw_call(GxRec& r) {
         slot.draw.packed = std::move(packed);
         slot.state.store(2, std::memory_order_release);
         g_native_slot_pending.add();
-        if (gxvk_lists::pool()) gxvk_lists::draw_stored(id, r.ctx, token_va, feed);  // stage 4b.1a's pool looks ahead at it
+        if (gxvk_lists::pool()) gxvk_lists::draw_stored(id, r.ctx, token_va, feed);  // the pool commits it ahead
         prefetch_next_slot();
     } else {
         g_native_overflow.fetch_add(1, std::memory_order_relaxed);
@@ -2747,26 +2746,13 @@ bool native_draw_call(GxRec& r) {
     return true;
 }
 
-// BBHOST_GX_NATIVE_COPIES=0 (checks): the GX buffer-copy passes dispatch their
-// compute copies as before. =2 (checks) writes the copy token and still runs
-// the pass, so the host copy lands just before the compute one. By default, with native draws on, a call of either
-// pass writes a copy token where its compute packets would go and records its
+// A call of either of GX's buffer-copy passes writes a copy token where its
+// compute packets would go and records its
 // copies; at the token the command processor runs them (host_gpu_copy_guest)
 // in the same place in the command stream: a render-target source as an image
 // copy, other memory as buffer copies. The pass
 // does not run: the compute stage's bindings, their caches and the register
 // file keep what they had, and no range table is allocated.
-const int g_native_copies = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_COPIES");
-    return e ? std::atoi(e) : 1;
-}();
-// BBHOST_GX_COPY_KINDS=batch or single (checks): replace only that pass.
-const int g_copy_kinds = [] {
-    const char* e = std::getenv("BBHOST_GX_COPY_KINDS");
-    if (e && std::strcmp(e, "batch") == 0) return 1;
-    if (e && std::strcmp(e, "single") == 0) return 2;
-    return 3;
-}();
 struct GuestCopy {
     std::uint64_t dst;
     std::uint64_t src;
@@ -2775,7 +2761,8 @@ struct GuestCopy {
     // A whole texture copied (CopyResource): the generations of the textures
     // whose memory the copy starts at, 0 for anything else (host_gpu_copy_guest).
     std::uint64_t src_gen = 0, dst_gen = 0;
-    // BBHOST_GXVK_COPYBACK_CHECK: the upload heap's hand-outs so far as the GX thread recorded the copy-back.
+    // A copy-back (BBHOST_GXVK_COPYBACK_CHECK): the upload heap's hand-outs so far as the GX thread recorded it.
+    // CopyResource: whose view's copy of the scene it is (engine/scene_copy.h); 0: nobody's.
     std::uint64_t seq = 0;
     // Stage 4b.3a(i) (BBHOST_GXVK_HOMES, host/cb_capture.h): the copy-back's bytes captured at the resolve - its place in
     // the captures' ring and the piece the batch's captures are in (cb_capture::kNone: not captured).
@@ -2832,21 +2819,19 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
     // source): the CPU is done with them, which the buffer shadow's mirrors
     // over them wait for (host_gpu_shadow_gx_settled) - but for a constant
     // buffer's, which the shadow never heard of.
-    std::uint64_t cb_dst[4] = {};  // the first 256 copies': whether a constant buffer is their destination (asked once)
+    static thread_local std::vector<buffers_at::Word> to;  // each copy's destination, by where its memory starts
     if (kind == kCopyBuffers) {
         const std::uint64_t entries = f[2];
         const std::uint32_t count = static_cast<std::uint32_t>(f[1]);
-        for (std::uint32_t i = 0; entries && i < count; ++i) {
+        to.resize(entries ? count : 0);
+        for (std::uint32_t i = 0; i < to.size(); ++i) {
             const std::uint64_t e = entries + 0x18ull * i;
-            const bool cbuf = gx_constant_buffer_at(rd64(e));
-            if (cbuf && i < 256) cb_dst[i >> 6] |= std::uint64_t{1} << (i & 63);
-            if (!cbuf) host_gpu_shadow_gx_settled(rd64(e + 8), rd32(e + 0x10));
+            to[i] = gx_buffer_at(rd64(e));
+            if (!buffers_at::constant(to[i])) host_gpu_shadow_gx_settled(rd64(e + 8), rd32(e + 0x10));
         }
-    } else if (!gx_constant_buffer_at(f[4])) {
+    } else if (!buffers_at::constant(gx_buffer_at(f[4]))) {
         host_gpu_shadow_gx_settled(f[2], f[0] & 0xffffffffull);
     }
-    if (!g_native_copies) return 0;
-    if (!(g_copy_kinds & (kind == kCopyBuffers ? 1 : 2))) return 0;
     const std::uint64_t cb = f[5];
     std::vector<GuestCopy> copies;
     if (kind == kCopyBuffers) {
@@ -2862,15 +2847,17 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
             copies.back().seq = seq;
             if (classes) {
                 GuestCopy& c = copies.back();
-                const bool cbuf = i < 256 ? ((cb_dst[i >> 6] >> (i & 63)) & 1) != 0 : gx_constant_buffer_at(c.dst);
-                GxResourceInfo info;
-                const bool dyn_vi = !cbuf && c.bytes && gx_resource_at(c.dst, c.bytes, &info) && info.type == 1 && info.alive &&
-                                    c.dst >= info.memory && info.usage == 2 && (info.bind & 3) && !(info.bind & ~3);
-                c.dst_class = dyn_vi ? 1 : 2;
+                bool rewritten = buffers_at::rewritten_vertices(to[i], c.bytes);
+                // (No buffer starts there: it may lie inside one.)
+                if (GxResourceInfo info; !to[i] && c.bytes && gx_resource_at(c.dst, c.bytes, &info) && info.memory != c.dst)
+                    rewritten = buffers_at::rewritten_vertices(buffers_at::word_of(info.alive, info.type, info.usage, info.bind, info.bytes), c.bytes);
+                c.dst_class = rewritten ? 1 : 2;
             }
         }
     } else {
         GuestCopy one{f[4], f[2], ((f[0] >> 2) & 0xffffffffull) * 4};
+        scene_copy::read(static_cast<std::uint32_t>(one.src >> 8));
+        one.seq = scene_copy::copied(one.dst);
         // CopyResource of two textures reaches here as their memory: name both,
         // so the command processor copies their images by identity.
         if (const std::uint64_t sg = whole_texture_gen(one.src, one.bytes)) {
@@ -2915,100 +2902,28 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
         g_copies[id] = std::move(copies);
     }
     g_copy_tokens.fetch_add(1, std::memory_order_relaxed);
-    return g_native_copies == 2 ? 0 : 1;
-}
-
-// GX's fills as fill tokens. 0x2ab5380(ctx, resource, offset,
-// bytes, value*) is the fill primitive (a 16-byte value over
-// resource memory + offset, through the fill shader and one dispatch): the
-// depth-stencil clear pass fills HTILE with it, the colour clear fills a
-// whole resource with it. 0x2ab4ef0(ctx, view, resource, value*) clears the
-// view's slices otherwise, one dispatch a slice over the subresource's bytes
-// (0x2abaf60 gives their offset and size from the resource's layout, and is
-// called here for the same numbers). Each call writes one token and records
-// its fills; the command processor runs host_gpu_fill at the token - the
-// same work the fill recogniser did after walking the dispatch, without the
-// dispatch, its scratch memcpy, the shader bind or the compute pipeline.
-// BBHOST_GX_NATIVE_FILLS=0 runs the methods as before.
-struct GuestFill {
-    std::uint64_t va;
-    std::uint64_t bytes;
-    float rgba[4];
-    // The clear pass's depth and stencil, where the
-    // fill primitive's tokens take DB_DEPTH_CLEAR / DB_STENCIL_CLEAR at the CP.
-    bool clear_known = false;
-    std::uint32_t depth_clear = 0, stencil_clear = 0;
-    // A depth target without HTILE (the clear pass's quad wrote it): `va` is
-    // the depth surface, rgba[0] the HTILE word for the depth.
-    bool depth_target = false;
-};
-const bool g_native_fills = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_FILLS");
-    return !e || e[0] != '0';
-}();
-std::mutex g_fills_mu;
-std::unordered_map<std::uint64_t, std::vector<GuestFill>> g_fills;  // by token id, until the CP walks the token
-std::atomic<std::uint64_t> g_fill_calls{0}, g_fill_tokens{0}, g_fill_ranges{0}, g_fill_bytes{0}, g_fill_unmatched{0}, g_fill_unwritten{0},
-    g_fill_rtv_calls{0}, g_fill_rtv_whole{0}, g_fill_rtv_layout_failed{0};
-
-std::uint64_t fill_token(std::uint64_t ctx, std::vector<GuestFill>&& fills) {
-    if (g_gnm_sources) note_source(ctx + 0x10, rd64(ctx + 0x20), rd64(ctx + 0x18), kSourceCopy);
-    const std::uint64_t id = write_native_token(ctx, kGxFillMagic);
-    if (!id) {
-        g_fill_unwritten.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_fills_mu);
-        if (g_fills.size() > 65536) g_fills.clear();
-        g_fills[id] = std::move(fills);
-    }
-    g_fill_tokens.fetch_add(1, std::memory_order_relaxed);
     return 1;
 }
 
-// f: rdi ctx, rsi resource, rdx offset, rcx bytes, r8 value*.
-std::uint64_t native_fill(const std::uint64_t* f) {
-    if (!g_native_fills) return 0;
-    const std::uint64_t ctx = f[5], res = f[4], value = f[1];
-    const std::uint64_t memory = res ? rd64(res + 8) : 0;
-    if (!memory || !value) return 0;
-    GuestFill fill{};
-    fill.va = memory + static_cast<std::uint32_t>(f[3]);
-    fill.bytes = (f[2] + 15) & ~15ull;  // the dispatch covers whole 16-byte records
-    if (!safe_read(value, fill.rgba, sizeof(fill.rgba))) return 0;
-    g_fill_calls.fetch_add(1, std::memory_order_relaxed);
-    std::vector<GuestFill> fills{fill};
-    return fill_token(ctx, std::move(fills));
-}
-
-// BBHOST_GX_CLEAR_VIEWS: GX's clears as clear tokens in the view's own terms
-// (D3D11's ClearRenderTargetView and ClearDepthStencilView, which Dark Souls
-// III PC's GX calls through its wrappers 0x141920200 and 0x1419201a0). The
-// colour clear 0x2ab4ef0 and the depth-stencil clear 0x2ab5f50 are what
-// GX's immediate methods (0x2568630, 0x25685f0) call, and what the engine
-// calls itself in five places (0x2598c10, 0x2660670, 0x26635a0, 0x2690810,
-// 0x26f0530); every caller passes the view object + 0x10, its Gnm target
-// description. The token names the view - its registry id and the words a
-// draw binding it carries - and the value; the command processor clears the
-// image a draw binding that view draws into (host_gpu_clear_view), in stream
-// order. 0: the fill tokens as before (memory fills the renderer matches to a
-// target by address, HTILE and CMASK fills included). 1 (checks): both - the
-// clear token is resolved without clearing and the fill token that follows
-// reports what it did with the same clear (the exit report's `checked
-// against the fill path`). 2 (the default): the clear token alone; the
-// method's work (the fills, the depth-stencil quad) does not run. A view the
-// host cannot clear keeps the fill path (counted by reason).
-const int g_clear_views = [] {
-    const char* e = std::getenv("BBHOST_GX_CLEAR_VIEWS");
-    return e ? std::atoi(e) : 2;
-}();
+// GX's clears as clear tokens in the view's own terms (D3D11's
+// ClearRenderTargetView and ClearDepthStencilView, which Dark Souls III PC's
+// GX calls through its wrappers 0x141920200 and 0x1419201a0). The colour clear
+// 0x2ab4ef0 and the depth-stencil clear 0x2ab5f50 are what GX's immediate
+// methods (0x2568630, 0x25685f0) call, and what the engine calls itself in
+// five places (0x2598c10, 0x2660670, 0x26635a0, 0x2690810, 0x26f0530); every
+// caller passes the view object + 0x10, its Gnm target description. The token
+// names the view - its registry id and the words a draw binding it carries -
+// and the value; the command processor clears the image a draw binding that
+// view draws into (host_gpu_clear_view), in stream order. The method's own
+// work does not run: fills of the target's memory, or of its CMASK or HTILE,
+// a dispatch each (0x2ab5380 and 0x2ab4ef0's own a slice), and the quad that
+// writes depth and stencil. Nothing here reads what those write.
 std::mutex g_clear_views_mu;
 std::unordered_map<std::uint64_t, GpuClearView> g_clear_records;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_cv_calls[2] = {}, g_cv_tokens[2] = {}, g_cv_unwritten{0}, g_cv_unmatched{0}, g_cv_failed{0},
     g_cv_no_id{0}, g_cv_extent_from_resource{0}, g_cv_depth_differs{0}, g_cv_aspects[4] = {};
 std::mutex g_cv_refused_mu;
-std::map<std::string, std::uint64_t> g_cv_refused;  // fell back to the fill path, by reason
+std::map<std::string, std::uint64_t> g_cv_refused;  // clears not made, by reason
 
 // The view's extent at its mip: the registry's (gx_view_extent), else the
 // 2D texture it views (resource +0x2c / +0x2e, the holder's +0x44 / +0x46).
@@ -3023,15 +2938,18 @@ std::uint32_t clear_view_extent(std::uint64_t view, std::uint64_t res, std::uint
 }
 
 // Writes the clear token (the record first: the write can run the game's
-// refill, which can wait on the command processor). False keeps the fill
-// path: the host cannot clear this view, or there was no room.
+// refill, which can wait on the command processor). False: the clear is not
+// made - the view names no memory or has no format the host knows, so that no
+// draw can use it either, or there was no room; both counted.
 bool clear_view_token(std::uint64_t ctx, const GpuClearView& c) {
     g_cv_calls[c.depth ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
     if (!c.view_id) g_cv_no_id.fetch_add(1, std::memory_order_relaxed);
     const char* why = nullptr;
     if (!host_gpu_clear_view_resolvable(c, &why)) {
         std::lock_guard<std::mutex> lk(g_cv_refused_mu);
-        if (g_cv_refused.size() < 64) ++g_cv_refused[std::string(c.depth ? "depth: " : "colour: ") + why];
+        if (g_cv_refused.size() < 64 && ++g_cv_refused[std::string(c.depth ? "depth: " : "colour: ") + why] == 1)
+            host_log("gx-clear: the %s clear of view %u (words %08x %08x %08x) not made: %s", c.depth ? "depth" : "colour", c.view_id,
+                     c.depth ? c.z_info : c.color[0], c.depth ? c.z_read_base : c.color[3], c.depth ? c.depth_size : c.color[4], why);
         return false;
     }
     if (g_gnm_sources) note_source(ctx + 0x10, rd64(ctx + 0x20), rd64(ctx + 0x18), kSourceCopy);
@@ -3051,22 +2969,19 @@ bool clear_view_token(std::uint64_t ctx, const GpuClearView& c) {
     return true;
 }
 
-// The colour clear's view: f is 0x2ab4ef0's frame (rdi ctx, rsi the view's
-// Gnm render target = view + 0x10, rdx resource, rcx value*).
-bool clear_rtv_view(const std::uint64_t* f) {
+// The colour clear: f is 0x2ab4ef0's frame (rdi ctx, rsi the view's Gnm
+// render target = view + 0x10, rdx resource, rcx value*).
+std::uint64_t native_clear_rtv(const std::uint64_t* f) {
     const std::uint64_t ctx = f[5], rt = f[4], res = f[3], value = f[2];
-    if (!ctx || !rt || !value) return false;
+    if (!ctx || !rt || !value) return 0;
     GpuClearView c;
     const std::uint64_t view = rt - 0x10;
     c.view_id = gx_object_id(view);
     for (int k = 0; k < 5; ++k) c.color[k] = rd32(rt + 4 * static_cast<std::uint64_t>(k));
-    c.mip = rd32(rt + 0x34);
-    c.first_slice = rd32(rt + 0x38);
-    c.slices = rd32(rt + 0x3c);
     c.fast_clear = (rd32(rt + 0x10) >> 13) & 1;  // CB_COLOR_INFO.FAST_CLEAR: what 0x1486d60 reads
-    c.extent = clear_view_extent(view, res, c.mip);
+    c.extent = clear_view_extent(view, res, rd32(rt + 0x34));  // (the view's level)
     c.gen = static_cast<std::uint32_t>(gx_view_gen(view));
-    if (!safe_read(value, c.rgba, sizeof(c.rgba))) return false;
+    if (!safe_read(value, c.rgba, sizeof(c.rgba))) return 0;
     // A CMASK fast clear ignores the value on the console: the tiles read as
     // the clear words GX keeps per bound slot (ctx+0xb658, 0x2ad1f80). Said
     // for the first few, to see whether the two ever differ.
@@ -3079,7 +2994,8 @@ bool clear_rtv_view(const std::uint64_t* f) {
                  c.view_id, static_cast<ull>(static_cast<std::uint64_t>(c.color[0]) << 8), c.color[4], c.rgba[0], c.rgba[1], c.rgba[2],
                  c.rgba[3], words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
     }
-    return clear_view_token(ctx, c);
+    clear_view_token(ctx, c);
+    return 1;
 }
 
 // hle_gx_depth_clear_rect_next's request, for this thread's next depth clear.
@@ -3090,13 +3006,13 @@ struct ClearRect {
 thread_local ClearRect t_clear_rect;
 std::atomic<std::uint64_t> g_cv_rects_refused{0};
 
-// The depth-stencil clear's view: f is 0x2ab5f50's frame (rdi ctx, rsi the
-// view's Gnm depth target = view + 0x10, rdx resource, rcx stencil, r8
-// flags: 1 depth, 2 stencil; the depth in xmm0, which the prologue stub
-// saved 136 bytes below the frame).
-bool clear_dsv_view(const std::uint64_t* f) {
+// The depth-stencil clear: f is 0x2ab5f50's frame (rdi ctx, rsi the view's
+// Gnm depth target = view + 0x10, rdx resource, rcx stencil, r8 flags: 1
+// depth, 2 stencil; the depth in xmm0, which the prologue stub saved 136 bytes
+// below the frame).
+std::uint64_t native_clear_dsv(const std::uint64_t* f) {
     const std::uint64_t ctx = f[5], rt = f[4], res = f[3];
-    if (!ctx || !rt) return false;
+    if (!ctx || !rt) return 0;
     GpuClearView c;
     c.depth = true;
     const std::uint64_t view = rt - 0x10;
@@ -3106,7 +3022,6 @@ bool clear_dsv_view(const std::uint64_t* f) {
     c.z_read_base = rd32(rt + 8);
     c.depth_size = rd32(rt + 0x18);
     c.depth_view = rd32(rt + 0x20);
-    c.htile_base = rd32(rt + 0x24);
     c.htile = (c.z_info >> 29) & 1;                   // DB_Z_INFO.TILE_SURFACE_ENABLE (0x1472730)
     c.tile_stencil_off = (c.stencil_info >> 29) & 1;  // DB_STENCIL_INFO.TILE_STENCIL_DISABLE (0x1472750)
     c.stencil = static_cast<std::uint32_t>(f[2]) & 0xff;
@@ -3125,33 +3040,25 @@ bool clear_dsv_view(const std::uint64_t* f) {
         c.rect[2] = t_clear_rect.w;
         c.rect[3] = t_clear_rect.h;
         t_clear_rect.w = 0;
-        if (!clear_view_token(ctx, c)) {
-            g_cv_rects_refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        return true;
+        if (!clear_view_token(ctx, c)) g_cv_rects_refused.fetch_add(1, std::memory_order_relaxed);
+        return 1;
     }
     // GX's own pass builds HTILE from the output merger's depth clear, and
     // its quad (no HTILE) writes the argument.
     if (c.htile && c.om_depth != c.depth_value) g_cv_depth_differs.fetch_add(1, std::memory_order_relaxed);
     g_cv_aspects[c.flags].fetch_add(1, std::memory_order_relaxed);
-    return clear_view_token(ctx, c);
+    clear_view_token(ctx, c);
+    return 1;
 }
 
-// BBHOST_GX_COUNT_COPIES: GX's CopyStructureCount (0x2568be0) as a count
+// GX's CopyStructureCount (0x2568be0) as a count
 // copy token - D3D11's CopyStructureCount, which copies a UAV's hidden count
 // into a buffer. GX keeps the count in the word past the UAV's records
 // (buffer memory + size - 8) and copied it with a DMA_DATA packet (4 bytes,
 // into the destination at the offset), which the command processor found to
 // be a counter word's and copied on the GPU's timeline. The token names the
 // two buffers; the command processor makes the same copy at the token
-// (hle_gnm_count_copy). 0: the packet as before; 1 (checks): both, and the
-// packet that follows is compared with the token; 2 (the default): the token
-// alone.
-const int g_count_copies = [] {
-    const char* e = std::getenv("BBHOST_GX_COUNT_COPIES");
-    return e ? std::atoi(e) : 2;
-}();
+// (hle_gnm_count_copy).
 struct CountCopy {
     std::uint64_t dst = 0, src = 0;
 };
@@ -3162,7 +3069,6 @@ std::atomic<std::uint64_t> g_cc_calls{0}, g_cc_tokens{0}, g_cc_refused{0}, g_cc_
 // f: rdi ctx, rsi -, rdx the destination buffer's holder, rcx the byte offset,
 // r8 the UAV view (+0x08 its buffer's holder: memory +0x20, size +0x30).
 std::uint64_t native_count_copy(const std::uint64_t* f) {
-    if (!g_count_copies) return 0;
     const std::uint64_t ctx = f[5], dst_holder = f[3], uav = f[1];
     const std::uint32_t offset = static_cast<std::uint32_t>(f[2]);
     g_cc_calls.fetch_add(1, std::memory_order_relaxed);
@@ -3187,51 +3093,10 @@ std::uint64_t native_count_copy(const std::uint64_t* f) {
         return 0;
     }
     g_cc_tokens.fetch_add(1, std::memory_order_relaxed);
-    if (g_count_copies != 2) return 0;
     // The method's own bookkeeping after its packet: the command buffer's
     // flush (its resource-usage marks write nothing a token draw reads).
     hle_call_guest(guest_fn(0x2aaf700), ctx + 0x10);
     return 1;
-}
-
-// f: rdi ctx, rsi view, rdx resource, rcx value*. A view over the whole
-// resource (0x1486d60 nonzero) fills it through 0x2ab5380, which the hook
-// above takes; the per-slice path is taken here.
-std::uint64_t native_clear_rtv(const std::uint64_t* f) {
-    if (g_clear_views && clear_rtv_view(f) && g_clear_views == 2) return 1;
-    if (!g_native_fills) return 0;
-    const std::uint64_t ctx = f[5], view = f[4], res = f[3], value = f[2];
-    if (!view || !res || !value) return 0;
-    if (hle_call_guest<std::int64_t>(guest_fn(0x1486d60), view) & 0xff) {
-        g_fill_rtv_whole.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
-    const std::uint32_t dim = rd32(view + 0x30);
-    if (dim - 1 > 7) return 0;  // the method does nothing either
-    const std::uint32_t first_mip = rd32(view + 0x34), first_slice = rd32(view + 0x38), slices = rd32(view + 0x3c);
-    const std::uint32_t mips = rd32(res + 0x32) & 0xff;
-    const std::uint64_t memory = rd64(res + 8);
-    if (!memory || !mips || !slices || slices > 4096) return 0;
-    float rgba[4];
-    if (!safe_read(value, rgba, sizeof(rgba))) return 0;
-    std::vector<GuestFill> fills;
-    fills.reserve(slices);
-    for (std::uint32_t s = first_slice; s < first_slice + slices; ++s) {
-        const std::uint32_t subresource = first_mip + s * mips;
-        alignas(16) std::uint64_t off = 0, bytes = 0;
-        const std::int64_t rc = hle_call_guest<std::int64_t>(guest_fn(0x2abaf60), &off, &bytes, res, subresource, 0, 0);
-        if (rc & 0xffffffff) {
-            g_fill_rtv_layout_failed.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        GuestFill fill{};
-        fill.va = memory + off;
-        fill.bytes = bytes;
-        std::memcpy(fill.rgba, rgba, sizeof(rgba));
-        fills.push_back(fill);
-    }
-    g_fill_rtv_calls.fetch_add(1, std::memory_order_relaxed);
-    return fill_token(ctx, std::move(fills));
 }
 
 // The texture upload 0x2ab35e0(ctx, resource, data{ptr, row
@@ -3241,8 +3106,7 @@ std::uint64_t native_clear_rtv(const std::uint64_t* f) {
 // is the caller's, gone after the call) and the command processor copies
 // them into the image at the token (host_gpu_upload_region). 2D textures the
 // registry has a T# for (engine/gx_resources.h) only, so the surface can be
-// made at the token when the cache has none. BBHOST_GX_NATIVE_UPLOADS=0 runs
-// the method.
+// made at the token when the cache has none.
 struct GuestUpload {
     std::uint64_t base;
     std::uint32_t tsharp[8];
@@ -3250,10 +3114,6 @@ struct GuestUpload {
     std::uint64_t gen;  // the resource's generation at the call (0: not known)
     std::vector<std::uint8_t> data;
 };
-const bool g_native_uploads = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_UPLOADS");
-    return !e || e[0] != '0';
-}();
 std::mutex g_uploads_mu;
 std::unordered_map<std::uint64_t, GuestUpload> g_uploads;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_upload_calls{0}, g_upload_tokens{0}, g_upload_bytes{0}, g_upload_not_2d{0}, g_upload_no_tsharp{0},
@@ -3270,7 +3130,6 @@ bool dxgi_bc(std::uint32_t fmt, std::uint32_t* bytes_per_block) {
 }
 
 std::uint64_t native_upload(const std::uint64_t* f) {
-    if (!g_native_uploads) return 0;
     // rdi is the command buffer (ctx + 0x10): the method's bookkeeping and
     // dirty flags address it as such (ctx + 0xb478 is its +0xb468).
     const std::uint64_t ctx = f[5] - 0x10, res = f[4], desc = f[3], box = f[1];
@@ -3383,19 +3242,13 @@ std::uint64_t native_upload(const std::uint64_t* f) {
 // destination's type (8x8 groups for 2D); the box is clamped to the source
 // mip and the destination's room as the method clamps it. Taken for 1D and
 // 2D textures the registry has T#s for, with the same format (T# dfmt and
-// nfmt); anything else runs the method. BBHOST_GX_NATIVE_IMAGE_COPIES=0 runs
-// it always.
-const bool g_native_image_copies = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_IMAGE_COPIES");
-    return !e || e[0] != '0';
-}();
+// nfmt); anything else runs the method.
 std::mutex g_image_copies_mu;
 std::unordered_map<std::uint64_t, GpuImageCopy> g_image_copies;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_icopy_calls{0}, g_icopy_tokens{0}, g_icopy_not_2d{0}, g_icopy_no_tsharp{0}, g_icopy_format{0}, g_icopy_bad{0},
     g_icopy_unmatched{0}, g_icopy_unwritten{0};
 
 std::uint64_t native_copy_texture(const std::uint64_t* f) {
-    if (!g_native_image_copies) return 0;
     const std::uint64_t ctx = f[5], dst = f[4], src = f[7], box = f[9];
     const std::uint32_t dst_sub = static_cast<std::uint32_t>(f[3]), src_sub = static_cast<std::uint32_t>(f[8]);
     const std::uint32_t dst_x = static_cast<std::uint32_t>(f[2]), dst_y = static_cast<std::uint32_t>(f[1]);
@@ -3427,6 +3280,7 @@ std::uint64_t native_copy_texture(const std::uint64_t* f) {
         g_icopy_format.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    texture_taken(c.src_tsharp);
     {
         GxResourceInfo ri;
         if (gx_resource_at(d.memory, 1, &ri) && ri.memory == d.memory) c.dst_gen = ri.gen;
@@ -3886,6 +3740,24 @@ std::atomic<std::uint64_t> g_why[kWhys] = {};
 std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0}, g_buf_known{0}, g_buf_unknown{0}, g_vtx_known{0}, g_vtx_unknown{0};
 std::atomic<std::uint64_t> g_rt_by_gen{0}, g_rt_no_gen{0}, g_ctx_blocks{0}, g_taken{0}, g_tex_differs{0};
 
+// A texture binding without an id: a slot the shader names with no view bound
+// there and its T# empty, which reads zeros (counted apart), else one that goes
+// by its T#'s words (the first few logged).
+std::atomic<std::uint64_t> g_tex_none{0};
+void note_tex_no_id(int stage, int slot, std::uint64_t view, const std::uint8_t* rec) {
+    std::uint32_t w[8];
+    std::memcpy(w, rec, sizeof(w));
+    if (!view && !(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
+        g_tex_none.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (const std::uint64_t n = g_tex_by_words.fetch_add(1, std::memory_order_relaxed); n < 8) {
+        host_log("yebis: texture slot %d of the %s stage goes by its T#'s words %08x %08x %08x %08x: %s (flip %llu)", slot,
+                 stage ? "pixel" : "vertex", w[0], w[1], w[2], w[3], view ? "its view is not known, or has another T#" : "no view is bound there",
+                 static_cast<ull>(hle_video_flip_count()));
+    }
+}
+
 // A YEBIS shader object's table in GX's dialect, converted once: YEBIS's
 // shader objects are made at its start and kept, so a thread's few dozen
 // entries hold them; an entry is checked against the table it was made from.
@@ -4024,18 +3896,21 @@ Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::
         const int t = __builtin_ctzll(m);
         const std::uint8_t* rec = tex_win ? tex_win + 32 * t : reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(arr + 4ull * (kTexDw + 8u * t)));
         std::memcpy(s.obj_tex + 32 * t, rec, 32);
+        texture_taken(rec);
         s.obj_tex_set |= 1ull << t;
         // The view's id where the view bound there still holds this T#: stage 2's entry by id (texture_view_by_id).
         std::uint32_t id = 0;
-        if (const std::uint64_t view = rd64(srvs + 8ull * t)) {
+        const std::uint64_t view = rd64(srvs + 8ull * t);
+        if (view) {
             if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + kViewTsharp)), rec, 32) == 0) {
-                gx_yebis_view(view, &id, nullptr, nullptr);
+                gx_yebis_bound_view(view, 1, &id, nullptr, nullptr);
             } else {
                 g_tex_differs.fetch_add(1, std::memory_order_relaxed);
             }
         }
         s.obj_tex_id[t] = id;
-        (id ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
+        if (id) g_tex_by_id.fetch_add(1, std::memory_order_relaxed);
+        else note_tex_no_id(k, t, view, rec);
     }
     for (std::uint32_t m = smp; m; m &= m - 1) {
         const int t = __builtin_ctz(m);
@@ -4133,7 +4008,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
         if (!rtv || !(in.color[t][0] || in.color[t][4])) continue;
         std::uint64_t gen = 0;
         std::uint32_t extent = 0;
-        gx_yebis_view(rtv, nullptr, &extent, &gen);
+        gx_yebis_bound_view(rtv, 2, nullptr, &extent, &gen);
         if (gen) {
             in.color_gen[t] = static_cast<std::uint32_t>(gen);
             if (extent) in.color_extent[t] = extent;
@@ -4145,7 +4020,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
     if (const std::uint64_t dsv = rd64(ctx + kDsv)) {
         std::uint64_t gen = 0;
         std::uint32_t extent = 0;
-        gx_yebis_view(dsv, nullptr, &extent, &gen);
+        gx_yebis_bound_view(dsv, 3, nullptr, &extent, &gen);
         if (gen) {
             in.depth_gen = static_cast<std::uint32_t>(gen);
             if (extent) in.depth_extent = extent;
@@ -4173,13 +4048,13 @@ void report() {
     host_log("yebis: by identity (stage 7): %llu of %llu draws built as GX records (%llu drawn from them); not drawn (no records):%s",
              static_cast<ull>(g_why[kBuilt].load()), static_cast<ull>(total), static_cast<ull>(g_taken.load()),
              why.empty() ? " none" : why.c_str());
-    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu); constant buffers "
-             "as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, without one %llu; context "
-             "blocks %llu",
+    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu), of no view, an empty "
+             "T#, %llu; constant buffers as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, "
+             "without one %llu; context blocks %llu",
              static_cast<ull>(g_tex_by_id.load()), static_cast<ull>(g_tex_by_words.load()), static_cast<ull>(g_tex_differs.load()),
-             static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()), static_cast<ull>(g_vtx_known.load()),
-             static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()), static_cast<ull>(g_rt_no_gen.load()),
-             static_cast<ull>(g_ctx_blocks.load()));
+             static_cast<ull>(g_tex_none.load()), static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()),
+             static_cast<ull>(g_vtx_known.load()), static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()),
+             static_cast<ull>(g_rt_no_gen.load()), static_cast<ull>(g_ctx_blocks.load()));
 }
 }  // namespace yebis_obj
 
@@ -4537,55 +4412,12 @@ std::atomic<std::uint64_t> g_state_packets_skipped[kKinds] = {};
 // game's NOP whatever the mode (the flips' pacing, render/cporder 6e70f0e).
 // BBHOST_CP_DEAD_KEEP=<i,j,...> (a bisection aid) keeps the writers at those
 // places in the table writing; BBHOST_DECOMP_OFF=<name> keeps the game's code.
-//
-// BBHOST_GX_DEAD_WRITERS=1 hooks the game's versions instead (the 8.3(g)
-// measurement: a prologue hook costs several times what the packet does - two
-// soaks with them on were no better than two without, their p95 16.4 and 16.7
-// ms against 14.0 and 15.8); with it, and with the census below, the decomp
-// leaves the game's in place.
-const bool g_dead_writers = [] {
-    const char* e = std::getenv("BBHOST_GX_DEAD_WRITERS");
-    return e && e[0] == '1';
-}();
 const int g_dead_packets = [] {
     const char* e = std::getenv("BBHOST_CP_DEAD_PACKETS");
     return e && e[0] ? std::atoi(e) : 1;
 }();
 constexpr std::size_t kDeadWriterCount = kGnmDeadWriterCount;
-std::atomic<std::uint64_t> g_dead_calls[kDeadWriterCount] = {};
 
-// BBHOST_CP_WRITERS=1 (census, off by default): who calls the Gnm writers of
-// the packets the command processor walks without drawing from them - the
-// labels and waits, the cache actions, the embedded data, the occlusion
-// queries, the shader prefetch and the dead context-register writers above -
-// by return address. A prologue hook on each, so only for the census (tens of
-// millions of calls a tour); with it the dead writers are not patched, so the
-// census sees what the game writes.
-struct CensusWriter {
-    std::uint64_t va;
-    std::uint8_t n;
-    std::uint8_t bytes[20];
-    const char* what;
-};
-const CensusWriter kCensusWriters[] = {
-    {0x14778f0, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50}, "EVENT_WRITE_EOP"},
-    {0x1477b30, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50}, "WAIT_REG_MEM"},
-    {0x1478320, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x41, 0x89, 0xce}, "EVENT_WRITE_EOS"},
-    {0x14760c0, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x41, 0x89, 0xd7}, "embedded data"},
-    {0x1477660, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xd6, 0x41, 0x89, 0xf7}, "occlusion query"},
-    {0x2ab9850, 15, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10}, "gx_context_apply_pending_flags"},
-};
-constexpr std::size_t kCensusWriterCount = sizeof(kCensusWriters) / sizeof(kCensusWriters[0]);
-const bool g_cp_writers = [] {
-    const char* e = std::getenv("BBHOST_CP_WRITERS");
-    return e && e[0] == '1';
-}();
-// [writer] -> caller -> calls; the dead writers follow the census writers.
-std::mutex g_cp_writers_mu;
-std::map<std::uint64_t, std::uint64_t> g_cp_writer_callers[kCensusWriterCount + kDeadWriterCount];
-std::atomic<std::uint64_t> g_cp_writer_calls[kCensusWriterCount + kDeadWriterCount] = {};
-constexpr std::uint64_t kCensusIdBase = kKinds + kDeadWriterCount;  // hook ids past the dead writers'
-const char* cp_writer_name(std::size_t i) { return i < kCensusWriterCount ? kCensusWriters[i].what : gnm_dead_writer(i - kCensusWriterCount).what; }
 // The dwords each setter writes, for the report (the packet plus its marker).
 std::uint8_t state_packet_dwords(Kind id) {
     switch (id) {
@@ -4788,10 +4620,9 @@ std::set<std::uint64_t> g_sf_layouts_seen;  // under g_sf_mu
 // the layout's place in the builder's stage array or the SGPRs the wrapper
 // wrote, the shader's own uniform block (Gnm's constant-buffer slot 15, kept
 // in record slot 13: GX's records hold 14) placed in GX's tables ring when the
-// command processor takes it, the vertex buffers by their words through the
-// buffer shadow's mirror of Scaleform's mesh cache as before (or, with
-// BBHOST_SF_KNOWN_VERTEX=1, as memory whose bytes are known: written on the CPU
-// before the draw, reused after its fence). Nothing of Scaleform's is touched:
+// command processor takes it, the vertex buffers by their words as memory
+// whose bytes are known (written on the CPU before the draw, reused after its
+// fence: host/mw_native.h). Nothing of Scaleform's is touched:
 // no hook beyond the HAL draw's own, nothing on another thread.
 namespace sf_obj {
 enum Why : int { kBuilt, kNoPair, kVsTable, kPsTable, kRw, kCbTable, kCbSlot, kUniform, kCbOther, kSlotBusy, kWhys };
@@ -4841,6 +4672,7 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
     for (int t = 0; t < 32; ++t) {
         if (const std::uint32_t* w = words(u16(0x22 + 2 * t), 8)) {
             std::memcpy(s.obj_tex + 32 * t, w, 32);
+            texture_taken(w);
             s.obj_tex_set |= 1ull << t;
             // A plane Scaleform made (Texture::Initialize) by its view's id while the T# is the one it was made with;
             // a T# over a live GX texture (the game's own) by the id its first binding made; others by their words.
@@ -4897,7 +4729,7 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
             std::memcpy(o.vtx_rec[e], w, 16);
             o.vtx_valid |= static_cast<std::uint16_t>(1u << e);
             o.vtx_obj[e] = 0;
-            o.vtx_handle[e] = mw_native::sf_known_vertex() == 1 ? mw_native::kKnownHandle : 0;  // (0: the mirror's way)
+            o.vtx_handle[e] = mw_native::kKnownHandle;
         }
     }
     return kBuilt;
@@ -5682,6 +5514,37 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
     return true;
 }
 
+// The targets of a draw of the wrapper's own named by their resources, as GX's
+// and YEBIS's draws name theirs at the call: the wrapper has no view, but the
+// registry knows what lies at the memory its words name. The present draws into
+// the display's own buffers, which are no resource of GX's.
+std::atomic<std::uint64_t> g_wd_targets_named{0}, g_wd_targets_display{0}, g_wd_targets_unnamed{0};
+void wrapper_name_targets(GpuDrawInputs& in) {
+    const auto name = [](std::uint64_t base, std::uint32_t& gen) {
+        GxResourceInfo r;
+        if (gx_resource_at(base, 1, &r) && r.type >= 2) gen = static_cast<std::uint32_t>(r.gen);
+        (gen ? g_wd_targets_named : hle_video_is_display_buffer(base) ? g_wd_targets_display : g_wd_targets_unnamed)
+            .fetch_add(1, std::memory_order_relaxed);
+    };
+    for (int t = 0; t < 8; ++t)
+        if (in.color[t][0]) name(static_cast<std::uint64_t>(in.color[t][0]) << 8, in.color_gen[t]);
+    if (in.z_read_base) name(static_cast<std::uint64_t>(in.z_read_base) << 8, in.depth_gen);
+}
+
+// The gamma pass over the picture, not over the whole display buffer (host/screen_pass.h).
+// BBHOST_SCREEN_PASS=0: as the game draws it.
+void hold_to_picture(GpuDrawInputs& in) {
+    static const bool off = [] {
+        const char* e = std::getenv("BBHOST_SCREEN_PASS");
+        const bool is = e && e[0] == '0';
+        if (is) host_log("gx-wrapper: the last pass is drawn over the whole display buffer (BBHOST_SCREEN_PASS=0)");
+        return is;
+    }();
+    unsigned w = 0, h = 0;
+    if (off || !hle_video_picture(&w, &h) || !hle_video_is_display_buffer(static_cast<std::uint64_t>(in.color[0][0]) << 8)) return;
+    screen_pass::hold(in.vport_scissor, in.sc_mode_cntl_0, w, h);
+}
+
 // An emitter hook for a draw from a caller that is not a GX draw method (the
 // gamma pass, the present draw, whatever else emits through the wrapper): 0
 // not taken, 2 the token replaces the packet.
@@ -5734,6 +5597,8 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     d.stage[0].named = w->set[2];
     d.stage[1].named = w->set[1];
     wrapper_fill_state(*w, in);
+    wrapper_name_targets(in);
+    if (caller == kGammaPassDraw) hold_to_picture(in);
     in.complete = true;
     d.obj = GxDrawObjects{};
     d.obj.geometry = true;
@@ -5883,6 +5748,7 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
         const int j = __builtin_ctzll(m);
         const std::uint64_t view = rd64(st + 0x1ef0 + 8 * static_cast<std::uint64_t>(j));
         if (view && safe_read(view + 0x10, s.obj_tex + j * 32, 32)) {
+            texture_taken(s.obj_tex + j * 32);
             s.obj_tex_set |= 1ull << j;
             s.obj_tex_id[j] = gx_object_id(view);
         }
@@ -5918,7 +5784,7 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
     return true;
 }
 
-// BBHOST_GX_TOKEN_COUNTERS: the GPU particles' append/consume counters in
+// The GPU particles' append/consume counters in
 // the dispatch token, from the engine's objects. A shader that counts (bit 56
 // of its misc mask: ds_append / ds_consume in GDS) has each bound UAV's
 // hidden counter moved into GDS dword 8 + slot by GX's compute commit and
@@ -5929,15 +5795,12 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
 // -1 keeps the count the word holds), read by the commit at the call. So the
 // token carries {word, set to N or kept} for each, and the command processor
 // needs neither the moves nor its model of GDS.
-//   2 the token's counters; the moves are not written (their two call
-//     sites, in the commit and the post, are patched out). The only mode now:
-//     1 (the moves written and walked, the token's compared with them) and 0
-//     (the moves alone) bound the counters from DMA_DATA packets, which no
-//     list carries since nothing walks the command buffers - every counting
-//     dispatch ran with no counter. Any other value is said once
-//     (hle_gx_trace_arm) and taken as 2.
+// The moves are not written (their two call sites, in the commit and the
+// post, are patched out) where the DMA writer is ours. BBHOST_GX_TOKEN_COUNTERS'
+// old values (1 checked the tokens against the moves, 0 bound the counters from
+// them) are said once at the arm (hle_gx_trace_arm): nothing walks the command
+// buffers to feed them.
 const char* const g_token_counters_asked = std::getenv("BBHOST_GX_TOKEN_COUNTERS");
-const int g_token_counters = 2;
 std::atomic<std::uint64_t> g_tc_dispatches{0}, g_tc_counters{0}, g_tc_set{0}, g_tc_kept{0}, g_tc_no_view{0};
 bool g_gds_moves_nopped = false;  // the two moves are not written (hle_gx_trace_arm)
 // The UAV counters of a dispatch through GX's compute commit, into d (true
@@ -5966,7 +5829,7 @@ bool take_cs_counters(std::uint64_t ctx, const GxStageRecords& s, GpuDispatch& d
         (c.start == GpuDispatch::kGdsSet ? g_tc_set : g_tc_kept).fetch_add(1, std::memory_order_relaxed);
         g_tc_counters.fetch_add(1, std::memory_order_relaxed);
     }
-    d.gds_from_token = g_token_counters == 2;
+    d.gds_from_token = true;
     g_tc_dispatches.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -6068,7 +5931,6 @@ void write_cs_image(std::uint64_t cb, const ComputeWrapperState* w, bool indirec
 }
 
 constexpr std::uint64_t kYebisDispatchSite = 0x15fbd4a;  // yebis_gnm_dispatch's call of the dispatch emitter returns here
-void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded);
 int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     if (kind != kEmitDispatch && kind != kEmitDispatchQueue && kind != kEmitDispatchIndirect) return 0;
     GxCostTimer hook_timer(kCostDispatchHook);
@@ -6106,7 +5968,6 @@ int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     const unsigned loaded = (r.d.rsrc2 >> 1) & 0x1f;
     std::memcpy(r.d.user_data, t_cs_user.user, sizeof(r.d.user_data));
     for (unsigned k = loaded; k < 16; ++k) r.d.user_data[k] = 0;
-    if (caller == kYebisDispatchSite) check_yebis_dispatch(r.d.user_data, loaded);
     if (kind == kEmitDispatchIndirect) {
         r.d.indirect_va = w->indirect_base + (f[4] & 0xffffffff);
         r.d.dim[0] = r.d.dim[1] = r.d.dim[2] = 1;
@@ -6123,7 +5984,7 @@ int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         auto rec = std::make_shared<GxStageRecords>();
         CsRecordsMiss why = kCsMissShader;
         if (snapshot_cs_records(cb - 0x10, *rec, &why)) {
-            if (g_token_counters) take_cs_counters(cb - 0x10, *rec, r.d);
+            take_cs_counters(cb - 0x10, *rec, r.d);
             r.cs = std::move(rec);
             g_cs_records_taken.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -6198,22 +6059,13 @@ const GpuDispatch* dispatch_token_impl(std::uint64_t id) {
 // built with yebis_bind as the draws' stages are, the user data comes from
 // what it resolved, the windows and the 0x30 dwords go on the GPU's timeline
 // at the token (dispatch_token_impl), and the method does not run.
-//   2 as above. The only mode now: 1 (ours predicts, the game's method runs
-//     and its writers' user data is compared with ours) and 0 (the game's
-//     method) left the pass's tables to the constant engine's dumps, which the
-//     command processor counts and does not run - the passes read slots
-//     nobody filled. Any other value is said once (hle_gx_trace_arm) and
-//     taken as 2.
+// BBHOST_GX_YEBIS_DISPATCH's old values (1 the game's method run and its user
+// data compared with ours, 0 the game's method) are said once at the arm: the
+// constant engine's dumps they left the pass's tables to are not run.
 const char* const g_yebis_dispatch_asked = std::getenv("BBHOST_GX_YEBIS_DISPATCH");
-const int g_yebis_dispatch = 2;
-std::atomic<std::uint64_t> g_yd_native{0}, g_yd_game{0}, g_yd_refused{0}, g_yd_checked{0}, g_yd_slots{0}, g_yd_slots_differ{0};
-thread_local bool t_yd_predicted = false;
-thread_local std::uint32_t t_yd_user[16] = {};
-thread_local std::uint16_t t_yd_written = 0;
+std::atomic<std::uint64_t> g_yd_native{0}, g_yd_refused{0};
 
 std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
-    const int mode = g_yebis_dispatch;
-    if (!mode) return 0;
     const std::uint64_t ctx = f[5];
     const std::uint64_t state = ctx ? rd64(ctx + 0x28) : 0, cb = ctx ? rd64(ctx + 8) : 0;
     const std::uint64_t cs = state ? rd64(state + 0x158) : 0;
@@ -6224,15 +6076,6 @@ std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
     }
     std::uint64_t block[64] = {};
     auto work = std::make_shared<yebis_bind::Work>();
-    if (mode == 1) {
-        // Predict, without moving YEBIS's rings or marks: the game's build follows.
-        yebis_bind::build_stage(state, 0, cs + 0x28, count, block, *work, true);
-        std::memset(t_yd_user, 0, sizeof(t_yd_user));
-        t_yd_written = yebis_bind::user_data(state, 0, cs + 0x28, count, block, t_yd_user);
-        t_yd_predicted = true;
-        g_yd_game.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
     if (!yebis_bind::build_stage(state, 0, cs + 0x28, count, block, *work, false)) {
         // Refused part way (no room for the windows): the stage is half built,
         // which the game's builder cannot finish either - count it; the
@@ -6289,21 +6132,6 @@ std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
     return 1;
 }
 
-// BBHOST_GX_YEBIS_DISPATCH=1: the user data the game's writers set for the
-// YEBIS dispatch about to be tokenized, against what ours predicted.
-void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded) {
-    if (!t_yd_predicted) return;
-    t_yd_predicted = false;
-    g_yd_checked.fetch_add(1, std::memory_order_relaxed);
-    for (std::uint32_t k = 0; k < loaded && k < 16; ++k) {
-        if (!((t_yd_written >> k) & 1)) continue;
-        g_yd_slots.fetch_add(1, std::memory_order_relaxed);
-        if (user[k] == t_yd_user[k]) continue;
-        if (g_yd_slots_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
-            host_log("gx-dispatch: YEBIS's dispatch user data s[%u]: the game's writers 0x%08x, ours 0x%08x", k, user[k], t_yd_user[k]);
-        }
-    }
-}
 void report_state_packets() {
     std::uint64_t calls = 0, dwords = 0;
     std::string by_kind;
@@ -6325,36 +6153,6 @@ void report_state_packets() {
                  "no room for it)",
                  static_cast<ull>(g_cs_images.load()), static_cast<ull>(g_cs_images_failed.load()));
     }
-    std::uint64_t dead_calls = 0, dead_dwords = 0;
-    std::string dead_by;
-    for (std::size_t i = 0; i < kDeadWriterCount; ++i) {
-        const std::uint64_t n = g_dead_calls[i].load();
-        if (!n) continue;
-        dead_calls += n;
-        dead_dwords += n * gnm_dead_writer(i).dwords;
-        appendf(dead_by, " %s %llu;", gnm_dead_writer(i).what, static_cast<ull>(n));
-    }
-    if (dead_calls) {
-        host_log("gx-state: %llu dead packets not written (about %llu dwords, %.1f MiB):%s", static_cast<ull>(dead_calls),
-                 static_cast<ull>(dead_dwords), static_cast<double>(dead_dwords) * 4 / (1 << 20), dead_by.c_str());
-    }
-}
-
-// (BBHOST_CP_WRITERS) the packet writers' callers. What the dead writers
-// wrote is the decomp's report (decomp/gx/dead_packets.cpp).
-void report_cp_writers() {
-    if (!g_cp_writers) return;
-    std::lock_guard<std::mutex> lk(g_cp_writers_mu);
-    for (std::size_t i = 0; i < kCensusWriterCount + kDeadWriterCount; ++i) {
-        const std::uint64_t n = g_cp_writer_calls[i].load();
-        if (!n) continue;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> rows;
-        for (const auto& [caller, k] : g_cp_writer_callers[i]) rows.push_back({k, caller});
-        std::sort(rows.rbegin(), rows.rend());
-        std::string by;
-        for (std::size_t r = 0; r < rows.size() && r < 40; ++r) appendf(by, " 0x%llx %llu;", static_cast<ull>(rows[r].second), static_cast<ull>(rows[r].first));
-        host_log("cp-writers: %s: %llu calls from %zu callers:%s", cp_writer_name(i), static_cast<ull>(n), rows.size(), by.c_str());
-    }
 }
 
 void report_dispatch_tokens() {
@@ -6372,19 +6170,15 @@ void report_dispatch_tokens() {
         }
         host_log("gx-dispatch: compute records taken at %llu dispatches through GX's compute commit; not taken:%s",
                  static_cast<ull>(g_cs_records_taken.load()), missed.empty() ? " none" : missed.c_str());
-        if (g_yd_native.load() || g_yd_game.load() || g_yd_refused.load()) {
-            host_log("gx-dispatch: YEBIS's compute passes from YEBIS's state (BBHOST_GX_YEBIS_DISPATCH=%d): %llu as tokens with stage 0 "
-                     "built by ours, %llu left to the game's method and its constant engine (%llu checked against ours: %llu user-data "
-                     "slots, %llu differing), %llu refused (a table ours does not know, or no room for its windows)",
-                     g_yebis_dispatch, static_cast<ull>(g_yd_native.load()), static_cast<ull>(g_yd_game.load()),
-                     static_cast<ull>(g_yd_checked.load()), static_cast<ull>(g_yd_slots.load()), static_cast<ull>(g_yd_slots_differ.load()),
-                     static_cast<ull>(g_yd_refused.load()));
+        if (g_yd_native.load() || g_yd_refused.load()) {
+            host_log("gx-dispatch: YEBIS's compute passes from YEBIS's state: %llu as tokens with stage 0 built by ours, %llu refused (a "
+                     "table ours does not know, or no room for its windows)",
+                     static_cast<ull>(g_yd_native.load()), static_cast<ull>(g_yd_refused.load()));
         }
         if (g_tc_dispatches.load()) {
-            host_log("gx-dispatch: GPU particle counters taken with the token from the UAVs (BBHOST_GX_TOKEN_COUNTERS=%d): %llu counting "
-                     "dispatches, %llu counters (%llu set to an initial count, %llu kept), %llu UAV slots with no view; the moves through "
-                     "GDS %s",
-                     g_token_counters, static_cast<ull>(g_tc_dispatches.load()), static_cast<ull>(g_tc_counters.load()),
+            host_log("gx-dispatch: GPU particle counters taken with the token from the UAVs: %llu counting dispatches, %llu counters "
+                     "(%llu set to an initial count, %llu kept), %llu UAV slots with no view; the moves through GDS %s",
+                     static_cast<ull>(g_tc_dispatches.load()), static_cast<ull>(g_tc_counters.load()),
                      static_cast<ull>(g_tc_set.load()), static_cast<ull>(g_tc_kept.load()), static_cast<ull>(g_tc_no_view.load()),
                      g_gds_moves_nopped ? "not written" : "written");
         }
@@ -6410,72 +6204,9 @@ void report_dispatch_tokens() {
              callers.empty() ? " none;" : callers.c_str(), static_cast<ull>(g_ds_refused.load()), refused.empty() ? " none" : refused.c_str());
 }
 
-// The depth-stencil clear pass (0x2ab5f50: ctx, depth view, resource,
-// stencil, flags; the depth in xmm0, which the pass reads back from
-// ctx+0xb650): HTILE is filled with the clear word over the view's slices
-// and a quad writes the depth and stencil. The fill token carries the depth
-// and the stencil; the host's HTILE clear applies both at the target's next
-// draw, so the draw is not needed.
-std::uint64_t native_clear_pass(const std::uint64_t* f) {
-    if (g_clear_views && clear_dsv_view(f) && g_clear_views == 2) return 1;
-    if (!g_native_fills) return 0;
-    const std::uint64_t ctx = f[5], view = f[4], res = f[3];
-    if (!ctx || !view || !res) return 0;
-    const std::uint32_t stencil = static_cast<std::uint32_t>(f[2]) & 0xff;
-    float depth;
-    std::memcpy(&depth, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(ctx + 0xb650)), 4);
-    const auto scaled = static_cast<std::uint32_t>(std::floor(depth * 16383.0f));
-    const bool stencil_plane = (rd32(view + 4) >> 29) & 1;  // 0x1472750: byte 7 bit 5
-    const bool htile = (rd32(view) >> 29) & 1;              // 0x1472730: byte 3 bit 5
-    const std::uint32_t word = stencil_plane ? (((scaled << 4) & 0x3fff0) | (scaled << 18)) : (scaled << 18);
-    GuestFill fill{};
-    for (float& c : fill.rgba) std::memcpy(&c, &word, 4);
-    fill.clear_known = true;
-    std::memcpy(&fill.depth_clear, &depth, 4);
-    fill.stencil_clear = stencil;
-    if (htile) {
-        const std::uint64_t size = static_cast<std::uint64_t>(hle_call_guest<std::int64_t>(guest_fn(kHtileSizeGetter), view)) & 0xffffffff;
-        const std::uint32_t slice_start = rd32(view + 0x20) & 0x7ff, slice_max = (rd32(view + 0x20) >> 13) & 0x7ff;
-        const std::uint64_t base = static_cast<std::uint64_t>(rd32(view + 0x24)) << 8;
-        if (!size || !base) {
-            g_wd_clear_refused.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        std::uint64_t va = base;
-        if (slice_start) {
-            const std::uint32_t slices = slice_max + 1 - slice_start;
-            if (slices) va += (size / slices) * slice_start;
-        }
-        fill.va = va;
-        fill.bytes = (size + 15) & ~15ull;
-    } else {
-        // No HTILE: the pass only draws its quad, and only when asked to clear
-        // a plane the target has (0x2ab5f50: flags bit 0 depth, bit 1 stencil).
-        const std::uint32_t flags = static_cast<std::uint32_t>(f[1]);
-        const bool wanted = (flags & 1) || ((flags & 2) && stencil_plane);
-        const std::uint64_t base = static_cast<std::uint64_t>(rd32(view + 8)) << 8;  // DB_Z_READ_BASE
-        if (!base) {
-            g_wd_clear_refused.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        if (!wanted) {
-            g_wd_clear_nothing.fetch_add(1, std::memory_order_relaxed);
-            return 1;
-        }
-        fill.va = base;
-        fill.bytes = 0;
-        fill.depth_target = true;
-        g_wd_clear_no_htile.fetch_add(1, std::memory_order_relaxed);
-    }
-    std::vector<GuestFill> fills{fill};
-    if (!fill_token(ctx, std::move(fills))) return 0;
-    g_wd_clear_tokens.fetch_add(1, std::memory_order_relaxed);
-    return 1;
-}
-
 void report_wrapper_draws() {
-    if (!g_wd_taken[0].load() && !g_wd_taken[1].load() && !g_wd_taken[2].load() && !g_wd_skipped_depth.load() && !g_wd_clear_tokens.load() &&
-        !g_wd_refused.load() && !g_yebis_state_built.load()) return;
+    if (!g_wd_taken[0].load() && !g_wd_taken[1].load() && !g_wd_taken[2].load() && !g_wd_skipped_depth.load() && !g_wd_refused.load() &&
+        !g_yebis_state_built.load()) return;
     std::string others, taken;
     {
         std::lock_guard<std::mutex> lk(g_sf_mu);
@@ -6485,12 +6216,12 @@ void report_wrapper_draws() {
     host_log("gx-wrapper: other callers whose draws took a token:%s; YEBIS tokens completed from the wrapper's state %llu, state missing %llu",
              taken.empty() ? " none" : taken.c_str(), static_cast<ull>(g_yebis_state_built.load()), static_cast<ull>(g_yebis_state_missing.load()));
     host_log("gx-wrapper: draw tokens from the wrapper's state: gamma pass %llu, present %llu, refused (no programs) %llu, not written %llu; "
-             "passes skipped: depth decompress %llu, colour eliminate %llu; clear-pass tokens %llu (of them depth targets without HTILE %llu; "
-             "passes asked to clear nothing %llu, refused %llu); wrapper draws left on the packet path by caller:%s",
+             "passes skipped: depth decompress %llu, colour eliminate %llu; wrapper draws left on the packet path by caller:%s",
              static_cast<ull>(g_wd_taken[0].load()), static_cast<ull>(g_wd_taken[1].load()), static_cast<ull>(g_wd_refused.load()),
              static_cast<ull>(g_sf_unwritten.load()), static_cast<ull>(g_wd_skipped_depth.load()), static_cast<ull>(g_wd_skipped_colour.load()),
-             static_cast<ull>(g_wd_clear_tokens.load()), static_cast<ull>(g_wd_clear_no_htile.load()), static_cast<ull>(g_wd_clear_nothing.load()),
-             static_cast<ull>(g_wd_clear_refused.load()), others.empty() ? " none" : others.c_str());
+             others.empty() ? " none" : others.c_str());
+    host_log("gx-wrapper: the targets of those draws: named by their resource %llu, the display's own buffers %llu, neither %llu",
+             static_cast<ull>(g_wd_targets_named.load()), static_cast<ull>(g_wd_targets_display.load()), static_cast<ull>(g_wd_targets_unnamed.load()));
 }
 
 // Per-shader compiles: the GX shader creators
@@ -6509,23 +6240,7 @@ void note_shader_created(int creator, std::uint64_t va, std::uint32_t size) {
 // Returns nonzero when the host did the method's work; the stub then returns
 // to the method's caller without running it.
 GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
-    if (id >= kKinds) {
-        const std::size_t i = static_cast<std::size_t>(id - kKinds);
-        if (i < kDeadWriterCount) {
-            // A dead packet writer (BBHOST_GX_DEAD_WRITERS=1).
-            g_dead_calls[i].fetch_add(1, std::memory_order_relaxed);
-            return 1;
-        }
-        // A census writer (BBHOST_CP_WRITERS): who called it; it runs.
-        const std::size_t w = i - kDeadWriterCount;
-        if (w >= kCensusWriterCount + kDeadWriterCount) return 0;
-        g_cp_writer_calls[w].fetch_add(1, std::memory_order_relaxed);
-        const std::uint64_t caller = bn(f[6]);
-        std::lock_guard<std::mutex> lk(g_cp_writers_mu);
-        std::map<std::uint64_t, std::uint64_t>& m = g_cp_writer_callers[w];
-        if (m.size() < 1024 || m.count(caller)) ++m[caller];
-        return 0;
-    }
+    if (id >= kKinds) return 0;  // (no hook has such an id)
     if (id == kCreateHullShader) {
         note_shader_created(4, f[3], static_cast<std::uint32_t>(f[2]));
         gx_objects_watch_creator(const_cast<std::uint64_t*>(f));  // the object gets an id at the return
@@ -6549,7 +6264,6 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         clear_colour_cost(f);
         return 1;
     }
-    if (id == kFill) return native_fill(f);
     if (id == kClearRtv) return native_clear_rtv(f);
     if (id == kUploadTexture) return native_upload(f);
     if (id == kCopyTexture) return native_copy_texture(f);
@@ -6559,7 +6273,7 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         g_wd_skipped_depth.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
-    if (id == kDepthStencilClearPass) return native_clear_pass(f);
+    if (id == kDepthStencilClearPass) return native_clear_dsv(f);
     // A writer called from GX's methods as ours (decomp/gx/draw.cpp) has the
     // game's return address from the method here, as the range checks and
     // the compute commit's callers below know it.
@@ -6690,18 +6404,14 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         return;
     }
     g_arm_page = true;
-    // Plugin API 31's on_draw: the game's draws are offered while their state is descriptions.
-    if (gx_state_mode() == 0) {
-        draw_hooks::set_offered(false, "GX's draws carry their state as register words here (BBHOST_GX_STATE=0)");
-    } else {
-        draw_hooks::set_offered(true, nullptr);
-    }
+    // Plugin API 31's on_draw: the game's draws are offered (their state is descriptions).
+    draw_hooks::set_offered(true, nullptr);
     // GX's immediate methods and YEBIS's Gnm wrappers on the decomp list call
     // it themselves (decomp/gx/draw.cpp, decomp/yebis/gnm.cpp); no stub goes
     // over one that is placed.
     decomp_gx::g_yebis_draw_kind = kYebisDraw;
     decomp_gx::g_yebis_dispatch_kind = kYebisDispatch;
-    decomp_gx::g_yebis_dispatch_hooked = g_yebis_dispatch != 0;
+    decomp_gx::g_yebis_dispatch_hooked = true;
     decomp_gx::g_gx_hook_entry = host;
     auto* c = static_cast<std::uint8_t*>(page);
     int hooked = 0;
@@ -6709,8 +6419,6 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         if (id == kUpdateSubresource && !g_gx_cost_enabled && !g_watch_update && !g_upload_census && !gxvk::census() &&
             !gxvk::watch_writes() && !cb_capture::check_on())
             continue;
-        if (id == kCopyStructureCount && !g_count_copies) continue;
-        if (id == kYebisDispatch && !g_yebis_dispatch) continue;
         // Every hook the loop arms is one a draw or a dispatch is drawn through: needed (the start's check). Ours on the
         // decomp list stands for it (1, which calls gx_hook; 2, its compare stand-in).
         g_hooks_wanted.emplace_back(kKindName[id]);
@@ -6746,65 +6454,11 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         ++hooked;
         if (!ours) g_hooks_placed.emplace_back(kKindName[id]);
     }
-    // A prologue hook on one of the writers below (the dead writers, the
-    // census writers): its stub, then a jump to it over the prologue.
-    const auto hook_writer = [&](std::uint64_t bn_va, std::uint8_t n, const std::uint8_t* bytes, std::uint64_t id, const char* what) {
-        Hook h{};
-        h.va = bn_va;
-        h.n = n;
-        std::memcpy(h.bytes, bytes, sizeof(h.bytes));
-        const std::uint64_t va = g_slide + (h.va - kPreferredGuestSlide);
-        if (va < mem->slide || va + h.n > mem->slide + mem->size) return false;
-        auto* p = static_cast<std::uint8_t*>(guest_ptr(*mem, va));
-        if (std::memcmp(p, h.bytes, h.n) != 0) {
-            host_log("gx: the writer of %s at 0x%llx does not start with the expected prologue; not hooked", what, static_cast<ull>(h.va));
-            return false;
-        }
-        const std::uint8_t* stub = c;
-        c = emit_stub(c, id, host, va + h.n, h);
-        const std::uint64_t lo = va & ~0xfffull, hi = (va + h.n + 0xfff) & ~0xfffull;
-        if (!guest_protect_rwx(mem, lo, hi - lo)) return false;
-        const std::uint64_t dest = reinterpret_cast<std::uint64_t>(stub);
-        p[0] = 0xff;
-        p[1] = 0x25;
-        std::memset(p + 2, 0, 4);
-        std::memcpy(p + 6, &dest, 8);
-        std::memset(p + 14, 0xcc, h.n - 14u);
-        guest_protect_rx(mem, lo, hi - lo);
-        return true;
-    };
-    int dead = 0;
-    for (std::size_t i = 0; g_dead_writers && i < kDeadWriterCount; ++i) {
-        const GnmDeadWriter& w = gnm_dead_writer(i);
-        if (!w.dead) continue;  // written whatever the mode (prepareFlip's reservation)
-        if (hook_writer(w.bn, w.n, w.bytes, kKinds + i, w.what)) ++dead;
-    }
-    if (g_dead_writers) host_log("gx: %d of %zu dead packet writers hooked; their packets are not written", dead, kDeadWriterCount);
-    // BBHOST_CP_WRITERS: the census writers, and the dead writers unless hooked above - not the ones the decomp list
-    // keeps ours whatever it is asked (the packet writers bbhost draws from: DecompFunction::required).
-    int census = 0, ours = 0;
-    for (std::size_t i = 0; g_cp_writers && i < kCensusWriterCount + kDeadWriterCount; ++i) {
-        const bool is_dead = i >= kCensusWriterCount;
-        if (is_dead && g_dead_writers) continue;
-        const std::uint8_t* bytes = is_dead ? gnm_dead_writer(i - kCensusWriterCount).bytes : kCensusWriters[i].bytes;
-        const std::uint64_t bn_va = is_dead ? gnm_dead_writer(i - kCensusWriterCount).bn : kCensusWriters[i].va;
-        const std::uint8_t n = is_dead ? gnm_dead_writer(i - kCensusWriterCount).n : kCensusWriters[i].n;
-        if (decomp_placed_at(bn_va)) {
-            ++ours;
-            continue;
-        }
-        if (hook_writer(bn_va, n, bytes, kCensusIdBase + i, cp_writer_name(i))) ++census;
-    }
-    if (g_cp_writers) {
-        host_log("gx: BBHOST_CP_WRITERS: %d of %zu packet writers hooked for the census (callers in the exit report); %d stay ours", census,
-                 kCensusWriterCount + kDeadWriterCount, ours);
-    }
     // BBHOST_CP_DEAD_PACKETS: what the dead writers - ours, on the decomp list
     // (decomp/gx/dead_packets.cpp) - write. Nothing (every draw is a token),
     // and for the context registers only while no check asks for them; the
     // game's packets for the writers BBHOST_CP_DEAD_KEEP names and the ones the
-    // table keeps. With the
-    // census or the hooks above the decomp left the game's versions in place.
+    // table keeps.
     {
         const bool on = g_dead_packets;
         const GnmDeadMode dead = g_dead_packets == 2 ? GnmDeadMode::kPoison : GnmDeadMode::kNothing;
@@ -6821,7 +6475,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         // YEBIS's tables come from its own state (its binder and its compute
         // passes ours) and Gnmx's draws are tokens. Its waits stay the game's
         // packets - their callers NOP over them (decomp/gx/constant_engine.cpp).
-        const bool ce_dead = g_cs_packets_dead && yebis_bind::mode() == 1 && g_yebis_dispatch == 2;
+        const bool ce_dead = g_cs_packets_dead && yebis_bind::mode() == 1;
         gnm_ce_configure(ce_dead);
         host_log("gx: the constant engine's counter steps are %s",
                  ce_dead ? "not written (nothing dumps its RAM); its waits, RAM writes and dumps are written" : "written, as all its packets");
@@ -6839,7 +6493,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
                  kept ? (std::string("; ") + std::to_string(kept) + " kept writing by BBHOST_CP_DEAD_KEEP").c_str() : "",
                  on && !context_dead ? "; the context-register writers write theirs (BBHOST_GX_SKIP_STATE_PACKETS=0)" : "");
     }
-    // BBHOST_GX_TOKEN_COUNTERS=2: the counters ride in the dispatch tokens, so
+    // The counters ride in the dispatch tokens, so
     // the DMA_DATA moves through GDS around a counting dispatch are not
     // written - the commit's load and the post's store, each one call of the
     // DMA writer whose result nothing reads, which is ours
@@ -6847,7 +6501,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     // every compute-commit dispatch a token with its records (the defaults),
     // which is what carries them.
     {
-        const bool gds_dead = g_token_counters == 2 && g_ds_records_mode;
+        const bool gds_dead = g_ds_records_mode;
         gnm_dma_configure(gds_dead);
         g_gds_moves_nopped = gds_dead && gnm_dma_placed();
         if (gds_dead) {
@@ -6944,7 +6598,7 @@ void hle_gx_image_copy_token(std::uint64_t id) {
     host_gpu_copy_image_region(c);
 }
 
-bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src, bool* check) {
+bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src) {
     std::lock_guard<std::mutex> lk(g_count_copies_mu);
     const auto it = g_count_copy_records.find(id);
     if (it == g_count_copy_records.end()) {
@@ -6953,7 +6607,6 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
     }
     *dst = it->second.dst;
     *src = it->second.src;
-    *check = g_count_copies == 1;
     g_count_copy_records.erase(it);
     return true;
 }
@@ -6961,7 +6614,6 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
 void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h) {
     t_clear_rect = ClearRect{extent, x, y, w, h};
 }
-bool hle_gx_depth_clear_rects_work() { return g_clear_views == 2; }
 std::uint64_t hle_gx_depth_clear_rects_refused() { return g_cv_rects_refused.load(std::memory_order_relaxed); }
 
 void hle_gx_clear_token(std::uint64_t id) {
@@ -6975,12 +6627,6 @@ void hle_gx_clear_token(std::uint64_t id) {
         }
         c = it->second;
         g_clear_records.erase(it);
-    }
-    if (g_clear_views == 1) {
-        GpuClearViewResult expect;
-        host_gpu_clear_view(c, false, &expect);
-        host_gpu_clear_view_check_begin(c, expect);
-        return;
     }
     if (!host_gpu_clear_view(c, true) && g_cv_failed.fetch_add(1, std::memory_order_relaxed) < 8) {
         host_log("gx-clear: the %s clear of view %u (words %08x %08x %08x) found no image to clear", c.depth ? "depth" : "colour", c.view_id,
@@ -7026,30 +6672,6 @@ void hle_gx_upload_token(std::uint64_t id) {
     host_gpu_upload_region(up.base, up.tsharp, up.gen, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
 }
 
-void hle_gx_fill_token(std::uint64_t id) {
-    std::vector<GuestFill> fills;
-    {
-        std::lock_guard<std::mutex> lk(g_fills_mu);
-        const auto it = g_fills.find(id);
-        if (it == g_fills.end()) {
-            g_fill_unmatched.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        fills = std::move(it->second);
-        g_fills.erase(it);
-    }
-    for (const GuestFill& fl : fills) {
-        g_fill_ranges.fetch_add(1, std::memory_order_relaxed);
-        g_fill_bytes.fetch_add(fl.bytes, std::memory_order_relaxed);
-        if (fl.depth_target) {
-            std::uint32_t word;
-            std::memcpy(&word, &fl.rgba[0], 4);
-            host_gpu_depth_clear(fl.va, word, fl.stencil_clear);
-            continue;
-        }
-        host_gpu_fill(fl.va, fl.bytes, fl.rgba, fl.clear_known ? fl.depth_clear : 0, fl.clear_known ? fl.stencil_clear : 0);
-    }
-}
 
 void hle_gx_copy_token(std::uint64_t id) {
     std::vector<GuestCopy> copies;
@@ -7121,6 +6743,7 @@ void hle_gx_copy_token(std::uint64_t id) {
             refused = true;  // copies[i]: no version (or no renderer); not asked twice
         }
         const GuestCopy& c = copies[i++];
+        if (!c.back && !scene_copy::made(c.seq)) continue;  // the scene's copy, which no draw of its view reads
         ++ranges;
         bytes += c.bytes;
         if (!c.bytes ||
@@ -7332,31 +6955,24 @@ std::string hle_gx_scaleform_last() {
     return out;
 }
 
-// The exit report's line on GX's clears, fills and copies (the periodic
-// gx-fill / gx-copy lines stop at the last 100,000th draw).
+// The exit report's lines on GX's clears and copies (the periodic gx-copy
+// lines stop at the last 100,000th draw).
 void report_clears_and_copies() {
-    host_log("gx-clears-copies: fill calls %llu (colour clears by slice %llu, CMASK fast clears %llu), fill tokens %llu; buffer-copy calls %llu, "
-             "tokens %llu; image-copy calls %llu, tokens %llu; upload calls %llu, tokens %llu; depth-stencil clear-pass tokens %llu",
-             static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
-             static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_copy_calls.load()), static_cast<ull>(g_copy_tokens.load()),
-             static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_upload_calls.load()),
-             static_cast<ull>(g_upload_tokens.load()), static_cast<ull>(g_wd_clear_tokens.load()));
-    if (g_count_copies) {
-        host_log("gx-count-copy: BBHOST_GX_COUNT_COPIES=%d: CopyStructureCount calls %llu, tokens %llu, refused %llu, not written %llu, "
-                 "unmatched %llu", g_count_copies, static_cast<ull>(g_cc_calls.load()), static_cast<ull>(g_cc_tokens.load()),
-                 static_cast<ull>(g_cc_refused.load()), static_cast<ull>(g_cc_unwritten.load()), static_cast<ull>(g_cc_unmatched.load()));
-    }
-    if (!g_clear_views) return;
+    host_log("gx-copies: buffer-copy calls %llu, tokens %llu; image-copy calls %llu, tokens %llu; upload calls %llu, tokens %llu",
+             static_cast<ull>(g_copy_calls.load()), static_cast<ull>(g_copy_tokens.load()), static_cast<ull>(g_icopy_calls.load()),
+             static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()));
+    host_log("gx-count-copy: CopyStructureCount calls %llu, tokens %llu, refused %llu, not written %llu, unmatched %llu",
+             static_cast<ull>(g_cc_calls.load()), static_cast<ull>(g_cc_tokens.load()), static_cast<ull>(g_cc_refused.load()),
+             static_cast<ull>(g_cc_unwritten.load()), static_cast<ull>(g_cc_unmatched.load()));
     std::string refused;
     {
         std::lock_guard<std::mutex> lk(g_cv_refused_mu);
         for (const auto& [why, n] : g_cv_refused) appendf(refused, " %s %llu;", why.c_str(), static_cast<ull>(n));
     }
-    host_log("gx-clear: BBHOST_GX_CLEAR_VIEWS=%d: colour clears %llu (tokens %llu), depth-stencil clears %llu (tokens %llu); views the "
-             "registry did not see made %llu, extents from the resource %llu; depth clears by flags: none %llu, depth %llu, stencil %llu, "
-             "both %llu; HTILE clears whose argument differs from the output merger's depth %llu; kept on the fill path:%s not written "
-             "%llu, unmatched %llu, found no image %llu",
-             g_clear_views, static_cast<ull>(g_cv_calls[0].load()), static_cast<ull>(g_cv_tokens[0].load()), static_cast<ull>(g_cv_calls[1].load()),
+    host_log("gx-clear: colour clears %llu (tokens %llu), depth-stencil clears %llu (tokens %llu); views the registry did not see made "
+             "%llu, extents from the resource %llu; depth clears by flags: none %llu, depth %llu, stencil %llu, both %llu; HTILE clears whose "
+             "argument differs from the output merger's depth %llu; not made:%s no room %llu, unmatched %llu, found no image %llu",
+             static_cast<ull>(g_cv_calls[0].load()), static_cast<ull>(g_cv_tokens[0].load()), static_cast<ull>(g_cv_calls[1].load()),
              static_cast<ull>(g_cv_tokens[1].load()), static_cast<ull>(g_cv_no_id.load()), static_cast<ull>(g_cv_extent_from_resource.load()),
              static_cast<ull>(g_cv_aspects[0].load()), static_cast<ull>(g_cv_aspects[1].load()), static_cast<ull>(g_cv_aspects[2].load()),
              static_cast<ull>(g_cv_aspects[3].load()), static_cast<ull>(g_cv_depth_differs.load()), refused.empty() ? " none;" : refused.c_str(),
@@ -7389,7 +7005,6 @@ void hle_gx_scaleform_report() {
     report_wrapper_draws();
     report_dispatch_tokens();
     report_state_packets();
-    report_cp_writers();
     report_clears_and_copies();
 }
 const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id) { return dispatch_token_impl(id); }
@@ -7668,23 +7283,16 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
         }
         const double tokens = static_cast<double>(std::max<std::uint64_t>(1, g_native_tokens.load()));
         const auto per = [&](NativeCall c) { return static_cast<double>(g_native_call_dwords.load(c)) / tokens; };
-        host_log("gx-fill: fill calls %llu (colour clears by slice %llu, whole-resource %llu, layout refused %llu), tokens %llu, fills run %llu "
-                 "(%.1f MiB), tokens unmatched %llu, not written %llu%s",
-                 static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
-                 static_cast<ull>(g_fill_rtv_layout_failed.load()), static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_fill_ranges.load()),
-                 static_cast<double>(g_fill_bytes.load()) / (1 << 20), static_cast<ull>(g_fill_unmatched.load()),
-                 static_cast<ull>(g_fill_unwritten.load()), g_native_fills ? "" : " (BBHOST_GX_NATIVE_FILLS=0)");
         host_log("gx-upload: texture upload calls %llu, tokens %llu (%.1f MiB of rows), not 2D %llu, no T# in the registry %llu, refused %llu, "
-                 "unmatched %llu, not written %llu%s",
+                 "unmatched %llu, not written %llu",
                  static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()), static_cast<double>(g_upload_bytes.load()) / (1 << 20),
                  static_cast<ull>(g_upload_not_2d.load()), static_cast<ull>(g_upload_no_tsharp.load()), static_cast<ull>(g_upload_bad_args.load()),
-                 static_cast<ull>(g_upload_unmatched.load()), static_cast<ull>(g_upload_unwritten.load()), g_native_uploads ? "" : " (BBHOST_GX_NATIVE_UPLOADS=0)");
+                 static_cast<ull>(g_upload_unmatched.load()), static_cast<ull>(g_upload_unwritten.load()));
         host_log("gx-copy-image: texture copy calls %llu, tokens %llu, not 1D/2D %llu, no T# %llu, formats differ %llu, refused %llu, "
-                 "unmatched %llu, not written %llu%s",
+                 "unmatched %llu, not written %llu",
                  static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_icopy_not_2d.load()),
                  static_cast<ull>(g_icopy_no_tsharp.load()), static_cast<ull>(g_icopy_format.load()), static_cast<ull>(g_icopy_bad.load()),
-                 static_cast<ull>(g_icopy_unmatched.load()), static_cast<ull>(g_icopy_unwritten.load()),
-                 g_native_image_copies ? "" : " (BBHOST_GX_NATIVE_IMAGE_COPIES=0)");
+                 static_cast<ull>(g_icopy_unmatched.load()), static_cast<ull>(g_icopy_unwritten.load()));
         host_log("gx-upload: calls not taken by resource type: 1D %llu, 3D %llu, buffers %llu, other %llu", static_cast<ull>(g_upload_by_type[2].load()),
                  static_cast<ull>(g_upload_by_type[4].load()), static_cast<ull>(g_upload_by_type[1].load()),
                  static_cast<ull>(g_upload_by_type[0].load() + g_upload_by_type[5].load() + g_upload_by_type[6].load() + g_upload_by_type[7].load()));
@@ -7791,12 +7399,12 @@ bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, GxDrawObjects& obje
     return true;
 }
 
-// Stage 4b.1a's pool (host/gxvk_lists_pool.cpp): token `id`'s slot held for
-// reading (2 -> 3) while it is ready and still that token's - its inputs, its
-// objects (`objects`, records set: unpacked into the calling thread's own set
-// when packed, as the command processor's take does) - until
-// hle_gx_native_unpin. Null when it is not stored, taken or another token's.
-const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, GxDrawObjects* objects) {
+// Token `id`'s slot held for reading (2 -> 3) while it is ready and still that
+// token's - its inputs, its objects (`objects`, records set: unpacked into the
+// calling thread's own set when packed, as the command processor's take does)
+// - until hle_gx_native_unpin. Null when it is not stored, taken or another
+// token's.
+static const GpuDrawInputs* native_pin(std::uint64_t id, GxDrawObjects* objects) {
     NativeSlot& slot = native_slot(id);
     int expect = 2;
     if (!slot.state.compare_exchange_strong(expect, 3, std::memory_order_acquire, std::memory_order_relaxed)) return nullptr;
@@ -7817,12 +7425,12 @@ const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, GxDrawObjects* objects)
 }
 
 // Stage 4b.1b's pool (render.cpp lists_commit): token `id`'s slot held for
-// reading as hle_gx_native_pin holds it, its inputs copied into `in` with the
+// reading as native_pin holds it, its inputs copied into `in` with the
 // user data a token draw has at the take (hle_gx_native_copy's), its objects
 // into `objects` (records set as the take sets them). Null when it is not
 // stored, taken or another token's. Given back with hle_gx_native_unpin(id).
 const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in, GxDrawObjects& objects, bool* own_records) {
-    const GpuDrawInputs* stored = hle_gx_native_pin(id, &objects);
+    const GpuDrawInputs* stored = native_pin(id, &objects);
     if (!stored) return nullptr;
     // The records unpacked into this thread's own set: nothing of the slot is read after the copy.
     if (own_records) *own_records = !objects.records || (g_packed_records == 1) || (g_packed_records == 2 && native_slot(id).draw.packed);

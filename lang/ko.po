@@ -214,6 +214,9 @@ msgstr "파이프라인 %s."
 msgid "Not compiled alone (%s): vertex shaders that write LDS, which only run inside another stage (tessellation); they are compiled when the game draws them."
 msgstr "단독으로 컴파일되지 않음(%s): LDS에 쓰는 버텍스 셰이더는 다른 단계(테셀레이션) 안에서만 실행되므로, 게임이 그릴 때 컴파일됩니다."
 
+msgid "Not compiled alone (%s): domain shaders, the second half of a tessellated surface's; they are compiled with their first half when the game draws them."
+msgstr "단독으로 컴파일되지 않음(%s): 테셀레이션 표면의 뒷부분인 도메인 셰이더이므로, 게임이 그릴 때 앞부분과 함께 컴파일됩니다."
+
 msgid "Failed: %s"
 msgstr "실패: %s"
 

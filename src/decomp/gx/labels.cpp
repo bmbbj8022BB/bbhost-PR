@@ -1,7 +1,7 @@
 // Gnm's label, wait, inline-data, predication, indirect-buffer and counter
 // writers as our source (docs/decomp.md). Twelve small leaf methods of Gnm's
-// command buffers - every writer of a packet the command processor acts on,
-// besides our tokens, that the game calls - through which every completion
+// command buffers - every writer of a packet a host list carries, besides our
+// tokens, that the game calls - through which every completion
 // the game asks the GPU for is written, every wait it makes the GPU do on one
 // - GX's block pools and command arena, Map and its queries, YEBIS's drains
 // and compute utilities, Scaleform's fences, the compute ring's retirement,
@@ -18,9 +18,11 @@
 //   one's (0x148b430), the same code: the GPU waits until memory or a
 //   register compares as asked - 343k;
 // - WRITE_DATA (0x1473b80 to memory, 0x1473ce0 through L2 with a cache
-//   policy): dwords from the caller written inline - none in a tour;
+//   policy): dwords from the caller written inline - none in a tour, and
+//   counted as a packet not run should one come;
 // - SET_PREDICATION on an occlusion result, and cleared (0x1477570,
-//   0x1477600), with the command buffer's predication flag - none in a tour;
+//   0x1477600), with the command buffer's predication flag - none in a tour,
+//   and counted as not run too;
 // - INDIRECT_BUFFER on the compute command buffer (0x148b330,
 //   GXComputeQueue::Submit's) - 79;
 // - the draw engine's side of the constant engine's counters,
@@ -46,9 +48,8 @@
 // Leaves: entered straight from the game's code, they touch only the game's
 // memory. They are required (DecompFunction::required): the command processor
 // runs only what the host lists hold, so with the game's versions every label
-// and wait is lost and the game waits for ever - BBHOST_DECOMP=0,
-// BBHOST_DECOMP_OFF and the writers' census (BBHOST_CP_WRITERS=1, which
-// counts the callers of the game's other writers) leave them in place.
+// and wait is lost and the game waits for ever - BBHOST_DECOMP=0 and
+// BBHOST_DECOMP_OFF leave them in place.
 // BBHOST_DECOMP_COMPARE=1 runs the game's version of each in their place and
 // checks ours against every call (hosted).
 #include "core/thunk.h"
@@ -526,13 +527,7 @@ void report() {
 
 }  // namespace
 
-// Required: the census of who calls the packet writers (BBHOST_CP_WRITERS=1)
-// leaves these ours, and counts the callers of the writers that stay the game's.
 void decomp_gx_labels_add() {
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1')
-        host_log("decomp: BBHOST_CP_WRITERS=1: the %zu label and wait writers bbhost draws from stay ours; the census counts the "
-                 "callers of the game's other writers",
-                 static_cast<std::size_t>(kWriters));
     static void* const kOurs[kWriters] = {
         reinterpret_cast<void*>(&gnm_write_end_of_pipe_event),
         reinterpret_cast<void*>(&gnm_write_end_of_shader_event),

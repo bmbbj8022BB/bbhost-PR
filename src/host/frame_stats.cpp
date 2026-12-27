@@ -4,6 +4,7 @@
 #include "decomp/gx/render_queue.h"
 #include "engine/frame_rate.h"
 #include "hle/modules.h"
+#include "host/draw_runs.h"
 #include "host/gpu.h"
 #include "host/gxvk_lists.h"
 #include "host/perf_graphs.h"
@@ -101,7 +102,7 @@ void log_detail(const GpuStats& was, const GpuStats& now, const std::vector<doub
     std::uint64_t ps[kDrawPsCount];
     for (int i = 0; i < kDrawPsCount; ++i) ps[i] = now.draws_ps[i] - was.draws_ps[i];
     std::string why;
-    for (int k = 0; k < 16; ++k) {
+    for (int k = 0; k < kDrawFailSlots; ++k) {
         const std::uint64_t n = now.draw_fail_why[k] - was.draw_fail_why[k];
         const char* name = host_gpu_draw_fail_name(k);
         if (n && name) why += (why.empty() ? " (" : ", ") + std::string(name) + " " + std::to_string(n);
@@ -144,6 +145,7 @@ void log_detail(const GpuStats& was, const GpuStats& now, const std::vector<doub
         host_log("frame detail: dispatches %llu: lifted %llu, translated %llu", static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(lifted), static_cast<unsigned long long>(n - lifted));
     }
+    if (const std::string line = draw_runs::lately(); !line.empty()) host_log("frame detail: %s", line.c_str());
     constexpr std::size_t kPerLine = 100;  // 100 x " 16.67": well inside host_log's 1 KiB
     for (std::size_t at = 0; at < intervals_ms.size(); at += kPerLine) {
         std::string line;

@@ -75,6 +75,7 @@ KO = {
 "On %s: shaders %s; %s.": "%s에서: 셰이더 %s; %s.",
 "Pipelines %s.": "파이프라인 %s.",
 "Not compiled alone (%s): vertex shaders that write LDS, which only run inside another stage (tessellation); they are compiled when the game draws them.": "단독으로 컴파일되지 않음(%s): LDS에 쓰는 버텍스 셰이더는 다른 단계(테셀레이션) 안에서만 실행되므로, 게임이 그릴 때 컴파일됩니다.",
+"Not compiled alone (%s): domain shaders, the second half of a tessellated surface's; they are compiled with their first half when the game draws them.": "단독으로 컴파일되지 않음(%s): 테셀레이션 표면의 뒷부분인 도메인 셰이더이므로, 게임이 그릴 때 앞부분과 함께 컴파일됩니다.",
 "Failed: %s": "실패: %s",
 "Kept the lift: %s": "lift 유지: %s",
 "Every shader the game uses, with this PC's graphics driver. It can be cancelled.": "게임이 쓰는 모든 셰이더를 이 PC의 그래픽 드라이버로 컴파일합니다. 취소할 수 있습니다.",

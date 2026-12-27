@@ -15,12 +15,14 @@
 #include "decomp/decomp.h"
 #include "decomp/sfx/step_gate.h"
 #include "decomp/sfx/node_emit.h"
+#include "decomp/tasks/runner.h"
 #include "decomp/gx/water_gate.h"
 #include "engine/np_test.h"
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
 #include "engine/lua_events.h"
 #include "engine/world_chr.h"
+#include "engine/chr_rate.h"
 #include "engine/params.h"
 #include "engine/paramdef.h"
 #include "engine/sprj_flipper.h"
@@ -49,6 +51,8 @@
 #include "host/settings.h"
 #include "host/window.h"
 #include "log.h"
+
+#include <x86intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2315,6 +2319,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
     change_appearance_tick();  // the mirror's editor in character creation's frame (engine/change_appearance.h)
     rebirth_tick();     // the altar's rebirth: the host's half of its talk script (engine/rebirth.h)
     world_chr_tick();   // a test warp a plugin queued this frame (BBHOST_TEST_WARP, engine/world_chr.h)
+    chr_rate_tick();    // how many characters move every frame (the Distant characters setting, engine/chr_rate.h)
     loading_tick(hle_video_flip_count());  // the loading screens' lengths and the first in-game frame (engine/loading.h)
     auto* f = reinterpret_cast<SprjFlipper*>(static_cast<std::uintptr_t>(saved[5]));
     // A rate or an effect timing chosen in the menus since the last frame; from
@@ -2332,8 +2337,9 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         RealClock clock;
         g_fast_target = converted && (g_bench_uncapped || loading_fast_now());
         const float target = pace_target();
-        const std::uint64_t wait_t0 = host_clock_monotonic_ns();
+        const std::uint64_t wait_t0 = host_clock_monotonic_ns(), wait_ticks = __rdtsc();
         sprj_flipper_update(f, clock, target);
+        task_loop_capped(__rdtsc() - wait_ticks);
         // The bottleneck meter (host/perf_meter.h): the limiter's wait and the
         // rate it held the frame to (none on a loading screen; the game's own 30).
         const std::uint64_t waited_t1 = host_clock_monotonic_ns();
@@ -2395,10 +2401,9 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
 
 // The Frame rate option as the game started with it: 30, a rate of
 // the list or the Custom limit's (10 to 960), or 0 for Uncapped (frame_rate_install makes that the display's
-// refresh rate). BBHOST_GAME_FPS=30, 60, ... 960 or 0 (also "uncapped": atoi
-// reads 0) overrides it.
+// refresh rate). BBHOST_GAME_FPS (frame_rate_override) overrides it.
 int wanted_fps() {
-    if (const char* e = std::getenv("BBHOST_GAME_FPS"); e && *e) return mode_of(std::atoi(e));
+    if (const char* e = frame_rate_override()) return mode_of(std::atoi(e));
     return mode_of(host_settings().frame_cap);
 }
 
@@ -3073,6 +3078,11 @@ extern "C" void* g_frame_after_thunk = nullptr;
 asm(".text\n.globl frame_ret\n" FR_TYPE_(frame_ret) "frame_ret:\n"
     "push %rax\n push %rdx\n call *g_frame_after_thunk(%rip)\n"
     "mov %rax, %r11\n pop %rdx\n pop %rax\n jmp *%r11\n");
+
+const char* frame_rate_override() {
+    const char* e = std::getenv("BBHOST_GAME_FPS");
+    return e && *e ? e : nullptr;
+}
 
 int frame_rate_game_fps() { return g_game_fps; }
 

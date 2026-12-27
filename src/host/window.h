@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 
+#include "host/pad_motors.h"
 #include "host/text_entry.h"
 
 // The DualShock 4 touchpad surface, in its own pixels. This is what
@@ -225,7 +226,7 @@ bool host_text_entry_open();
 // keys held or-ed into the keyboard's as if typed. False when the file holds
 // no key it can play.
 bool host_test_keys_play(const char* path);
-void host_pad_rumble(std::uint8_t small, std::uint8_t large);
+void host_pad_rumble(const PadMotors& motors);
 // A gamepad is open. What the port shows for a button prompt follows it when
 // the setting is on Auto (engine/key_prompts.h).
 bool host_pad_present();
@@ -320,9 +321,18 @@ struct PresentFlip {
     // Native+ HDR: the display copy the command processor had just recorded when the flip arrived
     // (host_gpu_display_copy_serial) - its frame's; 0: not known (a game thread's flip, or off).
     std::uint64_t display_copy = 0;
+    std::uint64_t serial = 0;  // the flips counted as they were queued: an older one than the last shown is left out (host_present); 0: not known
+    // Handed over as the flip was queued above 60 frames a second: its copy goes in now, its present waits until the
+    // copy has run (host/present_turns.h).
+    bool after_copy = false;
 };
 // Present one frame: copies the render target the game displays (`display_va`
 // from sceVideoOutRegisterBuffers) into the swapchain, or clears when there
 // is none yet. Safe to call from any thread: it hands the frame to the
 // presenting thread, which keeps only the newest.
 void host_present(int buffer_index, std::uint64_t display_va, unsigned display_w, unsigned display_h, const PresentFlip& flip = {});
+// Whether a frame can be handed over as its flip is queued with its present to
+// come later (PresentFlip::after_copy): the copies go into the renderer's
+// stream, several under way at once (window.cpp present_slot_begin). False
+// without a window.
+bool host_present_behind_frames();

@@ -1,13 +1,16 @@
-// CPU-visible side effects of a Gnm command stream. Until Phase 3 there is
-// no GPU, but the engine still waits on labels, fences and timestamps that
-// EVENT_WRITE_EOP / RELEASE_MEM / WRITE_DATA / DMA_DATA would produce. Walk
-// the PM4 packets and perform exactly those writes; everything else is
-// skipped. Draw/dispatch state is ignored here (the renderer owns it).
+// The command processor: what bbhost runs of the game's GPU command streams, one thread for each hardware queue.
+// The game's command buffers are not walked. Each submitted range comes as the packets its host list holds
+// (host/host_lists.h, host/cp_handover.h), run here once and in order: our tokens - the draws, the copies, the clears
+// and the dispatches, the occlusion queries, the pools' releases -, the labels the game waits on, its waits for them
+// and the compute ring's calls of the command buffers it runs. A packet of any other kind is counted, the first one of
+// a run logged, and does nothing (not_run_packet).
 #include "hle/common.h"
 #include "core/profile.h"
 #include "core/access_watch.h"
 #include "core/portable.h"
 #include "engine/frame_rate.h"
+#include "engine/graphics_patch.h"
+#include "engine/scene_copy.h"
 #include "core/host_clock.h"
 #include "core/tally.h"
 #include "host/frame_stats.h"
@@ -39,7 +42,6 @@
 #include <functional>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <string>
 #include <tuple>
@@ -56,46 +58,19 @@
 namespace {
 
 constexpr std::uint32_t kNop = 0x10;
-constexpr std::uint32_t kIndirectBufferConst = 0x33;
-constexpr std::uint32_t kWriteData = 0x37;
 constexpr std::uint32_t kWaitRegMem = 0x3C;
 constexpr std::uint32_t kIndirectBuffer = 0x3F;
-constexpr std::uint32_t kEventWrite = 0x46;
 constexpr std::uint32_t kEventWriteEop = 0x47;
-constexpr std::uint32_t kSetPredication = 0x20;
-constexpr unsigned kPixelPipeStatDump = 57;   // EventType::PixelPipeStatDump
-constexpr unsigned kEventIndexZpassDone = 1;  // EventIndex::ZpassDone: the packet carries an address
 constexpr std::uint32_t kEventWriteEos = 0x48;
 constexpr std::uint32_t kReleaseMem = 0x49;
-constexpr std::uint32_t kDmaData = 0x50;
-constexpr std::uint32_t kDispatchDirect = 0x15;
-constexpr std::uint32_t kDrawIndex2 = 0x27;
-constexpr std::uint32_t kDrawIndexAuto = 0x2D;
-constexpr std::uint32_t kDrawIndexOffset2 = 0x35;
-constexpr std::uint32_t kNumInstances = 0x2F;
-constexpr std::uint32_t kIndexType = 0x2A;
-constexpr std::uint32_t kIndexBase = 0x26;
-constexpr std::uint32_t kIndexBufferSize = 0x13;
-constexpr std::uint32_t kSetBase = 0x11;
-constexpr std::uint32_t kDispatchIndirect = 0x16;
-constexpr std::uint32_t kDrawIndirect = 0x24;
-constexpr std::uint32_t kDrawIndexIndirect = 0x25;
-constexpr std::uint32_t kWriteConstRam = 0x81;
-constexpr std::uint32_t kDumpConstRam = 0x83;
-constexpr std::uint32_t kIncrementCeCounter = 0x84;
 constexpr std::uint32_t kIncrementDeCounter = 0x85;
 constexpr std::uint32_t kWaitOnCeCounter = 0x86;
-constexpr std::uint32_t kWaitOnDeCounterDiff = 0x88;
-constexpr std::uint32_t kSetContextReg = 0x69;
-constexpr std::uint32_t kSetShReg = 0x76;
-constexpr std::uint32_t kSetUconfigReg = 0x79;
 
 // No register file: the lists carry no register packet and no draw or dispatch packet runs, so nothing would write
 // one or read it; a draw, a token's take and a fill take nothing from one.
 
 std::atomic<std::uint64_t> g_dispatches{0}, g_dispatch_failed{0}, g_draws{0};
 thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the packets the command processor is in (see defer_if_in_command_buffer)
-thread_local const std::uint32_t* t_next_packet = nullptr;  // the packet after the one being executed
 
 std::atomic<std::uint64_t> g_draw_failed{0};
 std::atomic<std::uint64_t> g_indirect_zero_cpu{0};  // GX indirect draws whose count read 0 on the CPU, drawn for the GPU to decide
@@ -113,93 +88,11 @@ const long g_test_wait_mask = [] {
 std::atomic<long> g_test_wait_seen{0};
 std::atomic<std::uint64_t> g_wait_pending{0};  // waits satisfied by a recorded GPU write
 
-// The CP's own memory writes after a wait it passed on a recorded label.
-// WAIT_REG_MEM need not block for a label the GPU has yet to write: the GPU
-// work after it runs behind the write on the queue (pending_ok). What the CP
-// does to memory itself - a DMA_DATA copy or fill, a WRITE_DATA - is not on
-// that queue: done as it was walked, it landed while the GPU was still up to
-// 16 submissions short of the label the game had put in front of it, over
-// memory the work before the label had yet to read, or copied from memory it
-// had yet to write. That needs the GPU behind, so it showed with the GPU about
-// 100% busy: effects flickering (Kyo, 2026-10-14: "whenever our gpu use is near
-// 100% (at least above 90%) a lot of sfx/vfx flicker"). On the console the CP
-// stalls at the wait, so the write comes after the label. Here the write goes
-// on the GPU's timeline in the recording under way, behind that work
-// (host_gpu_mem_write_ordered), and the command processor walks on. Waiting
-// for the label's submission instead blocked it about once a frame for the
-// whole GPU backlog: an RTX 4060 laptop's session waited 212 s of its ~520 so,
-// 6-21 ms a time, the GPU 61% busy at 47 fps where it had run 77. Only a write
-// that cannot go there still waits: over 64 KiB, into a texture, a render
-// target or a command buffer, or a copy from memory a GPU write has yet to
-// reach (its bytes are not on the CPU yet). BBHOST_CP_DMA_ORDER=0: as walked.
-thread_local std::uint64_t t_cp_writes_need = 0;  // submissions that must have run before the CP writes memory on the CPU (0: none)
-std::atomic<std::uint64_t> g_cp_writes{0}, g_cp_writes_waited{0}, g_cp_writes_wait_us{0}, g_cp_writes_timeline{0};
-// A GX pipeline drain's barrier token (decomp/gx/drain_token.cpp) was walked:
-// the wait it stands for - the drain's label, end-of-pipe event and
-// WAIT_REG_MEM, which the wait passed on the recorded label - so what the
-// CP writes itself after it goes behind the work recorded before it, as after
-// any passed wait. The submissions that covers are asked for only when such a
-// write comes (cp_writes_need_gpu): the token itself costs one store.
-thread_local bool t_barrier_pending = false;
+// GX's pipeline drains, met as barrier tokens (decomp/gx/drain_token.cpp). Nothing is left for one to order: the renderer
+// orders the GPU's work itself, what a token writes to memory with it, and no packet writes any but the labels.
 std::atomic<std::uint64_t> g_barrier_tokens{0};
-
-bool cp_dma_order_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_CP_DMA_ORDER");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
-
-// Whether a CP write here has to come after recorded GPU work still to run.
-bool cp_writes_need_gpu() {
-    if (t_barrier_pending) {
-        t_barrier_pending = false;
-        if (cp_dma_order_on()) t_cp_writes_need = std::max(t_cp_writes_need, host_gpu_work_needs());
-    }
-    if (!cp_dma_order_on() || !t_cp_writes_need) return false;
-    if (host_gpu_submissions_completed() >= t_cp_writes_need) {
-        t_cp_writes_need = 0;
-        return false;
-    }
-    return true;
-}
-
-// The write that could not go on the GPU's timeline: after the label's submission has run.
-void cp_wait_for_label() {
-    const std::uint64_t need = t_cp_writes_need;
-    if (need >= host_gpu_work_needs()) host_gpu_submit();  // the label is in the recording under way
-    const auto t0 = std::chrono::steady_clock::now();
-    GpuPhaseTimer wait_timer(kPhaseWait);
-    if (!host_gpu_timeline()) {
-        host_gpu_flush();  // no timeline to wait on: everything queued, run and waited for
-    } else if (!host_gpu_wait_completed_at(kTimelineCpWrite, need, 2'000'000'000ull)) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 4) {
-            host_log("gnm exec: a CP write waited 2 s for submission %llu (%llu done); written anyway",
-                     static_cast<unsigned long long>(need), static_cast<unsigned long long>(host_gpu_submissions_completed()));
-        }
-    }
-    t_cp_writes_need = 0;
-    g_cp_writes_waited.fetch_add(1, std::memory_order_relaxed);
-    g_cp_writes_wait_us.fetch_add(static_cast<std::uint64_t>(
-                                      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
-                                  std::memory_order_relaxed);
-}
-
-void bind_gds_counters(GpuDispatch& d);
-void note_counter_given(std::uint64_t word);
-void note_gpu_args(std::uint64_t va, std::size_t bytes);
-// BBHOST_GX_COUNT_COPIES: GX's CopyStructureCount as a token (gx_trace.cpp
-// native_count_copy): the copy of a UAV's count word, made at the token as
-// the DMA_DATA packet's was; in its check mode the packet that follows is
-// compared with the token.
-struct CountCheck {
-    bool active = false;
-    std::uint64_t dst = 0, src = 0;
-};
-thread_local CountCheck t_count_check;
-std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0}, g_cc_same{0}, g_cc_differ{0}, g_cc_no_packet{0};
+// GX's CopyStructureCount as a token (gx_trace.cpp native_count_copy): the copy of a UAV's count word.
+std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0};
 void cp_count_copy(std::uint64_t dst, std::uint64_t src);
 // Where the top-level packets being run came from (for the wait log): the
 // range the game submitted, whose host list's packets were copied out one
@@ -320,12 +213,11 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
     d.index_type = o->index_type;
     d.indirect_va = o->indirect_va;
     if (o->indirect_va) {
-        // As the packet path does: the arguments read here give the renderer
-        // the count and instances it sizes buffers by; the draw itself stays
-        // indirect ({count, instances, first index, base vertex, first
-        // instance} for an indexed draw, {count, instances, first vertex,
-        // first instance} otherwise).
-        note_gpu_args(o->indirect_va, o->indexed ? 20 : 16);
+        // The arguments read here give the renderer the count and instances
+        // it sizes buffers by; the draw itself stays indirect ({count,
+        // instances, first index, base vertex, first instance} for an
+        // indexed draw, {count, instances, first vertex, first instance}
+        // otherwise).
         if (!hle_kernel_va_mapped(o->indirect_va, o->indexed ? 20 : 16)) {
             g_draw_failed.fetch_add(1);
             return;
@@ -374,25 +266,22 @@ const bool g_exec_cost = [] {
     const char* e = std::getenv("BBHOST_GX_COST");
     return e && std::atoi(e) != 0;
 }();
-// BBHOST_GX_COST: the command processor's time per dispatch, from the packet
-// (or token) to the dispatch handed to the renderer and back: [0] a dispatch
-// packet run from the register file, [1] a dispatch token.
-// The ones over a millisecond (a pipeline built, the page tables made anew)
-// are counted apart, so the rest's average is the steady cost.
-std::atomic<std::uint64_t> g_cp_dispatch_ns[2] = {}, g_cp_dispatch_n[2] = {}, g_cp_dispatch_slow_ns[2] = {}, g_cp_dispatch_slow_n[2] = {};
+// BBHOST_GX_COST: the command processor's time per dispatch, from its token to
+// the dispatch handed to the renderer and back. The ones over a millisecond (a
+// pipeline built, the page tables made anew) are counted apart, so the rest's
+// average is the steady cost.
+std::atomic<std::uint64_t> g_cp_dispatch_ns{0}, g_cp_dispatch_n{0}, g_cp_dispatch_slow_ns{0}, g_cp_dispatch_slow_n{0};
 struct CpDispatchTimer {
-    int path;
-    std::chrono::steady_clock::time_point t0;
-    explicit CpDispatchTimer(int p) : path(p), t0(g_exec_cost ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    std::chrono::steady_clock::time_point t0 = g_exec_cost ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ~CpDispatchTimer() {
         if (!g_exec_cost) return;
         const auto ns =
             static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-        g_cp_dispatch_ns[path].fetch_add(ns, std::memory_order_relaxed);
-        g_cp_dispatch_n[path].fetch_add(1, std::memory_order_relaxed);
+        g_cp_dispatch_ns.fetch_add(ns, std::memory_order_relaxed);
+        g_cp_dispatch_n.fetch_add(1, std::memory_order_relaxed);
         if (ns > 1000000) {
-            g_cp_dispatch_slow_ns[path].fetch_add(ns, std::memory_order_relaxed);
-            g_cp_dispatch_slow_n[path].fetch_add(1, std::memory_order_relaxed);
+            g_cp_dispatch_slow_ns.fetch_add(ns, std::memory_order_relaxed);
+            g_cp_dispatch_slow_n.fetch_add(1, std::memory_order_relaxed);
         }
     }
 };
@@ -407,8 +296,8 @@ thread_local std::uint32_t t_last_token_id = 0;
 std::atomic<std::uint64_t> g_tokens_lost{0};
 bool id_token_magic(std::uint32_t m) {
     switch (m) {
-        case kGxNativeMagic: case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic:
-        case kGxClearMagic: case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
+        case kGxNativeMagic: case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
+        case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
             return true;
         default:
             return false;
@@ -426,7 +315,7 @@ void note_token_shape(const std::uint32_t* b, std::size_t n) {
                  b[2], t_last_token_id);
     }
 }
-std::atomic<std::uint64_t> g_copy_nops{0};   // NOPs that were copy tokens (BBHOST_GX_NATIVE_COPIES)
+std::atomic<std::uint64_t> g_copy_nops{0};   // NOPs that were copy tokens (a GX buffer-copy pass's)
 std::atomic<std::uint64_t> g_exec_dwords{0};  // dwords of the packets executed, headers included
 thread_local int t_queue_id = -1;
 void drain_other_queues(int except_id, int max_ms);
@@ -457,95 +346,18 @@ const std::uint64_t g_watch_hi = [] {
     return c ? std::strtoull(e, nullptr, 16) + std::strtoull(c + 1, nullptr, 16) : 0ull;
 }();
 
-// BBHOST_ARENA_MONITOR=1:
-// the game's command arena marks the last word of each chunk 0 free, 1 in use
-// or 2 retired, and a retired chunk is freed by an EVENT_WRITE_EOP of 0, which
-// we record on the GPU. Markers are learned from those writes (8 bytes of 0
-// onto a word holding 2); any other CP write over a known marker is logged.
-const bool g_arena_monitor = [] {
-    const char* e = std::getenv("BBHOST_ARENA_MONITOR");
-    return e && e[0] == '1';
-}();
-std::mutex g_arena_mu;
-std::set<std::uint64_t> g_arena_markers;
-std::atomic<std::uint64_t> g_arena_completions{0}, g_arena_foreign{0};
 std::atomic<std::uint64_t> g_arena_acquire_waits{0}, g_arena_acquire_wait_us{0}, g_arena_acquire_failed{0};  // hle_gx_arena_acquire
-std::atomic<std::uint64_t> g_arena_data_writes{0}, g_arena_data_bytes{0};  // non-EOP CP writes into arena chunks (monitor)
-// BBHOST_ARENA_EARLY_FREE=1 frees a retired chunk when the CP walks its zeroing
-// write (cp_write). Off by default: with the GX hooks armed, 2 of 3 runs
-// crashed in the GX heap's release pass or hung, against 0 of 2 with it off.
 // BBHOST_GX_HOST_COMPLETIONS=2: each label checked against the release token before it (host/host_completions.h).
 const bool g_completions_compare = host_completions::requested_mode(host_completions::kPoolRelease) == 2 ||
                                    host_completions::requested_mode(host_completions::kArenaRetire) == 2;
-const bool g_arena_early_free = [] {
-    const char* e = std::getenv("BBHOST_ARENA_EARLY_FREE");
-    return e && e[0] == '1';
-}();
-thread_local std::vector<std::uint64_t> t_arena_frees;  // markers to free when this CP job's walk ends
-std::atomic<std::uint64_t> g_arena_early_frees{0};
-// BBHOST_ARENA_MONITOR=1: the CP writes held back behind queued GPU work that
-// land inside command-arena chunks (labels), per chunk base, and when early free
-// last zeroed each chunk (under g_arena_mu). When a chunk is handed out again, a
-// queued value not in its memory yet means the GPU had not executed that write:
-// it will land in the new owner's chunk.
-struct ArenaQueuedWrite {
-    std::uint64_t va, value;
-    std::uint32_t bytes;
-    std::uint64_t serial;  // the host submission it is recorded into
-};
-struct ArenaChunkLife {
-    std::vector<ArenaQueuedWrite> queued;
-    std::chrono::steady_clock::time_point freed{};
-    std::uint64_t last_free_event = 0;  // g_arena_free_event at its latest early free (kept across hand-outs)
-};
-std::unordered_map<std::uint64_t, ArenaChunkLife> g_arena_life;
-std::atomic<std::uint64_t> g_arena_queued_writes[3] = {};  // value 1, value 4, other values
-// Hand-outs with a queued value not in memory (the guest may have rewritten it),
-// and with a write in a submission not yet completed (the hazard).
-std::atomic<std::uint64_t> g_arena_handed_out{0}, g_arena_handed_out_unlanded{0}, g_arena_handed_out_queued{0};
-// Early frees, numbered, and CP walks of a buffer in a chunk freed after the
-// walked job was submitted (the chunk may hold another owner's commands).
-std::atomic<std::uint64_t> g_arena_free_event{0}, g_arena_stale_walks{0};
-thread_local std::uint64_t t_job_free_event = ~0ull;  // the walked job's g_arena_free_event at submit; ~0: none
-
-std::uint64_t guest_u64(std::uint64_t va) { return *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(va)); }
-
-// Runs before the write reaches guest memory, so the marker's old value is visible.
-void note_arena_write(std::uint64_t va, std::uint64_t value, std::size_t n) {
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    const bool completion = t_cur_op == kEventWriteEop && n == 8 && value == 0;
-    if (completion && !g_arena_markers.count(va) && hle_kernel_va_mapped(va, 8) && guest_u64(va) == 2) {
-        g_arena_markers.insert(va);
-    }
-    auto it = g_arena_markers.lower_bound(va >= 7 ? va - 7 : 0);
-    if (it == g_arena_markers.end() || *it >= va + n) return;
-    if (completion && *it == va) {
-        g_arena_completions.fetch_add(1);
-        return;
-    }
-    if (g_arena_foreign.fetch_add(1) < 32) {
-        host_log("arena: op 0x%02x writes 0x%llx (%zu bytes, value 0x%llx) over marker 0x%llx holding 0x%llx", t_cur_op,
-                 static_cast<unsigned long long>(va), n, static_cast<unsigned long long>(value), static_cast<unsigned long long>(*it),
-                 static_cast<unsigned long long>(guest_u64(*it)));
-    }
-}
 
 // shadow: tell the buffer shadow the CP wrote here; false when the write went
-// through host_gpu_mem_write_serial / _ordered, which told it already (under
-// the renderer's lock, which this would take a second time).
+// through host_gpu_mem_write_serial, which told it already (under the
+// renderer's lock, which this would take a second time).
 void record(std::uint64_t va, const void* src, std::size_t n, bool shadow = true) {
     if (shadow) host_gpu_shadow_cp_write(va, n);
     std::uint64_t v = 0;
     std::memcpy(&v, src, n > 8 ? 8 : n);  // bytes keeps the full extent
-    if (g_arena_monitor) {
-        note_arena_write(va, v, n);
-        // Data the CP places inside command-arena chunks (constant-RAM dumps,
-        // DMA, WRITE_DATA): what later draws may read from chunk memory.
-        if (t_cur_op != kEventWriteEop && hle_gx_arena_overlap(va, n, nullptr)) {
-            g_arena_data_writes.fetch_add(1);
-            g_arena_data_bytes.fetch_add(n);
-        }
-    }
     // Direct memory is also mapped at its GPU alias, which packets may address.
     static const std::uint64_t watch_alias = g_watch_hi ? hle_kernel_gpu_alias(g_watch_lo) : 0;
     const bool watched = g_watch_hi && ((va < g_watch_hi && va + n > g_watch_lo) ||
@@ -599,8 +411,7 @@ bool store(std::uint64_t va, const void* src, std::size_t n) {
 // lookup (1.2% of the command processor).
 class PendingLabels {
 public:
-    // serial: the submission the write is recorded into (host_gpu_mem_write_serial).
-    void set(std::uint64_t va, std::uint32_t value, std::uint64_t serial) {
+    void set(std::uint64_t va, std::uint32_t value) {
         if ((used_ + 1) * 2 > slots_.size()) grow();
         Slot& s = slots_[find(va)];
         if (!s.va) {
@@ -608,14 +419,12 @@ public:
             ++used_;
         }
         s.value = value;
-        s.serial = serial;
     }
-    bool get(std::uint64_t va, std::uint32_t& value, std::uint64_t& serial) const {
+    bool get(std::uint64_t va, std::uint32_t& value) const {
         if (slots_.empty()) return false;
         const Slot& s = slots_[find(va)];
         if (!s.va) return false;
         value = s.value;
-        serial = s.serial;
         return true;
     }
     std::size_t size() const { return used_; }
@@ -624,7 +433,6 @@ private:
     struct Slot {
         std::uint64_t va = 0;  // 0: empty (no label lives at 0)
         std::uint32_t value = 0;
-        std::uint64_t serial = 0;
     };
     std::vector<Slot> slots_;
     std::size_t used_ = 0;
@@ -688,85 +496,6 @@ bool defer_if_in_command_buffer(std::uint64_t va, const void* src, std::size_t n
     return false;
 }
 
-// The command buffers recently handed to us. Anything that writes over one of
-// them is erasing packets - the game would never do that on hardware, so a hit
-// here means we decoded some destination address wrongly.
-std::mutex g_cb_ranges_mu;
-std::array<std::pair<std::uint64_t, std::uint64_t>, 64> g_cb_ranges{};
-std::size_t g_cb_ranges_next = 0;
-
-void note_command_buffer(std::uint64_t base, std::size_t bytes) {
-    if (!base || !bytes) return;
-    std::lock_guard<std::mutex> lk(g_cb_ranges_mu);
-    g_cb_ranges[g_cb_ranges_next++ % g_cb_ranges.size()] = {base, base + bytes};
-}
-
-bool overlaps_command_buffer(std::uint64_t va, std::size_t bytes, std::uint64_t* which) {
-    std::lock_guard<std::mutex> lk(g_cb_ranges_mu);
-    for (const auto& r : g_cb_ranges) {
-        if (r.first && va < r.second && va + bytes > r.first) {
-            if (which) *which = r.first;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Before the CP writes `n` bytes at `va` itself: true when they went on the
-// GPU's timeline behind the work a passed wait stands for (done - the caller
-// writes nothing), false when the caller writes them on the CPU now, at once
-// or, when `data` is null or the write could not go there, once the label's
-// submission has run.
-bool cp_write_after_waits(std::uint64_t va, const void* data, std::size_t n) {
-    g_cp_writes.fetch_add(1, std::memory_order_relaxed);
-    if (!cp_writes_need_gpu()) return false;
-    static const bool trace = [] {
-        const char* e = std::getenv("BBHOST_CP_WRITE_TRACE");
-        return e && e[0] == '1';
-    }();
-    if (trace) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 400) {
-            std::uint64_t v = 0;
-            if (data) std::memcpy(&v, data, n < 8 ? n : 8);
-            host_log("cp-write trace: op 0x%02x 0x%llx %zu bytes first 0x%llx%s; gpu writes pending there %d; need %llu done %llu; flip %llu",
-                     t_cur_op, static_cast<unsigned long long>(va), n, static_cast<unsigned long long>(v), data ? "" : " (no data)",
-                     host_gpu_writes_pending(va, n) ? 1 : 0, static_cast<unsigned long long>(t_cp_writes_need),
-                     static_cast<unsigned long long>(host_gpu_submissions_completed()), static_cast<unsigned long long>(hle_video_flip_count()));
-        }
-    }
-    std::uint64_t serial = 0;
-    if (data && !overlaps_command_buffer(va, n, nullptr) && host_gpu_mem_write_ordered(va, data, n, &serial)) {
-        if (n == 4 || n == 8) {
-            // A wait on it later passes on the recorded value, as on a label's.
-            std::lock_guard<std::mutex> lk(g_pending_mu);
-            std::uint32_t lo, hi = 0;
-            std::memcpy(&lo, data, 4);
-            if (n == 8) std::memcpy(&hi, static_cast<const std::uint8_t*>(data) + 4, 4);
-            g_pending_labels.set(va, lo, serial);
-            if (n == 8) g_pending_labels.set(va + 4, hi, serial);
-        }
-        // The CP's writes after this one go behind it too, or wait for it:
-        // written on the CPU before it had run, it would land over them.
-        t_cp_writes_need = std::max(t_cp_writes_need, serial + 1);
-        g_cp_writes_timeline.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    cp_wait_for_label();
-    return false;
-}
-
-void warn_if_over_command_buffer(const char* what, std::uint64_t va, std::size_t bytes) {
-    std::uint64_t which = 0;
-    if (!overlaps_command_buffer(va, bytes, &which)) return;
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 12) {
-        host_log("gnm exec: %s writes 0x%llx..0x%llx, which is inside a command buffer at 0x%llx - that erases packets",
-                 what, static_cast<unsigned long long>(va), static_cast<unsigned long long>(va + bytes),
-                 static_cast<unsigned long long>(which));
-    }
-}
-
 // Which addresses the CP writes, and which ones a WAIT_REG_MEM gave up on.
 // A fence the game waits for and nobody writes is the shape of the world-load
 // hang, and the pair of these two names it. The writes are counted in a
@@ -816,17 +545,6 @@ void note_label_write(std::uint64_t va, const void* src, std::size_t n) {
     std::memcpy(&v, src, n);
     const std::uint64_t i = g_label_next.fetch_add(1);
     g_label_ring[i % kLabelRing] = {va, v, t_cur_op, static_cast<std::uint32_t>(n)};
-    // BBHOST_ARENA_MONITOR: anything but zero written onto a chunk marker. The
-    // game writes 1 and 2 there itself; the CP should only ever write the 0 of
-    // a retired chunk's EVENT_WRITE_EOP.
-    if (g_arena_monitor && v != 0 && hle_gx_arena_marker(va)) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 64) {
-            host_log("arena: CP op 0x%02x writes %llu (%zu bytes) onto marker 0x%llx, walking 0x%llx..0x%llx",
-                     t_cur_op, static_cast<unsigned long long>(v), n, static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(t_cb_lo), static_cast<unsigned long long>(t_cb_hi));
-        }
-    }
     if (g_trace_label && va == g_trace_label) {
         const std::uint64_t c = g_trace_label_writes.fetch_add(1);
         // The first forty, and after that every write of anything but zero -
@@ -837,102 +555,31 @@ void note_label_write(std::uint64_t va, const void* src, std::size_t n) {
     }
 }
 
-// BBHOST_ARENA_MONITOR=1: a write host_gpu_mem_write held back, if it lands in a
-// command-arena chunk (not on its marker).
-void note_arena_queued(std::uint64_t va, const void* src, std::size_t n, std::uint64_t serial) {
-    std::uint64_t chunk = 0;
-    if (n > 8 || !hle_gx_arena_overlap(va, n, &chunk) || hle_gx_arena_marker(va)) return;
-    std::uint64_t value = 0;
-    std::memcpy(&value, src, n);
-    g_arena_queued_writes[value == 1 ? 0 : value == 4 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    std::vector<ArenaQueuedWrite>& queued = g_arena_life[chunk].queued;
-    for (ArenaQueuedWrite& w : queued) {
-        if (w.va == va) {
-            w.value = value;
-            w.bytes = static_cast<std::uint32_t>(n);
-            w.serial = serial;
-            return;
-        }
-    }
-    if (queued.size() < 256) queued.push_back({va, value, static_cast<std::uint32_t>(n), serial});
-}
-
 void cp_write(std::uint64_t va, const void* src, std::size_t n) {
-    // BBHOST_ARENA_MONITOR: a CP write of any size that covers a chunk marker
-    // with anything but the zero of a retired chunk's EVENT_WRITE_EOP.
-    if (g_arena_monitor && hle_gx_arena_covers_marker(va, n) && !(n == 8 && hle_gx_arena_marker(va))) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 64) {
-            std::uint64_t first = 0;
-            std::memcpy(&first, src, n < 8 ? n : 8);
-            host_log("arena: CP op 0x%02x writes %zu bytes at 0x%llx (first 0x%llx) across a chunk marker, walking "
-                     "0x%llx..0x%llx", t_cur_op, n, static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(first), static_cast<unsigned long long>(t_cb_lo),
-                     static_cast<unsigned long long>(t_cb_hi));
-        }
-    }
     note_label_write(va, src, n);
     if (defer_if_in_command_buffer(va, src, n)) return;
     if (!hle_kernel_va_mapped(va, n)) {
         store(va, src, n);  // logs the skip
         return;
     }
-    // A command-arena chunk's retirement (EVENT_WRITE_EOP of 0 onto a marker
-    // holding 2) frees the chunk when this job's walk ends, not behind the
-    // queued GPU work like other fences. No GPU binding reads arena memory (0 of
-    // 14.6M constant, 2.2M index and 2.5k indirect bindings),
-    // and deferred, a retired chunk stayed unusable for 3-4 frames until the arena
-    // ran out (0x2ab0a98). Held to the end of the job because the chunk may be
-    // the one being walked.
-    if (g_arena_early_free && t_cur_op == kEventWriteEop && n == 8 && hle_gx_arena_marker(va)) {
-        std::uint64_t value = 0;
-        std::memcpy(&value, src, sizeof(value));
-        if (value == 0 && guest_u64(va) == 2) {
-            record(va, src, n);
-            g_exec_writes.fetch_add(1);
-            t_arena_frees.push_back(va);
-            return;
-        }
-    }
     std::uint64_t serial = 0;
     if (host_gpu_mem_write_serial(va, src, n, &serial)) {
         if (g_completions_compare) host_completions::compare_label(va, serial);  // BBHOST_GX_HOST_COMPLETIONS=2
         record(va, src, n, false);  // the shadow was told, under the lock the write took
         g_exec_writes.fetch_add(1, std::memory_order_relaxed);
-        if (g_arena_monitor) note_arena_queued(va, src, n, serial);
         if (n == 4 || n == 8) {
             std::lock_guard<std::mutex> lk(g_pending_mu);
             std::uint32_t lo, hi = 0;
             std::memcpy(&lo, src, 4);
             if (n == 8) std::memcpy(&hi, static_cast<const std::uint8_t*>(src) + 4, 4);
-            g_pending_labels.set(va, lo, serial);
-            if (n == 8) g_pending_labels.set(va + 4, hi, serial);
+            g_pending_labels.set(va, lo);
+            if (n == 8) g_pending_labels.set(va + 4, hi);
         }
         return;
     }
     g_flush_by_op[t_cur_op & 0xff].fetch_add(1);
     host_gpu_flush();
     store(va, src, n);
-}
-
-// The chunk frees cp_write collected during a job, applied once its walk is done.
-void apply_arena_frees() {
-    if (t_arena_frees.empty()) return;
-    for (const std::uint64_t va : t_arena_frees) {
-        auto* marker = reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(va));
-        if (__sync_bool_compare_and_swap(marker, std::uint64_t{2}, std::uint64_t{0})) {
-            g_arena_early_frees.fetch_add(1);
-            std::uint64_t chunk = 0;
-            if (g_arena_monitor && hle_gx_arena_overlap(va, 8, &chunk)) {
-                std::lock_guard<std::mutex> lk(g_arena_mu);
-                ArenaChunkLife& life = g_arena_life[chunk];
-                life.freed = std::chrono::steady_clock::now();
-                life.last_free_event = g_arena_free_event.fetch_add(1) + 1;
-            }
-        }
-    }
-    t_arena_frees.clear();
 }
 
 void write_sel(std::uint64_t va, unsigned data_sel, std::uint32_t lo, std::uint32_t hi) {
@@ -1049,84 +696,18 @@ void lookahead_tokens(const std::uint32_t* p) {
     }
 }
 
-// ---- GDS counters ----
-// GX keeps an append/consume buffer's counter in the word past its records
-// (buffer + size - 8) and moves it through GDS around each dispatch that
-// counts with it: DMA_DATA from that word - or an initial count, a D3D11
-// UAV's - into GDS dword 8 + slot before (gx_commit_compute_stage), DMA_DATA
-// from GDS back into the word after (gx_dispatch_post). Its
-// CopyStructureCount is a DMA_DATA from the word into indirect arguments
-// (0x2568be0). That word is the counter. A dispatch counts in it
-// (GpuDispatch::gds, bind_gds_counters): its initial count is written into
-// the word on the GPU's timeline before the dispatch, and the store after it
-// is then the word's own. A store out of GDS with no dispatch counting in
-// between puts what the dword holds into the word on the GPU's timeline - an
-// initial count written there, another word's count copied; the word it was
-// loaded from, which holds it already, is left as it is - and every copy out
-// of a counter word (or write into one) goes on the GPU's timeline too, where
-// the word's value is: done on the CPU as the command processor walks, it
-// read memory the GPU had not written yet. Dropped, as these were, a new
-// particle system's counter kept whatever the reused memory held, and its
-// CopyStructureCount handed the next indirect dispatch 3,176,062,614
-// workgroups (float bits).
-constexpr std::uint32_t kGdsDwords = 64;  // GDS bytes 0..0xff are followed; GX moves its counters through 0x20..0x3f
-struct GdsHeld {
-    enum Kind : std::uint8_t { kUnknown, kWord, kValue };
-    Kind kind = kUnknown;
-    std::uint64_t word = 0;   // kWord: the counter word whose count the dword holds
-    std::uint32_t value = 0;  // kValue: a count loaded into it
-};
-thread_local GdsHeld t_gds[kGdsDwords];
-std::atomic<std::uint64_t> g_gds_loads{0}, g_gds_stores_folded{0}, g_gds_stores_moved{0}, g_counter_reads{0}, g_counter_writes{0},
-    g_gds_dispatches{0}, g_gds_found_after{0};
-// The counter words seen, so that a copy out of one (or a write into one) goes
-// on the GPU's timeline. Few: one per append/consume buffer.
-std::mutex g_counter_words_mu;
-std::set<std::uint64_t> g_counter_words;
-std::atomic<bool> g_any_counter_words{false};
-
-void note_counter_word(std::uint64_t word) {
-    std::lock_guard<std::mutex> lk(g_counter_words_mu);
-    if (g_counter_words.size() < 65536 && g_counter_words.insert(word).second) g_any_counter_words.store(true, std::memory_order_relaxed);
-}
-
-// Memory the GPU reads when it runs the work, not when the command processor
-// walks it: an indirect draw's or dispatch's arguments, and memory a
-// counter is copied into on the GPU's timeline. A DMA fill or copy over it
-// later in the stream then goes on the GPU's timeline too (kDmaData), in
-// order with what reads it. Done at once on the CP, it landed up to a slot
-// ring before the GPU had read the earlier frame's counts: GPU particles
-// drawn with the next frame's arguments, or none - effects flickering while
-// the GPU was behind (Kyo, 2026-10-14). A small per-thread memo keeps an
-// address seen once from taking the registry's lock every draw.
-void note_gpu_args(std::uint64_t va, std::size_t bytes) {
-    if (!va || !host_gpu_gds_counters()) return;
-    thread_local std::uint64_t seen[256] = {};
-    std::uint64_t& memo = seen[(va >> 2) & 255];
-    if (memo == va) return;
-    memo = va;
-    for (std::size_t k = 0; k < bytes; k += 4) note_counter_word(va + k);
-}
-
-bool covers_counter_word(std::uint64_t va, std::size_t bytes) {
-    if (!g_any_counter_words.load(std::memory_order_relaxed)) return false;
-    std::lock_guard<std::mutex> lk(g_counter_words_mu);
-    const auto it = g_counter_words.lower_bound(va & ~3ull);
-    return it != g_counter_words.end() && *it < va + bytes;
-}
-
-// A count copy token's copy, as the DMA_DATA packet's was made: a counter
-// word's on the GPU's timeline, where the count is; otherwise on the CP.
+// ---- The GPU particles' counters ----
+// GX keeps an append/consume buffer's counter in the word past its records (buffer + size - 8). A dispatch that counts
+// carries its counters in its token, from the engine's objects (GpuDispatch::gds, gx_trace.cpp take_cs_counters): each
+// word, set to its initial count first, on the GPU's timeline, or counted on from what it holds. A copy of a count
+// (CopyStructureCount, into a draw's or a dispatch's arguments) goes on the GPU's timeline too, where the word's value
+// is: made on the CPU as the command processor meets it, it would read memory the GPU has yet to write.
 void cp_count_copy(std::uint64_t dst, std::uint64_t src) {
-    if (host_gpu_gds_counters() && covers_counter_word(src, 4) && host_gpu_counter_copy(dst, src, 4)) {
+    if (host_gpu_gds_counters() && host_gpu_counter_copy(dst, src, 4)) {
         g_cc_gpu.fetch_add(1, std::memory_order_relaxed);
-        g_counter_reads.fetch_add(1, std::memory_order_relaxed);
-        // Its destination (a draw's arguments) now holds a GPU value, as the
-        // packet's did (note_gpu_args): a DMA over it later in the stream
-        // goes on the GPU's timeline too.
-        note_gpu_args(dst, 4);
         return;
     }
+    // No counters (BBHOST_GDS_COUNTERS=0), or a word the renderer does not reach: from what memory holds now.
     if (!hle_kernel_va_mapped(src, 4) || !hle_kernel_va_mapped(dst, 4)) {
         g_cc_lost.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1137,155 +718,30 @@ void cp_count_copy(std::uint64_t dst, std::uint64_t src) {
     g_cc_cpu.fetch_add(1, std::memory_order_relaxed);
 }
 
-void gds_log_once(std::atomic<int>& n, const char* fmt, unsigned long long a, unsigned long long b = 0) {
-    if (n.fetch_add(1, std::memory_order_relaxed) < 4) host_log(fmt, a, b);
-}
-
-// The stores back out of GDS that follow a dispatch (gx_dispatch_post), up to
-// the next dispatch, draw or load into GDS: each GDS dword's word.
-void gds_stores_after(const std::uint32_t* p, std::uint64_t (&home)[kGdsDwords]) {
-    const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
-    for (int packets = 0; p && packets < 64 && p < end; ++packets) {
-        const std::uint32_t hdr = p[0];
-        if ((hdr >> 30) == 2) {
-            ++p;
-            continue;
-        }
-        if ((hdr >> 30) != 3) return;
-        const std::uint32_t op = (hdr >> 8) & 0xff;
-        const std::size_t cnt = ((hdr >> 16) & 0x3fff) + 1;
-        if (p + 1 + cnt > end) return;
-        const std::uint32_t* b = p + 1;
-        switch (op) {
-            case kDmaData: {
-                if (cnt < 6) break;
-                const unsigned src_sel = (b[0] >> 29) & 3, dst_sel = (b[0] >> 20) & 3;
-                if (dst_sel == 1) return;  // the next dispatch's loads
-                if (src_sel != 1 || (dst_sel != 0 && dst_sel != 3)) break;
-                const std::uint32_t at = b[1] / 4, n = (b[5] & 0x1fffffu) / 4;
-                const std::uint64_t dst = gpu_va(b[3], b[4]);
-                for (std::uint32_t k = 0; k < n && at + k < kGdsDwords; ++k) home[at + k] = dst + 4ull * k;
-                break;
-            }
-            case kDispatchDirect: case kDispatchIndirect: case kDrawIndex2: case kDrawIndexAuto: case kDrawIndexOffset2:
-            case kDrawIndirect: case kDrawIndexIndirect: case kIndirectBuffer: case kIndirectBufferConst:
-                return;
-            case kNop:
-                if (cnt >= 3 && (b[0] == kGxNativeMagic || b[0] == kGxDispatchMagic || b[0] == kGxYebisMagic || b[0] == kGxScaleformMagic))
-                    return;
-                break;
-            default:
-                break;
-        }
-        p += 1 + cnt;
-    }
-}
-
-// The counter each GDS dword the dispatch may count in stands for: the word
-// it is stored back to after the dispatch, else the word it was loaded from;
-// started from a set count, another word's, or what the word holds.
-void bind_gds_counters(GpuDispatch& d) {
-    if (!host_gpu_gds_counters()) return;
-    std::uint64_t home[kGdsDwords] = {};
-    gds_stores_after(t_next_packet, home);
-    int lo = -1, hi = -1;
-    for (int k = 0; k < static_cast<int>(kGdsDwords); ++k) {
-        if (t_gds[k].kind != GdsHeld::kUnknown || home[k]) {
-            if (lo < 0) lo = k;
-            hi = k;
-        }
-    }
-    if (lo < 0) return;
-    static std::atomic<int> wide{0}, valueless{0}, unloaded{0};
-    if (hi - lo >= static_cast<int>(GpuDispatch::kGdsCounters)) {
-        gds_log_once(wide, "gnm exec: a dispatch moves counters through GDS dwords %llu..%llu, more than one binds: the first 8 count",
-                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
-        hi = lo + static_cast<int>(GpuDispatch::kGdsCounters) - 1;
-    }
-    d.gds_base = static_cast<std::uint32_t>(lo);
-    bool any = false;
-    for (int k = lo; k <= hi; ++k) {
-        GdsHeld& h = t_gds[k];
-        GpuDispatch::GdsCounter& c = d.gds[k - lo];
-        if (home[k]) g_gds_found_after.fetch_add(1, std::memory_order_relaxed);
-        c.word = home[k] ? home[k] : h.kind == GdsHeld::kWord ? h.word : 0;
-        if (!c.word) {
-            if (h.kind == GdsHeld::kValue) {
-                gds_log_once(valueless, "gnm exec: GDS dword %llu holds a count of %llu with no word after the dispatch to keep it in: it counts nothing",
-                             static_cast<unsigned long long>(k), h.value);
-            }
-            continue;
-        }
-        if (h.kind == GdsHeld::kValue) {
-            c.start = GpuDispatch::kGdsSet;
-            c.value = h.value;
-            note_counter_given(c.word);
-        } else if (h.kind == GdsHeld::kWord && h.word != c.word) {
-            c.start = GpuDispatch::kGdsCopy;
-            c.from = h.word;
-        } else if (h.kind == GdsHeld::kUnknown) {
-            gds_log_once(unloaded, "gnm exec: GDS dword %llu counts with nothing loaded into it: from what its word 0x%llx holds",
-                         static_cast<unsigned long long>(k), static_cast<unsigned long long>(c.word));
-        }
-        note_counter_word(c.word);
-        h.kind = GdsHeld::kWord;  // from here the dword holds this word's count: the store after folds
-        h.word = c.word;
-        any = true;
-    }
-    if (any) g_gds_dispatches.fetch_add(1, std::memory_order_relaxed);
-}
-
-// BBHOST_GX_TOKEN_COUNTERS: the counters a dispatch token carries from the
-// engine's objects (gx_trace.cpp take_cs_counters): each UAV's word, set to its
-// initial count first or counted on from what it holds. Each GDS dword they
-// take holds that word's count from here, as bind_gds_counters leaves it, so a
-// move through GDS that still arrives folds; the words are counter words.
-//
-// A counter kept from memory (initial count -1) that nothing ever gave a
-// count - no set count at a token, no CP write into the word - counts on from
-// whatever the buffer's memory held: what the Forbidden Woods dispatch of
-// 2da7fe60 copied into its arguments before the moves through GDS were
-// followed (3,176,062,614 workgroups). Counted, and the first few logged with
-// the buffer they belong to.
+// A counter kept from memory (initial count -1) that no token gave a count
+// before counts on from whatever the buffer's memory held: what the Forbidden
+// Woods dispatch of 2da7fe60 once copied into its arguments (3,176,062,614
+// workgroups). Counted, and the first few logged with the buffer they belong
+// to.
 std::mutex g_counters_given_mu;
-std::set<std::uint64_t> g_counters_given;  // words a CP write or a set count gave a count, under g_counters_given_mu
-std::set<std::uint64_t> g_counters_given_buffers;  // (word, buffer id) first counted in kept, under g_counters_given_mu
-std::atomic<std::uint64_t> g_tc_adopted{0}, g_tc_kept_unset{0}, g_tc_kept_unset_nonzero{0}, g_tc_check_dispatches{0}, g_tc_check_same{0},
-    g_tc_check_differ{0};
+std::set<std::uint64_t> g_counters_given;  // (word, buffer id) a token has counted in, under g_counters_given_mu
+std::atomic<std::uint64_t> g_tc_dispatches{0}, g_tc_kept_unset{0}, g_tc_kept_unset_nonzero{0};
 
-void note_counter_given(std::uint64_t word) {
-    std::lock_guard<std::mutex> lk(g_counters_given_mu);
-    if (g_counters_given.size() < 65536) g_counters_given.insert(word);
-}
-
-void adopt_token_counters(const GpuDispatch& d) {
+void note_token_counters(const GpuDispatch& d) {
     bool any = false;
     for (std::uint32_t k = 0; k < GpuDispatch::kGdsCounters; ++k) {
         const GpuDispatch::GdsCounter& c = d.gds[k];
         if (!c.word) continue;
         any = true;
-        note_counter_word(c.word);
-        if (d.gds_base + k < kGdsDwords) {
-            GdsHeld& h = t_gds[d.gds_base + k];
-            h.kind = GdsHeld::kWord;
-            h.word = c.word;
-        }
+        // The word of this buffer: memory reused for a new buffer is a new
+        // counter (GX's resource id names the buffer). From its first dispatch
+        // on the word holds a count the GPU made: this is about the first one.
         const std::uint64_t key = (c.word & 0xffffffffffull) | (static_cast<std::uint64_t>(c.buffer_id) << 40);
-        if (c.start == GpuDispatch::kGdsSet) {
-            std::lock_guard<std::mutex> lk(g_counters_given_mu);
-            if (g_counters_given_buffers.size() < 65536) g_counters_given_buffers.insert(key);
-            continue;
-        }
-        // Kept: the first dispatch to count in a word nothing gave a count -
-        // a word of this buffer: memory reused for a new buffer is a new
-        // counter (GX's resource id names the buffer). From then on the word
-        // holds a count the GPU made, so it is noted given; this is about
-        // the first one.
         {
             std::lock_guard<std::mutex> lk(g_counters_given_mu);
-            if (g_counters_given.count(c.word) || g_counters_given_buffers.count(key) || g_counters_given_buffers.size() >= 65536) continue;
-            g_counters_given_buffers.insert(key);
+            if (g_counters_given.size() >= 65536 || !g_counters_given.insert(key).second) continue;
         }
+        if (c.start == GpuDispatch::kGdsSet) continue;
         g_tc_kept_unset.fetch_add(1, std::memory_order_relaxed);
         std::uint32_t now = 0;
         if (hle_kernel_va_mapped(c.word, 4)) std::memcpy(&now, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(c.word)), 4);
@@ -1300,135 +756,19 @@ void adopt_token_counters(const GpuDispatch& d) {
                  static_cast<unsigned long long>(c.word), k, now, now, now > 0xffff ? " - garbage for a count" : "",
                  static_cast<unsigned long long>(hle_video_flip_count()));
     }
-    if (any) g_tc_adopted.fetch_add(1, std::memory_order_relaxed);
+    if (any) g_tc_dispatches.fetch_add(1, std::memory_order_relaxed);
 }
 
-// BBHOST_GX_TOKEN_COUNTERS=1: the counters bound from the moves through GDS,
-// as before, and the token's compared with them.
-void check_token_counters(GpuDispatch& d) {
-    const GpuDispatch tok = d;
-    for (GpuDispatch::GdsCounter& c : d.gds) c = GpuDispatch::GdsCounter{};
-    d.gds_base = 0;
-    bind_gds_counters(d);
-    g_tc_check_dispatches.fetch_add(1, std::memory_order_relaxed);
-    for (std::uint32_t k = 0; k < GpuDispatch::kGdsCounters; ++k) {
-        const GpuDispatch::GdsCounter& t = tok.gds[k];
-        if (!t.word) continue;
-        const std::uint32_t g = tok.gds_base + k;
-        const GpuDispatch::GdsCounter* p = g >= d.gds_base && g - d.gds_base < GpuDispatch::kGdsCounters ? &d.gds[g - d.gds_base] : nullptr;
-        const bool same = p && p->word == t.word && p->start == t.start && (t.start != GpuDispatch::kGdsSet || p->value == t.value);
-        (same ? g_tc_check_same : g_tc_check_differ).fetch_add(1, std::memory_order_relaxed);
-        if (!same && g_tc_check_differ.load(std::memory_order_relaxed) <= 8) {
-            host_log("gnm exec: program 0x%llx's counter in GDS dword %u: the token's 0x%llx %s %u, the moves' 0x%llx %s %u",
-                     static_cast<unsigned long long>(tok.code_va), g, static_cast<unsigned long long>(t.word),
-                     t.start == GpuDispatch::kGdsSet ? "set to" : "kept", t.value, static_cast<unsigned long long>(p ? p->word : 0),
-                     !p ? "-" : p->start == GpuDispatch::kGdsSet ? "set to" : p->start == GpuDispatch::kGdsCopy ? "copied" : "kept",
-                     p ? p->value : 0u);
-        }
-    }
-}
+std::atomic<std::uint64_t> g_query_tokens[3] = {};  // occlusion queries' begins, ends and other dumps
 
-// DMA_DATA into or out of GDS.
-void gds_dma(const std::uint32_t* b, unsigned src_sel, unsigned dst_sel, std::size_t bytes) {
-    static std::atomic<int> off_logs{0}, other_logs{0}, unknown_logs{0}, far_logs{0}, failed_logs{0};
-    if (!host_gpu_gds_counters()) {
-        gds_log_once(off_logs, "gnm exec: DMA_DATA through GDS (select %llu to %llu) dropped: GDS counters are off (BBHOST_GDS_COUNTERS=0)", src_sel,
-                     dst_sel);
-        return;
-    }
-    const std::uint32_t n = static_cast<std::uint32_t>(bytes / 4);
-    if (dst_sel == 1 && (src_sel == 0 || src_sel == 2 || src_sel == 3)) {
-        const std::uint32_t at = b[3] / 4;  // a GDS byte offset
-        const std::uint64_t src = gpu_va(b[1], b[2]);
-        for (std::uint32_t k = 0; k < n; ++k) {
-            if (at + k >= kGdsDwords) {
-                gds_log_once(far_logs, "gnm exec: DMA_DATA into GDS dword %llu, past the %llu followed: dropped", at + k, kGdsDwords);
-                break;
-            }
-            GdsHeld& h = t_gds[at + k];
-            if (src_sel == 2) {
-                h.kind = GdsHeld::kValue;
-                h.value = b[1];
-            } else {
-                h.kind = GdsHeld::kWord;
-                h.word = src + 4ull * k;
-                note_counter_word(h.word);
-            }
-        }
-        g_gds_loads.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    if (src_sel == 1 && (dst_sel == 0 || dst_sel == 3)) {
-        const std::uint32_t at = b[1] / 4;
-        const std::uint64_t dst = gpu_va(b[3], b[4]);
-        for (std::uint32_t k = 0; k < n; ++k) {
-            const std::uint64_t to = dst + 4ull * k;
-            if (at + k >= kGdsDwords) {
-                gds_log_once(far_logs, "gnm exec: DMA_DATA out of GDS dword %llu, past the %llu followed: dropped", at + k, kGdsDwords);
-                break;
-            }
-            GdsHeld& h = t_gds[at + k];
-            note_counter_word(to);
-            if (h.kind == GdsHeld::kWord && h.word == to) {
-                g_gds_stores_folded.fetch_add(1, std::memory_order_relaxed);  // back where it came from: the word holds it
-                continue;
-            }
-            bool ok = false;
-            if (h.kind == GdsHeld::kWord) {
-                ok = host_gpu_counter_copy(to, h.word, 4);
-            } else if (h.kind == GdsHeld::kValue) {
-                ok = host_gpu_counter_fill(to, h.value, 4);
-                if (ok) note_counter_given(to);
-            } else {
-                gds_log_once(unknown_logs, "gnm exec: DMA_DATA out of GDS dword %llu, which nothing loaded, to 0x%llx: dropped",
-                             at + k, static_cast<unsigned long long>(to));
-                continue;
-            }
-            if (!ok) {
-                gds_log_once(failed_logs, "gnm exec: DMA_DATA out of GDS dword %llu to 0x%llx could not go on the GPU's timeline: dropped", at + k,
-                             static_cast<unsigned long long>(to));
-                continue;
-            }
-            h.kind = GdsHeld::kWord;  // the dword's count is that word's now
-            h.word = to;
-            g_gds_stores_moved.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
-    }
-    gds_log_once(other_logs, "gnm exec: DMA_DATA from select %llu to select %llu through GDS is not a counter's move: dropped", src_sel, dst_sel);
-}
-
-// An occlusion query's begin where the GPU writes the counts
-// (host_gpu_zpass_begin says no: BBHOST_OCCLUSION_LANDED=0, or the labels are
-// GPU fills): its 128-byte block zeroed on the GPU's timeline, in stream order
-// - after the dumps of the block's last query, before this one's - as the
-// DMA_DATA fill that did it went there behind the barrier before it. The CP's
-// own writes after it go there too (cp_write_after_waits).
-// Where the block is not in imported memory, on the CPU as the fill did.
-std::atomic<std::uint64_t> g_query_tokens[3] = {}, g_query_resets_cpu{0};
-void query_reset(std::uint64_t block) {
-    static const std::uint8_t kZeros[128] = {};
-    std::uint64_t serial = 0;
-    if (host_gpu_mem_write_ordered(block, kZeros, sizeof(kZeros), &serial)) {
-        record(block, kZeros, sizeof(kZeros), false);
-        t_cp_writes_need = std::max(t_cp_writes_need, serial + 1);
-        return;
-    }
-    if (!hle_kernel_va_mapped(block, sizeof(kZeros))) return;
-    g_query_resets_cpu.fetch_add(1, std::memory_order_relaxed);
-    store(block, kZeros, sizeof(kZeros));
-}
-
-// A pixel-pipe counter dump (an occlusion query's begin or end sample) to `va`:
-// the renderer's own occlusion query (host/occlusion.cpp), or, where it cannot
-// place one, the old rising count.
-void zpass_dump(std::uint64_t va, bool zpass_trace) {
-    // The real counters (host/occlusion.cpp): the draws after the
-    // dump are measured by Vulkan occlusion queries and the GPU
-    // writes the counts here once it has run them, before the
-    // labels that follow. Nothing is written now - the game zeroed
-    // the block and reads it as not ready until then.
-    if (host_gpu_zpass_dump(va)) return;
+// A pixel-pipe counter dump (an occlusion query's begin or end sample) to `va`,
+// `begins` a query's begin: its block is cleared too. The renderer's own
+// occlusion queries measure the draws after it, and the host writes the count
+// there once the GPU has run them, ahead of the labels that follow
+// (host/occlusion.cpp) - until then the game reads the block as not ready. Where
+// they do not take it, the old rising count.
+void zpass_dump(std::uint64_t va, bool begins) {
+    if (host_gpu_zpass_dump(va, begins)) return;
     // Per pixel pipe: [this sample, the next one], 16 bytes apart.
     constexpr int kPixelPipes = 8;  // 16 on a Neo; the game reads as many as it wrote
     constexpr std::uint64_t kValid = 1ull << 63;
@@ -1454,26 +794,18 @@ void zpass_dump(std::uint64_t va, bool zpass_trace) {
         // 0x256a2f0, YEBIS 0x15db3c0) want bit 63 in all 16 words,
         // so no query ever completed: GX culling entries stayed
         // pending and YEBIS's luminance analysis took an
-        // uninitialised count.
+        // uninitialised count. (A begin's block is cleared whole: no
+        // older end pairs with it.)
         const std::uint64_t word = now | kValid;
-        for (int i = 0; i < kPixelPipes; ++i) store(va + 16 * static_cast<std::uint64_t>(i), &word, sizeof(word));
-        // With BBHOST_ZPASS_TRACE an end dump (at block+8) prints the
-        // block: a query the game can finish has bit 63 in all 16.
-        if (zpass_trace && (va & 15) == 8) {
-            static std::atomic<int> blocks{0};
-            if (blocks.fetch_add(1) < 12) {
-                const auto* q = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(va - 8));
-                int valid = 0;
-                for (int i = 0; i < kPixelPipes * 2; ++i) valid += (q[i] & kValid) != 0;
-                host_log("zpass: block 0x%llx: %d of 16 words valid, pipe 0 begin 0x%llx end 0x%llx",
-                         static_cast<unsigned long long>(va - 8), valid, static_cast<unsigned long long>(q[0]),
-                         static_cast<unsigned long long>(q[1]));
-            }
+        if (begins) {
+            const std::uint64_t none[2 * kPixelPipes] = {};
+            store(va, none, sizeof(none));
         }
+        for (int i = 0; i < kPixelPipes; ++i) store(va + 16 * static_cast<std::uint64_t>(i), &word, sizeof(word));
         static std::atomic<int> logs{0};
         if (logs.fetch_add(1) == 0) {
             host_log("HLE fake: the pixel-pipe counters an occlusion query samples are a rising count, not the pixels drawn "
-                     "(first dump to 0x%llx; BBHOST_OCCLUSION=0, or the block is not in imported memory)",
+                     "(first dump to 0x%llx; BBHOST_OCCLUSION=0, or the renderer could not take it)",
                      static_cast<unsigned long long>(va));
         }
     }
@@ -1481,9 +813,8 @@ void zpass_dump(std::uint64_t va, bool zpass_trace) {
 
 // BBHOST_LIST_RESOLVE=runs: what a packet the walk acts on is to the runs of
 // GX-native draws a list's resolution would cover (host/list_resolve.h). The
-// draw tokens themselves are counted where they draw; register packets, which
-// only draw packets read, NOPs without a token and barrier tokens (counted)
-// end nothing.
+// draw tokens themselves are counted where they draw; NOPs without a token,
+// barrier tokens (counted) and packets that are not run end nothing.
 // What a packet is to the runs: the split it makes, kSplitNone for nothing,
 // or kSplitBarrier for a barrier token (counted, no split).
 constexpr int kSplitNone = -1, kSplitBarrier = -2;
@@ -1499,24 +830,14 @@ int list_split_of(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
                     return kSplitLabel;  // where the label was (decomp/gx/block_release.cpp, decomp/gx/arena_retire.cpp)
                 case kGxListMagic: return kSplitCall;  // a list's spans follow (host/gxvk_list_token.h)
                 case kGxYebisMagic: case kGxScaleformMagic: return kSplitOtherDraw;
-                case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
-                case kGxCountCopyMagic:
+                case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic: case kGxCountCopyMagic:
                     return kSplitCopy;
                 case kGxDispatchMagic: return kSplitDispatch;
                 default: return kSplitNone;
             }
         case kWaitRegMem: return kSplitWait;
         case kEventWriteEop: case kEventWriteEos: case kReleaseMem: return kSplitLabel;
-        case kEventWrite: return kSplitQuery;
-        case kWriteData: case kDmaData: return kSplitCpWrite;
-        case kSetPredication: return kSplitPredication;
-        case kWriteConstRam: case kDumpConstRam: case kIncrementCeCounter: case kIncrementDeCounter: case kWaitOnCeCounter:
-        case kWaitOnDeCounterDiff:
-            return kSplitConstantEngine;
-        case kIndirectBuffer: case kIndirectBufferConst: return kSplitCall;
-        case kDrawIndex2: case kDrawIndexAuto: case kDrawIndexOffset2: case kDrawIndirect: case kDrawIndexIndirect:
-            return kSplitPacketDraw;
-        case kDispatchDirect: case kDispatchIndirect: return kSplitDispatch;
+        case kIndirectBuffer: return kSplitCall;
         default: return kSplitNone;
     }
 }
@@ -1568,31 +889,6 @@ void segment_give_back(std::uint64_t id) {
     count_own(g_draws);
     host_gpu_segment_skipped(
         timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1 : 0, !ok);
-}
-
-// BBHOST_GXVK_SEGMENTS_FLAGS=needed: whether the next GX-native draw token after
-// the packets from p (none between that the command processor does in order)
-// is the first member of a segment ready to splice - the draw before it begins
-// its pass able to hold the segment's secondary.
-bool segment_follows_next(const std::uint32_t* p) {
-    const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
-    for (int packets = 0; packets < 8 && p + 1 < end; ++packets) {
-        const std::uint32_t hdr = p[0];
-        if ((hdr >> 30) != 3) return false;
-        const std::size_t cnt = ((hdr >> 16) & 0x3fff) + 1;
-        if (p + 1 + cnt > end) return false;
-        const std::uint32_t op = (hdr >> 8) & 0xff;
-        const std::uint32_t* body = p + 1;
-        if (op == kNop && cnt >= 3 && body[0] == kGxNativeMagic) {
-            std::uint32_t count = 0;
-            std::uint64_t word = 0;
-            const std::uint64_t next = body[1] | (static_cast<std::uint64_t>(body[2]) << 32);
-            return hle_gx_native_fed(next) && host_gpu_segment_ids(next, &count, &word) != nullptr;  // (a draw the pool never saw: no segment)
-        }
-        if (list_split_of(op, body, cnt) >= 0) return false;
-        p += 1 + cnt;
-    }
-    return false;
 }
 
 // Draw tokens the pool was never given (stored while it rested), counted
@@ -1741,7 +1037,6 @@ void run_commit_after(const std::uint32_t* p, const GpuDrawInputs& first) {
 }
 
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth) {
-    t_next_packet = b + n;
     if (list_resolve::on()) note_list_packet(op, b, n);
     if (gxvk_lists::census()) gxvk_lists::cp_packet(list_split_of(op, b, n));
     switch (op) {
@@ -1757,217 +1052,20 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 write_sel(gpu_va(b[2], b[3]), (b[1] >> 29) & 7, b[4], b[5]);
             }
             break;
-        case kEventWrite: {
-            // The pixel-pipe counters behind an occlusion query. The game
-            // samples them around a proxy it draws for a light - the moon -
-            // and sizes that light's glare by how many pixels passed: two
-            // PixelPipeStatDump events (57, index 1) write one counter per
-            // pixel pipe, bit 63 marking it valid, and the game reads the
-            // difference. Left alone, the memory kept whatever it held, and
-            // the moon's glare flickered and swelled over the whole screen.
-            const unsigned type = b[0] & 0x3f, index = (b[0] >> 8) & 0xf;
-            // BBHOST_ZPASS_TRACE=1: the draws each pair of samples brackets -
-            // the game samples the counters around a proxy it draws for a
-            // light, and those draws are meant to be measured, not seen.
-            static const bool zpass_trace = [] {
-                const char* e = std::getenv("BBHOST_ZPASS_TRACE");
-                return e && e[0] == '1';
-            }();
-            if (zpass_trace && index == kEventIndexZpassDone) {
-                static std::atomic<int> logs{0};
-                if (logs.fetch_add(1) < 40) {
-                    host_log("zpass: event type %u at draw %llu", type, static_cast<unsigned long long>(g_draws.load()));
-                }
-            }
-            if (type == kPixelPipeStatDump && index == kEventIndexZpassDone && n >= 3) zpass_dump(gpu_va(b[1], b[2]), zpass_trace);
+        case kEventWriteEos:
+            // [0] event, [1] addr_lo, [2] addr_hi[15:0] | cmd[31:29], [3] data. cmd 2 (signal fence) writes the data when
+            // the event retires: how the engine says "this flush is done" to the CPU's wait in its resource-map path,
+            // which hangs the game on "== Stall during rendering at flush N" when it does not come. The game writes no
+            // other (they store GDS or append counts, not a label).
+            if (n >= 4 && ((b[2] >> 29) & 7) == 2) cp_write(gpu_va(b[1], b[2]), &b[3], 4);
+            else not_run_packet(op, b, n, "an end-of-shader event that writes no label");
             break;
-        }
-        case kSetPredication: {
-            // [0] start address lo (16-byte aligned), [1] address hi[7:0] |
-            // PRED_BOOL[8] (1: draw if visible) | HINT[12] | PRED_OP[18:16]
-            // (0 clear, 1 ZPASS, 2 primitive count) | CONTINUE[31]. Gnm's
-            // setZPassPredicationEnable/Disable; the draws between are GX
-            // tokens, not packets carrying the predicate bit, so the span
-            // between a set and its clear is what is predicated
-            // (host/occlusion.cpp). BBHOST_PREDICATION=0 ignores it.
-            if (n < 2) break;
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 4) {
-                host_log("gnm exec: SET_PREDICATION block 0x%llx op %u draw-if-visible %u hint %u continue %u",
-                         static_cast<unsigned long long>(gpu_va(b[0] & ~0xfu, b[1] & 0xff)), (b[1] >> 16) & 7, (b[1] >> 8) & 1,
-                         (b[1] >> 12) & 1, b[1] >> 31);
-            }
-            host_gpu_set_predication(gpu_va(b[0] & ~0xfu, b[1] & 0xff), (b[1] >> 16) & 7, ((b[1] >> 8) & 1) != 0, (b[1] >> 31) != 0);
-            break;
-        }
-        case kDumpConstRam:
-            // Constant RAM into memory, in the draw engine's stream: no constant engine has filled it.
-            not_run_packet(op, b, n, "a constant-RAM dump in the draw engine's stream");
-            break;
-        case kWriteConstRam:
-        case kIncrementCeCounter:
         case kIncrementDeCounter:
         case kWaitOnCeCounter:
-        case kWaitOnDeCounterDiff:
-            // The constant engine's packets in the draw engine's stream: its counters and waits, a write of its RAM. No
-            // constant engine runs - a constant-engine buffer that does more than write its constant RAM is not run
-            // (host/cp_handover.h) - so there is nothing for them to do.
+            // The draw engine's side of the constant engine's counters. No constant engine runs, so there is nothing to
+            // count or to wait for (written with BBHOST_CP_DEAD_PACKETS=0 only).
             break;
-        case kEventWriteEos: {
-            // [0] event, [1] addr_lo, [2] addr_hi[15:0] | cmd[31:29], [3] data.
-            // cmd 2 (signal fence) writes the 32-bit data when the event
-            // retires; that is how the engine signals "this flush is done" for
-            // the CPU-side wait in its resource-map path, so dropping it hangs
-            // the game on "== Stall during rendering at flush N". cmd 1 stores
-            // GDS contents, which we have no GDS for.
-            if (n < 4) break;
-            const unsigned cmd = (b[2] >> 29) & 7;
-            if (cmd == 2) {
-                cp_write(gpu_va(b[1], b[2]), &b[3], 4);
-            } else if (cmd == 1) {
-                static std::atomic<int> logs{0};
-                if (logs.fetch_add(1) < 4) {
-                    host_log("HLE fake: EVENT_WRITE_EOS GDS store to 0x%llx ignored (no GDS)",
-                             static_cast<unsigned long long>(gpu_va(b[1], b[2])));
-                }
-            }
-            break;
-        }
-        case kWriteData: {
-            // [0] dst_sel[11:8] (5 = memory), wr_confirm, [1] addr_lo, [2] addr_hi, [3..] payload
-            if (n >= 4 && (((b[0] >> 8) & 0xf) == 5 || ((b[0] >> 8) & 0xf) == 1)) {
-                // The CP writes this itself, ahead of the shader pipeline,
-                // as on hardware (the game orders it against GPU work with
-                // EOP labels, which are GPU-side here).
-                const std::uint64_t va = gpu_va(b[1], b[2]);
-                // Into a GDS counter's word: on the GPU's timeline, after the
-                // dispatches before it that count in the word.
-                if (host_gpu_gds_counters() && covers_counter_word(va, (n - 3) * 4)) {
-                    bool ok = true;
-                    for (std::size_t k = 0; k + 3 < n && ok; ++k) ok = host_gpu_counter_fill(va + 4 * k, b[3 + k], 4);
-                    if (ok) {
-                        for (std::size_t k = 0; k + 3 < n; ++k) note_counter_given(va + 4 * k);
-                        g_counter_writes.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
-                }
-                const std::size_t bytes = (n - 3) * 4;
-                if (cp_write_after_waits(va, &b[3], bytes)) {
-                    record(va, &b[3], bytes, false);  // host_gpu_mem_write_ordered told the shadow
-                    g_exec_writes.fetch_add(1);
-                    break;
-                }
-                store(va, &b[3], bytes);
-            }
-            break;
-        }
-        case kDmaData: {
-            // [0] cntl: src_sel[30:29] (0 mem, 1 GDS, 2 data, 3 mem through L2), dst_sel[21:20] (0 mem, 1 GDS,
-            // 3 mem through L2); [1] src_lo/data, [2] src_hi, [3] dst_lo, [4] dst_hi, [5] size[20:0] bytes
-            if (n >= 6) {
-                const unsigned src_sel = (b[0] >> 29) & 3;
-                const unsigned dst_sel = (b[0] >> 20) & 3;
-                const std::size_t bytes = b[5] & 0x1fffffu;
-                const std::uint64_t dst = gpu_va(b[3], b[4]);
-                if (bytes == 0) break;
-                if (t_count_check.active && src_sel != 2 && src_sel != 1 && !((b[5] >> 27) & 1)) {
-                    t_count_check.active = false;
-                    const bool same = t_count_check.dst == dst && t_count_check.src == gpu_va(b[1], b[2]) && bytes == 4;
-                    (same ? g_cc_same : g_cc_differ).fetch_add(1, std::memory_order_relaxed);
-                    if (!same && g_cc_differ.load() <= 8) {
-                        host_log("gnm exec: CopyStructureCount token 0x%llx <- 0x%llx; the packet after it copies 0x%llx <- 0x%llx, %zu bytes",
-                                 static_cast<unsigned long long>(t_count_check.dst), static_cast<unsigned long long>(t_count_check.src),
-                                 static_cast<unsigned long long>(dst), static_cast<unsigned long long>(gpu_va(b[1], b[2])), bytes);
-                    }
-                }
-                if (src_sel == 1 || dst_sel == 1) {
-                    gds_dma(b, src_sel, dst_sel, bytes);
-                    break;
-                }
-                if (dst_sel != 0 && dst_sel != 3) {
-                    static std::atomic<int> logs{0};
-                    if (logs.fetch_add(1) < 4) host_log("gnm exec: DMA_DATA to select %u (reserved) dropped", dst_sel);
-                    break;
-                }
-                // Into or out of a GDS counter's word: on the GPU's timeline,
-                // where the word's value is (CopyStructureCount, a reset).
-                if (host_gpu_gds_counters() && (covers_counter_word(dst, bytes) || (src_sel != 2 && covers_counter_word(gpu_va(b[1], b[2]), bytes)))) {
-                    const bool ok = src_sel == 2 ? host_gpu_counter_fill(dst, b[1], bytes) : host_gpu_counter_copy(dst, gpu_va(b[1], b[2]), bytes);
-                    if (ok) {
-                        for (std::size_t k = 0; k + 4 <= bytes && k < 64; k += 4) note_counter_given(dst + k);
-                        (src_sel == 2 ? g_counter_writes : g_counter_reads).fetch_add(1, std::memory_order_relaxed);
-                        // A count copied out (CopyStructureCount into a draw's
-                        // arguments): its destination now holds a GPU value too.
-                        if (src_sel != 2) note_gpu_args(dst, bytes < 64 ? bytes : 64);
-                        break;
-                    }
-                    static std::atomic<int> logs{0};
-                    if (logs.fetch_add(1) < 4) {
-                        host_log("gnm exec: DMA_DATA with a GDS counter's word (0x%llx <- 0x%llx, %zu bytes) could not go on the GPU's timeline: "
-                                 "done at once", static_cast<unsigned long long>(dst), static_cast<unsigned long long>(gpu_va(b[1], b[2])), bytes);
-                    }
-                }
-                // CP DMA runs on the CP, ahead of the shader pipeline, so
-                // it is done here at once: the resource tables Gnmx's
-                // constant update engine copies this way must be readable
-                // when the following draw is recorded. A fill that covers
-                // a render target clears the image instead (the image is
-                // the target's storage here).
-                if (src_sel == 2) {
-                    warn_if_over_command_buffer("DMA fill", dst, bytes);
-                    if (hle_kernel_va_mapped(dst, bytes)) {
-                        record(dst, &b[1], bytes);
-                        g_exec_writes.fetch_add(1);
-                        static std::atomic<int> logs{0};
-                        if (bytes >= (1u << 20) && logs.fetch_add(1) < 40) {
-                            host_log("gnm exec: DMA fill 0x%llx %zu bytes with 0x%08x", static_cast<unsigned long long>(dst), bytes, b[1]);
-                        }
-                        const bool target = host_gpu_clear_target(dst, b[1], bytes);
-                        if (!target) {
-                            // After a passed wait: the words on the GPU's timeline (cp_write_after_waits).
-                            thread_local std::vector<std::uint32_t> words;
-                            const std::uint32_t* data = nullptr;
-                            if (bytes / 4 && bytes <= 65536 && cp_writes_need_gpu()) {
-                                words.assign(bytes / 4, b[1]);
-                                data = words.data();
-                            }
-                            if (!cp_write_after_waits(dst, data, bytes / 4 * 4)) {
-                                auto* d = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(dst));
-                                for (std::size_t i = 0; i < bytes / 4; ++i) {
-                                    d[i] = b[1];
-                                }
-                            }
-                        }
-                    }
-                } else if (src_sel == 0 || src_sel == 3) {
-                    const std::uint64_t src = gpu_va(b[1], b[2]);
-                    warn_if_over_command_buffer("DMA copy", dst, bytes);
-                    if (hle_kernel_va_mapped(src, bytes) && hle_kernel_va_mapped(dst, bytes)) {
-                        // After a passed wait: the bytes on the GPU's timeline
-                        // (cp_write_after_waits) - when they are on the CPU, that
-                        // is: no GPU write to the source is still to land.
-                        thread_local std::vector<std::uint8_t> copied;
-                        const void* data = nullptr;
-                        if (bytes <= 65536 && (dst >= src + bytes || src >= dst + bytes) && cp_writes_need_gpu() &&
-                            !host_gpu_writes_pending(src, bytes)) {
-                            copied.resize(bytes);
-                            host_gpu_read_guest(src, bytes, copied.data());
-                            data = copied.data();
-                        }
-                        const bool on_gpu = cp_write_after_waits(dst, data, bytes);
-                        record(dst, data ? data : reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)), bytes);
-                        g_exec_writes.fetch_add(1);
-                        if (!on_gpu) {
-                            std::memmove(reinterpret_cast<void*>(static_cast<std::uintptr_t>(dst)),
-                                         reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)), bytes);
-                        }
-                    }
-                }
-            }
-            break;
-        }
         case kIndirectBuffer:
-        case kIndirectBufferConst:
             // [0] addr_lo, [1] addr_hi, [2] size in dwords
             if (g_trace) {
                 static std::atomic<int> iblogs{0};
@@ -2067,19 +1165,13 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                         // thousands of waits a frame), and submitting for each
                         // one chopped the frame into three-draw command buffers.
                         bool pending_ok = false;
-                        std::uint64_t pending_serial = 0;
                         {
                             std::lock_guard<std::mutex> lk(g_pending_mu);
                             std::uint32_t pv = 0;
-                            if (g_pending_labels.get(va, pv, pending_serial)) {
-                                pending_ok = wait_reg_mem::passes(fn, pv, ref, mask);
-                            }
+                            if (g_pending_labels.get(va, pv)) pending_ok = wait_reg_mem::passes(fn, pv, ref, mask);
                         }
                         if (pending_ok) {
                             g_wait_pending.fetch_add(1);
-                            // What the CP itself writes after this wait goes
-                            // behind the label's submission (cp_write_after_waits).
-                            t_cp_writes_need = std::max(t_cp_writes_need, pending_serial + 1);
                             break;
                         }
                     }
@@ -2118,20 +1210,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                                      static_cast<unsigned long long>(va), fn, ref, mask, v);
                             log_wait_context(b, n, depth, va, p);
                         }
-                        // BBHOST_FORCE_LABELS=1 also writes the expected value so CPU
-                        // pollers proceed; default leaves the label alone (garbage
-                        // compute output must not look "ready").
-                        static const bool force_labels = [] {
-                            const char* e = std::getenv("BBHOST_FORCE_LABELS");
-                            return e && e[0] == '1';
-                        }();
-                        if (force_labels) {
-                            if (fn == 3 || fn == 5 || fn == 2) {
-                                __atomic_store_n(const_cast<std::uint32_t*>(p), ref, __ATOMIC_RELEASE);
-                            } else if (fn == 6) {
-                                __atomic_store_n(const_cast<std::uint32_t*>(p), ref + 1, __ATOMIC_RELEASE);
-                            }
-                        }
                         break;
                     }
                     host_sleep_us(20);
@@ -2139,39 +1217,19 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             break;
         }
-        case kDrawIndexAuto:
-        case kDrawIndex2:
-        case kDrawIndexOffset2:
-        case kDrawIndirect:
-        case kDrawIndexIndirect:
-            // A draw packet: every GX draw is a token, and no register file is kept for a packet to draw from.
-            not_run_packet(op, b, n, "a draw packet");
-            break;
-        case kDispatchDirect:
-        case kDispatchIndirect:
-            // A dispatch packet: dispatches are tokens (gx-dispatch: fallbacks by reason), and no register file is kept.
-            not_run_packet(op, b, n, "a dispatch packet");
-            break;
         case kNop:
             note_token_shape(b, n);
-            // A GX pipeline drain, as a barrier token: the wait it was.
+            // A GX pipeline drain, as a barrier token.
             if (n >= 1 && b[0] == kGxBarrierMagic) {
-                t_barrier_pending = true;
                 g_barrier_tokens.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
-            // An occlusion query's begin or end (decomp/gx/query_token.cpp):
-            // a begin's block reset on the GPU's timeline, in stream order
-            // with the dumps around it, then the dump.
+            // An occlusion query's begin or end (decomp/gx/query_token.cpp).
             if (n >= 3 && b[0] == kGxQueryMagic) {
                 const std::uint64_t block = (b[1] & ~7u) | (static_cast<std::uint64_t>(b[2]) << 32);
                 const unsigned kind = b[1] & 3;
                 g_query_tokens[kind < 3 ? kind : 2].fetch_add(1, std::memory_order_relaxed);
-                if (kind == 0) {
-                    if (host_gpu_zpass_begin(block)) break;  // the host clears the block and writes the count behind the submission
-                    query_reset(block);
-                }
-                zpass_dump(kind == 1 ? block + 8 : block, false);
+                zpass_dump(kind == 1 ? block + 8 : block, kind == 0);
                 break;
             }
             // A block-pool node's release (decomp/gx/block_release.cpp) or a
@@ -2218,7 +1276,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                         list_resolve::run_fork(following, stop, static_cast<std::uint64_t>(ns));
                     }
                 }
-                // Stage 4b.1b (BBHOST_GXVK_LISTS=splice): the pool's commit of the
+                // Stage 4b.1b (the pool's commits, host/gxvk_lists.h): the pool's commit of the
                 // draw spliced in, where it falls in the run open here.
                 const std::uint64_t token_id = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
                 if (in && !committed && fed && gxvk_lists::splice() && !list_resolve::commit_draws() && host_gpu_splice(token_id)) {
@@ -2234,17 +1292,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (lists_census) {
                         if (const GxDrawObjects* o = hle_gx_trace_objects()) gxvk_lists::cp_draw_begin(*in, *o);
                     }
-                    // Stage 4b.1a's compare (BBHOST_GXVK_LISTS=2): the draw's lookups against the pool's.
-                    const bool look = gxvk_lists::compare() && !list_resolve::commit_draws() && gxvk_lists::look_due();
-                    if (look) gxvk_lists::cp_look_begin(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
-                    const bool flags_needed = host_gpu_segment_flags_needed();
-                    if (flags_needed) host_gpu_segment_follows(segment_follows_next(b + n));
                     const bool compare = gxvk_lists::splice_compare() || host_gpu_splice_compares();
                     if (compare) host_gpu_splice_compare_begin(token_id);
                     native_draw(in, "native");
-                    if (flags_needed) host_gpu_segment_follows(false);
                     if (compare) host_gpu_splice_compare(token_id);
-                    if (look) gxvk_lists::cp_look_end();
                     if (lists_census) gxvk_lists::cp_draw_end();
                     // The run commit resting (list_resolve::run_resting, its duty): no fork - the run's draws are
                     // drawn in order as the walk reaches them. Only a new run waits on it: one forked before the
@@ -2271,8 +1322,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 g_copy_nops.fetch_add(1, std::memory_order_relaxed);
                 hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             }
-            // A GX fill's token.
-            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxUploadMagic) hle_gx_upload_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxImageCopyMagic) hle_gx_image_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxClearMagic) {
@@ -2281,24 +1330,15 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             if (n >= 3 && b[0] == kGxCountCopyMagic) {
                 std::uint64_t dst = 0, src = 0;
-                bool check = false;
-                if (hle_gx_count_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &dst, &src, &check)) {
-                    if (!check) {
-                        cp_count_copy(dst, src);
-                    } else {
-                        if (t_count_check.active) g_cc_no_packet.fetch_add(1, std::memory_order_relaxed);
-                        t_count_check = CountCheck{true, dst, src};
-                    }
-                }
+                if (hle_gx_count_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &dst, &src)) cp_count_copy(dst, src);
             }
             // A dispatch token.
             if (n >= 3 && b[0] == kGxDispatchMagic) {
-                CpDispatchTimer timer(1);
+                const CpDispatchTimer timer;
                 if (const GpuDispatch* dp = hle_gx_dispatch_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32))) {
                     g_dispatches.fetch_add(1);
                     GpuDispatch dd = *dp;
                     if (dd.indirect_va) {
-                        note_gpu_args(dd.indirect_va, 12);
                         if (!hle_kernel_va_mapped(dd.indirect_va, 12)) break;
                         const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(dd.indirect_va));
                         dd.dim[0] = a[0];
@@ -2307,7 +1347,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                         // What memory holds now is not what the GPU will read
                         // when the counts come from the GPU (a counter copied
                         // into them earlier in this stream): the dispatch stays
-                        // indirect and the GPU decides, as the packet path does.
+                        // indirect and the GPU decides.
                         if (host_gpu_gds_counters()) {
                             for (std::uint32_t& v : dd.dim) v = v ? v : 1;
                         } else if (!a[0] || !a[1] || !a[2]) {
@@ -2315,18 +1355,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                         }
                     }
                     if (dd.dim[0] && dd.dim[1] && dd.dim[2] && dd.threads[0]) {
-                        // The counters: from the token (the engine's objects), or
-                        // from the moves through GDS around it (checked against the
-                        // token's when it carries them).
-                        bool token_counters = false;
-                        for (const GpuDispatch::GdsCounter& c : dd.gds) token_counters |= c.word != 0;
-                        if (dd.gds_from_token) {
-                            adopt_token_counters(dd);
-                        } else if (token_counters) {
-                            check_token_counters(dd);
-                        } else {
-                            bind_gds_counters(dd);
-                        }
+                        if (dd.gds_from_token) note_token_counters(dd);
                         if (!host_gpu_dispatch(dd)) g_dispatch_failed.fetch_add(1);
                     }
                 }
@@ -2346,29 +1375,9 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             break;
         default:
+            // Nothing the game calls writes one into a host list: its draws, dispatches, copies and fills are tokens.
+            not_run_packet(op, b, n, "a kind the command processor does not run");
             break;
-    }
-}
-
-// BBHOST_ARENA_MONITOR=1: a callee the CP runs for a job, read where the game
-// wrote it, in a command-arena chunk that early free released after that job
-// was submitted.
-void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
-    std::uint64_t chunk = 0;
-    if (!bytes || !hle_gx_arena_overlap(va, bytes, &chunk)) return;
-    std::uint64_t freed_event = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_arena_mu);
-        const auto it = g_arena_life.find(chunk);
-        if (it == g_arena_life.end()) return;
-        freed_event = it->second.last_free_event;
-    }
-    if (freed_event <= t_job_free_event) return;
-    if (g_arena_stale_walks.fetch_add(1) < 16) {
-        host_log("arena: CP runs 0x%llx (%llu bytes, depth %d) in chunk 0x%llx, early-freed (event %llu) after its job was "
-                 "submitted (event %llu)",
-                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), depth, static_cast<unsigned long long>(chunk),
-                 static_cast<unsigned long long>(freed_event), static_cast<unsigned long long>(t_job_free_event));
     }
 }
 
@@ -2393,7 +1402,7 @@ void flush_op_counts() {
 
 int hle_gnm_list_split_of(std::uint32_t op, const std::uint32_t* body, std::size_t n) {
     // (Another GX-native draw's token keeps two draws from one segment too: one the pool was not given.)
-    if (op == kNop && n >= 3 && body[0] == kGxNativeMagic) return list_resolve::kSplitPacketDraw;
+    if (op == kNop && n >= 3 && body[0] == kGxNativeMagic) return list_resolve::kSplitOtherDraw;
     return list_split_of(op, body, n);
 }
 
@@ -2462,7 +1471,6 @@ void call_program(std::uint64_t va, std::size_t dw, int depth) {
     items.reserve(packets.size());
     const auto* const base = reinterpret_cast<const std::uint32_t*>(copy.data());
     for (const host_lists::Packet& p : packets) items.push_back({base + p.at, p.n, 0, 0, nullptr});
-    if (t_job_free_event != ~0ull) note_stale_walk(va, bytes, depth + 1);
     const std::uint64_t saved_lo = t_ib_from_lo, saved_bytes = t_ib_from_bytes;
     t_ib_from_lo = va;
     t_ib_from_bytes = bytes;
@@ -2514,7 +1522,6 @@ struct Job {
     // entry there, and nothing of it runs.
     cp_handover::Handed handed;
     std::function<void()> done;
-    std::uint64_t free_event = 0;  // g_arena_free_event when submitted (BBHOST_ARENA_MONITOR)
     std::uint64_t seq = 0;         // its place among every submission (hle_gnm_submitted_total once it was counted)
     // The ranges as the game submitted them: where a program's packets came from, for the wait log.
     std::vector<std::pair<const void*, std::size_t>> origin{};
@@ -2784,10 +1791,8 @@ void cp_thread(Queue* q, int id) {
             }
         }
         cpu_profile_tick(profile);
-        t_job_free_event = g_arena_monitor ? job.free_event : ~0ull;
         t_cp_job_seq = job.seq;
         host_gpu_set_write_tag(job.round_seq, &t_cur_op);
-        for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         std::size_t next_program = 0, next_range = 0;
         for (std::size_t i = 0; i < job.cbs.size(); ++i) {
             // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1).
@@ -2813,12 +1818,10 @@ void cp_thread(Queue* q, int id) {
             // A handed-over range's program; a range with none has no entry - counted at its submission, nothing run.
             if (const cp_handover::RangeProgram* const rp = job.handed.at(i, next_range)) run_range_program(job, i, *rp);
         }
-        apply_arena_frees();  // the job's ranges are all run
-        t_job_free_event = ~0ull;
         if (list_resolve::on()) list_resolve::split(list_resolve::kSplitSubmission);
         if (gxvk_lists::census() && id == 0) gxvk_lists::cp_submission_end();
         // Submit after every job: its labels - held back to the end of the
-        // command buffer (host_gpu_mem_write) - then land when its own work
+        // command buffer (host_gpu_mem_write_serial) - then land when its own work
         // has run, as on the console. Recording on into one command buffer
         // while the game's submissions queue up held them back a frame or
         // more, and the GX layer's pool of blocks for draw resource tables,
@@ -3004,7 +2007,6 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         job.done = std::move(done);
         q->jobs.push_back(std::move(job));
     }
-    q->jobs.back().free_event = g_arena_free_event.load(std::memory_order_relaxed);
     q->jobs.back().round_seq = round_seq;
     ++q->submitted;
     q->pushed.store(q->submitted, std::memory_order_release);
@@ -3084,15 +2086,6 @@ std::string hle_gnm_flush_reasons() {
         std::snprintf(buf, sizeof(buf), " waits-by-recorded-write:%llu", static_cast<unsigned long long>(g_wait_pending.load()));
         out += buf;
     }
-    {
-        // The CP's own writes (DMA_DATA, WRITE_DATA) and those that first
-        // waited for the GPU to reach a label a wait was passed on.
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), " cp-writes:%llu after-label:%llu on the GPU's timeline, %llu waited (%.1f ms)",
-                      static_cast<unsigned long long>(g_cp_writes.load()), static_cast<unsigned long long>(g_cp_writes_timeline.load()),
-                      static_cast<unsigned long long>(g_cp_writes_waited.load()), static_cast<double>(g_cp_writes_wait_us.load()) / 1000.0);
-        out += buf;
-    }
     for (int op = 0; op < 256; ++op) {
         const std::uint64_t n = g_flush_by_op[op].load();
         if (n) {
@@ -3133,62 +2126,6 @@ std::uint64_t hle_gnm_cp_backlog() {
     return total;
 }
 
-namespace {
-
-// The known arena markers grouped into arenas with the state each marker holds
-// now. One arena's chunks share their offset within a 64 KiB alignment (the
-// two seen: ...018 and ...008 for 256 KiB chunks), and markers are learned out
-// of order, so the low 16 bits group them; distance does not. "Other" values
-// are chunks being filled: the in-use 1 is overwritten while a chunk is used.
-// Caller holds g_arena_mu.
-struct ArenaCount {
-    std::uint64_t first = 0;
-    unsigned markers = 0, free = 0, in_use = 0, retired = 0, other = 0;
-};
-
-std::vector<ArenaCount> arena_counts_locked() {
-    std::map<std::uint64_t, ArenaCount> by_offset;
-    for (const std::uint64_t m : g_arena_markers) {
-        if (!hle_kernel_va_mapped(m, 8)) continue;
-        ArenaCount& a = by_offset[m & 0xffff];
-        if (!a.markers) a.first = m;
-        ++a.markers;
-        const std::uint64_t v = guest_u64(m);
-        if (v == 0) ++a.free;
-        else if (v == 1) ++a.in_use;
-        else if (v == 2) ++a.retired;
-        else ++a.other;
-    }
-    std::vector<ArenaCount> out;
-    for (auto& [offset, a] : by_offset) out.push_back(a);
-    return out;
-}
-
-std::uint64_t g_arena_flips = 0, g_arena_last_low = 0;
-unsigned g_arena_min_free = ~0u;
-int g_arena_low_logs = 0;
-
-}  // namespace
-
-void hle_gnm_arena_flip() {
-    if (!g_arena_monitor) return;
-    const std::uint64_t backlog = hle_gnm_cp_backlog();
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    ++g_arena_flips;
-    for (const ArenaCount& a : arena_counts_locked()) {
-        if (a.markers < 16) continue;  // too little of the arena learned to judge
-        if (a.free < g_arena_min_free) g_arena_min_free = a.free;
-        if (a.free * 8 >= a.markers || g_arena_flips - g_arena_last_low < 30 || g_arena_low_logs >= 200) continue;
-        g_arena_last_low = g_arena_flips;
-        ++g_arena_low_logs;
-        host_log("arena: LOW at flip %llu: arena 0x%llx, %u markers known: %u free, %u in use, %u retired, %u other; "
-                 "completions %llu, foreign writes %llu, cp-backlog %llu",
-                 static_cast<unsigned long long>(g_arena_flips), static_cast<unsigned long long>(a.first), a.markers, a.free, a.in_use,
-                 a.retired, a.other, static_cast<unsigned long long>(g_arena_completions.load()),
-                 static_cast<unsigned long long>(g_arena_foreign.load()), static_cast<unsigned long long>(backlog));
-    }
-}
-
 std::string hle_gnm_arena_report() {
     std::string out;
     char buf[160];
@@ -3198,94 +2135,33 @@ std::string hle_gnm_arena_report() {
                       static_cast<unsigned long long>(g_arena_acquire_failed.load()));
         out += buf;
     }
-    if (const std::uint64_t frees = g_arena_early_frees.load()) {
-        std::snprintf(buf, sizeof(buf), " early frees %llu;", static_cast<unsigned long long>(frees));
-        out += buf;
-    }
-    if (!g_arena_monitor) return out;
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    for (const ArenaCount& a : arena_counts_locked()) {
-        std::snprintf(buf, sizeof(buf), " 0x%llx: %u known, %u free, %u in use, %u retired, %u other;",
-                      static_cast<unsigned long long>(a.first), a.markers, a.free, a.in_use, a.retired, a.other);
-        out += buf;
-    }
-    std::snprintf(buf, sizeof(buf), " min free %u, completions %llu, foreign writes %llu, data writes %llu (%llu KiB)",
-                  g_arena_min_free == ~0u ? 0u : g_arena_min_free, static_cast<unsigned long long>(g_arena_completions.load()),
-                  static_cast<unsigned long long>(g_arena_foreign.load()), static_cast<unsigned long long>(g_arena_data_writes.load()),
-                  static_cast<unsigned long long>(g_arena_data_bytes.load() / 1024));
-    out += buf;
-    char life[480];
-    std::snprintf(life, sizeof(life), "; queued writes into chunks: value 1 %llu, value 4 %llu, other %llu; chunks handed out %llu, "
-                  "with a queued value not in memory %llu, with a write in a submission not completed %llu; "
-                  "CP walks of chunks freed after their job was submitted %llu",
-                  static_cast<unsigned long long>(g_arena_queued_writes[0].load()), static_cast<unsigned long long>(g_arena_queued_writes[1].load()),
-                  static_cast<unsigned long long>(g_arena_queued_writes[2].load()), static_cast<unsigned long long>(g_arena_handed_out.load()),
-                  static_cast<unsigned long long>(g_arena_handed_out_unlanded.load()),
-                  static_cast<unsigned long long>(g_arena_handed_out_queued.load()),
-                  static_cast<unsigned long long>(g_arena_stale_walks.load()));
-    out += life;
-    g_arena_min_free = ~0u;
     return out;
 }
 
 namespace {
 
-// The command arenas the host acquire has seen: what the renderer and the
-// monitor test addresses against. An entry is written before the count that
-// publishes it, so readers take no lock.
-struct ArenaExtent {
-    std::uint64_t allocator = 0, base = 0, end = 0, chunk_bytes = 0;
-};
-ArenaExtent g_arena_extents[8];
-std::atomic<int> g_arena_extent_count{0};
-std::mutex g_arena_extent_mu;
+// The command arenas the host acquire has seen, told to the host lists once
+// each. An entry is written before the count that publishes it, so readers take
+// no lock.
+std::uint64_t g_arena_seen[8];  // their allocators
+std::atomic<int> g_arena_seen_count{0};
+std::mutex g_arena_seen_mu;
 
-void note_arena_extent(const std::uint64_t* allocator) {
+void note_arena(const std::uint64_t* allocator) {
     const std::uint64_t id = reinterpret_cast<std::uintptr_t>(allocator);
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        if (g_arena_extents[i].allocator == id) return;
+    for (int i = 0, n = g_arena_seen_count.load(); i < n; ++i) {
+        if (g_arena_seen[i] == id) return;
     }
-    std::lock_guard<std::mutex> lk(g_arena_extent_mu);
-    const int n = g_arena_extent_count.load();
+    std::lock_guard<std::mutex> lk(g_arena_seen_mu);
+    const int n = g_arena_seen_count.load();
     for (int i = 0; i < n; ++i) {
-        if (g_arena_extents[i].allocator == id) return;
+        if (g_arena_seen[i] == id) return;
     }
     if (n == 8 || !allocator[1] || !allocator[2]) return;
     const std::uint64_t chunk_bytes = allocator[1] * 8;
-    g_arena_extents[n] = {id, allocator[3], allocator[3] + allocator[2] * chunk_bytes, chunk_bytes};
-    g_arena_extent_count.store(n + 1);
+    g_arena_seen[n] = id;
+    g_arena_seen_count.store(n + 1);
     host_lists::note_arena(allocator[3], chunk_bytes, allocator[2]);
-    // BBHOST_ARENA_WATCH=1: a thread that scans this arena's markers every
-    // 2 ms and logs each one that becomes anything but 0, 1 or 2, with what
-    // it was before and where the frame and the host GPU were. The protocol
-    // only ever writes those three; whoever writes anything else is what
-    // leaks the chunk.
-    if (const char* e = std::getenv("BBHOST_ARENA_WATCH"); e && e[0] == '1') {
-        const std::uint64_t base = allocator[3], count = allocator[2];
-        std::thread([base, count, chunk_bytes] {
-            std::vector<std::uint64_t> last(count, 0);
-            int logs = 0;
-            while (logs < 200) {
-                for (std::uint64_t i = 0; i < count; ++i) {
-                    const std::uint64_t v = guest_u64(base + (i + 1) * chunk_bytes - 8);
-                    if (v != last[i]) {
-                        if (v > 2 && logs++ < 200) {
-                            host_log("arena watch: chunk %llu marker 0x%llx: 0x%llx -> 0x%llx at flip %llu, host GPU "
-                                     "completed %llu",
-                                     static_cast<unsigned long long>(i),
-                                     static_cast<unsigned long long>(base + (i + 1) * chunk_bytes - 8),
-                                     static_cast<unsigned long long>(last[i]), static_cast<unsigned long long>(v),
-                                     static_cast<unsigned long long>(hle_video_flip_count()),
-                                     static_cast<unsigned long long>(host_gpu_completed_submits()));
-                            if (logs < 20) host_gpu_explain_value(base + (i + 1) * chunk_bytes - 8, v);
-                        }
-                        last[i] = v;
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-        }).detach();
-    }
     host_log("arena: allocator 0x%llx: %llu chunks of %llu KiB at 0x%llx", static_cast<unsigned long long>(id),
              static_cast<unsigned long long>(allocator[2]), static_cast<unsigned long long>(chunk_bytes / 1024),
              static_cast<unsigned long long>(allocator[3]));
@@ -3293,97 +2169,19 @@ void note_arena_extent(const std::uint64_t* allocator) {
 
 }  // namespace
 
-bool hle_gx_arena_overlap(std::uint64_t va, std::uint64_t bytes, std::uint64_t* chunk_base) {
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        const ArenaExtent& a = g_arena_extents[i];
-        if (va < a.end && va + (bytes ? bytes : 1) > a.base) {
-            if (chunk_base) *chunk_base = va > a.base ? a.base + (va - a.base) / a.chunk_bytes * a.chunk_bytes : a.base;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool hle_gx_arena_marker(std::uint64_t va) {
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        const ArenaExtent& a = g_arena_extents[i];
-        if (va >= a.base && va + 8 <= a.end) return (va + 8 - a.base) % a.chunk_bytes == 0;
-    }
-    return false;
-}
-
-bool hle_gnm_arena_monitor() { return g_arena_monitor; }
-bool hle_gnm_arena_early_free() { return g_arena_early_free; }
-
-// Whether [va, va+bytes) covers a chunk's marker. The first few host-GPU
-// writes that do are logged by the caller: a marker is only ever written by
-// the game (0 -> 1 -> 2) and by the zeroing EVENT_WRITE_EOP.
-bool hle_gx_arena_covers_marker(std::uint64_t va, std::uint64_t bytes) {
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        const ArenaExtent& a = g_arena_extents[i];
-        if (va >= a.end || va + bytes <= a.base) continue;
-        const std::uint64_t lo = va > a.base ? va : a.base;
-        const std::uint64_t hi = va + bytes < a.end ? va + bytes : a.end;
-        // The first marker at or after lo: base + k*chunk - 8.
-        const std::uint64_t k = (lo - a.base + 8 + a.chunk_bytes - 1) / a.chunk_bytes;
-        const std::uint64_t marker = a.base + k * a.chunk_bytes - 8;
-        if (k && marker >= lo && marker + 8 <= hi) return true;
-    }
-    return false;
-}
-
 // The game's command-arena acquire (guest 0x2ad3b80), patched to this at load
 // (runtime.cpp, 1.09 only; BBHOST_ARENA_WAIT=0 keeps the original). The scan is
 // the eboot's: from the chunk after the last one taken (+0x20), claim the first
 // marker holding 0 with a 0 -> 1 compare-and-swap and return 0; otherwise 1 when
 // some chunk is retired (2) and waiting for its completion, 2 when none is.
-// A retired chunk frees only when the host GPU executes the EVENT_WRITE_EOP
-// recorded behind the work that may still read it, which lags further than on
-// hardware, and several game threads take chunks in parallel. The refill
+// A retired chunk frees only once the submission that holds the work before its
+// retirement has run on the host GPU, which lags further than on hardware, and
+// several game threads take chunks in parallel. The refill
 // callback (sub_2aaf230) cannot handle a failure (0x2ab0a98 writes through
 // null), while sub_2aaf030 already retries with a yield: so a failed scan feeds
 // the GPU and scans again, for up to 10 s.
-// BBHOST_ARENA_MONITOR=1: a chunk just handed out, against the writes queued
-// into it during its previous life (note_arena_queued).
-void note_arena_handed_out(std::uint64_t chunk) {
-    // Read before g_arena_mu: every submission before this has run on the GPU.
-    const std::uint64_t completed = host_gpu_completed_submits();
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    g_arena_handed_out.fetch_add(1, std::memory_order_relaxed);
-    auto it = g_arena_life.find(chunk);
-    if (it == g_arena_life.end()) return;
-    ArenaChunkLife& life = it->second;
-    unsigned unlanded = 0, waiting = 0;
-    ArenaQueuedWrite example{};
-    std::uint64_t example_now = 0;
-    for (const ArenaQueuedWrite& w : life.queued) {
-        std::uint64_t now = 0;
-        std::memcpy(&now, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(w.va)), w.bytes);
-        if (now != w.value) ++unlanded;
-        if (w.serial < completed) continue;
-        if (!waiting) {
-            example = w;
-            example_now = now;
-        }
-        ++waiting;
-    }
-    if (unlanded) g_arena_handed_out_unlanded.fetch_add(1, std::memory_order_relaxed);
-    if (waiting && g_arena_handed_out_queued.fetch_add(1) < 16) {
-        const bool freed = life.freed.time_since_epoch().count() != 0;
-        const double ms = freed ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - life.freed).count() : -1.0;
-        host_log("arena: chunk 0x%llx handed out while %u of %zu CP writes into it wait in submissions not completed yet "
-                 "(0x%llx <- %llu in submission %llu, %llu completed, memory holds %llu); %s %.1f ms ago",
-                 static_cast<unsigned long long>(chunk), waiting, life.queued.size(), static_cast<unsigned long long>(example.va),
-                 static_cast<unsigned long long>(example.value), static_cast<unsigned long long>(example.serial),
-                 static_cast<unsigned long long>(completed), static_cast<unsigned long long>(example_now),
-                 freed ? "early-freed" : "not early-freed; timing unknown", ms);
-    }
-    life.queued.clear();
-    life.freed = {};
-}
-
 GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out) {
-    note_arena_extent(allocator);
+    note_arena(allocator);
     auto scan = [allocator, out]() -> int {
         const std::uint64_t chunk = allocator[1], count = allocator[2], base = allocator[3];
         if (!count) return 2;
@@ -3398,7 +2196,6 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
                     allocator[4] = idx;
                     *out = base + idx * chunk * 8;
                     host_lists::chunk_handed_out(*out, chunk * 8);
-                    if (g_arena_monitor) note_arena_handed_out(*out);
                     return 0;
                 }
             } else if (v == 2) {
@@ -3421,13 +2218,9 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
     const auto start = std::chrono::steady_clock::now();
     do {
         host_gpu_submit();  // the completions the CP has recorded go to the GPU
-        if (label_landing::on()) {
-            // The retirement's 0 is a label the host writes once its
-            // submission has run (label_landing.h): look again when one lands.
-            label_landing::wait_landed_past(label_landing::landed(), std::chrono::milliseconds(1));
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        // Look again when a submission's labels land (label_landing.h): a
+        // retirement's 0 is stored behind them.
+        label_landing::wait_landed_past(label_landing::landed(), std::chrono::milliseconds(1));
         host_gpu_apply_completions();
         status = scan();
     } while (status != 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
@@ -3488,16 +2281,9 @@ void hle_gnm_find_writes(std::uint64_t va, std::uint64_t bytes, std::uint64_t va
 std::string hle_gnm_op_window() {
     // The opcodes the command processor names (the constants at the top).
     static const std::pair<std::uint32_t, const char*> kNames[] = {
-        {kNop, "nop"}, {kSetBase, "set-base"}, {kIndexBufferSize, "index-buffer-size"}, {kDispatchDirect, "dispatch-direct"},
-        {kDispatchIndirect, "dispatch-indirect"}, {kDrawIndirect, "draw-indirect"}, {kDrawIndexIndirect, "draw-index-indirect"},
-        {kIndexBase, "index-base"}, {kDrawIndex2, "draw-index-2"}, {kIndexType, "index-type"}, {kDrawIndexAuto, "draw-index-auto"},
-        {kNumInstances, "num-instances"}, {kIndirectBufferConst, "indirect-buffer-const"}, {kDrawIndexOffset2, "draw-index-offset-2"},
-        {kWriteData, "write-data"}, {kWaitRegMem, "wait-reg-mem"}, {kIndirectBuffer, "indirect-buffer"},
-        {kEventWriteEop, "event-write-eop"}, {kEventWriteEos, "event-write-eos"}, {kReleaseMem, "release-mem"}, {kDmaData, "dma-data"},
-        {kSetContextReg, "set-context-reg"}, {kSetShReg, "set-sh-reg"}, {kSetUconfigReg, "set-uconfig-reg"},
-        {kWriteConstRam, "write-const-ram"}, {kDumpConstRam, "dump-const-ram"}, {kIncrementCeCounter, "increment-ce-counter"},
-        {kIncrementDeCounter, "increment-de-counter"}, {kWaitOnCeCounter, "wait-on-ce-counter"},
-        {kWaitOnDeCounterDiff, "wait-on-de-counter-diff"},
+        {kNop, "nop"}, {kWaitRegMem, "wait-reg-mem"}, {kIndirectBuffer, "indirect-buffer"}, {kEventWriteEop, "event-write-eop"},
+        {kEventWriteEos, "event-write-eos"}, {kReleaseMem, "release-mem"}, {kIncrementDeCounter, "increment-de-counter"},
+        {kWaitOnCeCounter, "wait-on-ce-counter"},
     };
     static std::uint64_t last[256] = {};  // the flip report is the only caller
     static std::uint64_t last_tokens = 0, last_dwords = 0, last_copies = 0;
@@ -3542,41 +2328,28 @@ void hle_gnm_exec_histogram() {
              static_cast<unsigned long long>(g_draw_failed.load()));
     host_log("gnm: indirect draws whose count read 0 on the CPU, drawn for the GPU to read its own (BBHOST_INDIRECT_ZERO=skip drops them): %llu",
              static_cast<unsigned long long>(g_indirect_zero_cpu.load()));
-    if (host_gpu_gds_counters()) {
-        std::size_t words = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_counter_words_mu);
-            words = g_counter_words.size();
-        }
-        host_log("gnm: GDS counters: %llu dispatches counted in words (%llu of their words named by the stores after them), %llu loads "
-                 "into GDS, %llu stores back into the word loaded or counted in (left as they are) and %llu into another word on the GPU's "
-                 "timeline, %zu counter words; %llu copies out of and %llu writes into them on the GPU's timeline",
-                 static_cast<unsigned long long>(g_gds_dispatches.load()), static_cast<unsigned long long>(g_gds_found_after.load()),
-                 static_cast<unsigned long long>(g_gds_loads.load()), static_cast<unsigned long long>(g_gds_stores_folded.load()),
-                 static_cast<unsigned long long>(g_gds_stores_moved.load()), words, static_cast<unsigned long long>(g_counter_reads.load()),
-                 static_cast<unsigned long long>(g_counter_writes.load()));
-        if (g_tc_adopted.load() || g_tc_check_dispatches.load()) {
-            host_log("gnm: GPU particle counters from the dispatch tokens (BBHOST_GX_TOKEN_COUNTERS): %llu dispatches counted with them; "
-                     "%llu counter words first counted in kept from memory that nothing gave a count, %llu of them holding something else "
-                     "than 0; checked against the moves through GDS: %llu dispatches, %llu counters the same, %llu differing",
-                     static_cast<unsigned long long>(g_tc_adopted.load()), static_cast<unsigned long long>(g_tc_kept_unset.load()),
-                     static_cast<unsigned long long>(g_tc_kept_unset_nonzero.load()),
-                     static_cast<unsigned long long>(g_tc_check_dispatches.load()), static_cast<unsigned long long>(g_tc_check_same.load()),
-                     static_cast<unsigned long long>(g_tc_check_differ.load()));
-        }
+    if (g_tc_dispatches.load()) {
+        host_log("gnm: GPU particle counters from the dispatch tokens: %llu dispatches counted with them; %llu counter words first "
+                 "counted in kept from memory that nothing gave a count, %llu of them holding something else than 0",
+                 static_cast<unsigned long long>(g_tc_dispatches.load()), static_cast<unsigned long long>(g_tc_kept_unset.load()),
+                 static_cast<unsigned long long>(g_tc_kept_unset_nonzero.load()));
     }
-    for (int k = 0; k < 2; ++k) {
-        const std::uint64_t n = g_cp_dispatch_n[k].load();
-        if (!n) continue;
-        const std::uint64_t slow = g_cp_dispatch_slow_n[k].load(), slow_ns = g_cp_dispatch_slow_ns[k].load();
-        host_log("gnm: the command processor's time per dispatch %s: %llu, %llu ns each; %llu over a millisecond (%llu ms), the rest %llu ns "
-                 "each (BBHOST_GX_COST)",
-                 k ? "from its token" : "from its packet and the register file", static_cast<unsigned long long>(n),
-                 static_cast<unsigned long long>(g_cp_dispatch_ns[k].load() / n), static_cast<unsigned long long>(slow),
-                 static_cast<unsigned long long>(slow_ns / 1000000),
-                 static_cast<unsigned long long>(n > slow ? (g_cp_dispatch_ns[k].load() - slow_ns) / (n - slow) : 0));
+    if (const std::uint64_t n = g_cp_dispatch_n.load()) {
+        const std::uint64_t slow = g_cp_dispatch_slow_n.load(), slow_ns = g_cp_dispatch_slow_ns.load();
+        host_log("gnm: the command processor's time per dispatch from its token: %llu, %llu ns each; %llu over a millisecond (%llu ms), the "
+                 "rest %llu ns each (BBHOST_GX_COST)",
+                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_cp_dispatch_ns.load() / n),
+                 static_cast<unsigned long long>(slow), static_cast<unsigned long long>(slow_ns / 1000000),
+                 static_cast<unsigned long long>(n > slow ? (g_cp_dispatch_ns.load() - slow_ns) / (n - slow) : 0));
     }
     host_gpu_report();
+    if (const std::string r = unread_maps_report(); !r.empty()) host_log("graphics: %s", r.c_str());
+    if (const std::string r = scene_copy::report(); !r.empty()) host_log("graphics: %s", r.c_str());
+    if (const std::string r = host_gpu_post_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_glow_regions_report(true); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_grading_table_report(); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_motion_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
     slow_calls::final_report();
     list_resolve::report(true);
     gxvk_lists::report(true);
@@ -3592,11 +2365,6 @@ void hle_gnm_exec_histogram() {
             }
         }
     }
-}
-
-
-void hle_gnm_warn_if_command_buffer(const char* what, std::uint64_t va, std::size_t bytes) {
-    warn_if_over_command_buffer(what, va, bytes);
 }
 
 void hle_gnm_wait_report() {
@@ -3632,12 +2400,10 @@ void hle_gnm_cp_report() {
     host_log("cp: what written-over packets cost: waits no value could pass %llu (not waited for), tokens without their magic "
              "%llu (skipped)",
              static_cast<unsigned long long>(g_wait_impossible.load()), static_cast<unsigned long long>(g_tokens_lost.load()));
-    if (g_cc_gpu.load() || g_cc_cpu.load() || g_cc_lost.load() || g_cc_same.load() || g_cc_differ.load() || g_cc_no_packet.load()) {
-        host_log("cp: CopyStructureCount tokens: copied on the GPU's timeline %llu, on the CP %llu, unmapped %llu; checked against the packet "
-                 "after the token: the same %llu, differing %llu, no packet %llu",
+    if (g_cc_gpu.load() || g_cc_cpu.load() || g_cc_lost.load()) {
+        host_log("cp: CopyStructureCount tokens: copied on the GPU's timeline %llu, on the CP %llu, unmapped %llu",
                  static_cast<unsigned long long>(g_cc_gpu.load()), static_cast<unsigned long long>(g_cc_cpu.load()),
-                 static_cast<unsigned long long>(g_cc_lost.load()), static_cast<unsigned long long>(g_cc_same.load()),
-                 static_cast<unsigned long long>(g_cc_differ.load()), static_cast<unsigned long long>(g_cc_no_packet.load()));
+                 static_cast<unsigned long long>(g_cc_lost.load()));
     }
     std::size_t labels = 0;
     {
@@ -3648,9 +2414,8 @@ void hle_gnm_cp_report() {
              "drains walked as barrier tokens", labels, static_cast<unsigned long long>(g_wait_pending.load()),
              static_cast<unsigned long long>(g_barrier_tokens.load()));
     if (g_query_tokens[0].load() || g_query_tokens[1].load() || g_query_tokens[2].load()) {
-        host_log("cp: occlusion queries from their tokens: %llu begins (%llu blocks reset on the CPU: not in imported memory), %llu ends, "
-                 "%llu other dumps", static_cast<unsigned long long>(g_query_tokens[0].load()),
-                 static_cast<unsigned long long>(g_query_resets_cpu.load()), static_cast<unsigned long long>(g_query_tokens[1].load()),
+        host_log("cp: occlusion queries from their tokens: %llu begins, %llu ends, %llu other dumps",
+                 static_cast<unsigned long long>(g_query_tokens[0].load()), static_cast<unsigned long long>(g_query_tokens[1].load()),
                  static_cast<unsigned long long>(g_query_tokens[2].load()));
     }
 }

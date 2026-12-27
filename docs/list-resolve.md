@@ -114,10 +114,9 @@ GX-native draws: consecutive draws into the same targets (colour targets'
 bases, views, formats and resource generations; the depth target's when the
 draw tests or writes depth; a clear the draw asks for) with nothing between
 them that the command processor must do in order - a wait, a label, a copy,
-fill, upload or clear token, a dispatch, an occlusion query's token or dump,
-a YEBIS or Scaleform draw, a CP write, a call, the end of a submission. A GX
-pipeline drain's barrier token ends no run: it orders the command processor's
-own writes after the work before it, and no draw's resolution reads it.
+fill, upload or clear token, a dispatch, an occlusion query's token, a YEBIS
+or Scaleform draw, a call, the end of a submission. A GX pipeline drain's
+barrier token ends no run: the command processor does nothing at one.
 
 In the world (eleven 1,000-flip windows from the world's first full one):
 
@@ -241,7 +240,7 @@ walk, which the draws of a run share by the run's definition.
 - **Where a worker stops.** Before any side effect, at anything off the common
   path: a cache miss (programs, fetch shaders, translations, pipelines, stage
   and vertex-input plans, bindless slots), a pipeline still building, a
-  texture entry due for its refresh, a target's pending clear or HTILE fill,
+  texture entry due for its refresh, a target's pending clear,
   copy versions to put in place (a pipeline that walks memory, an index or
   indirect range a copy straddles), a view clear's barrier, a draw's pass
   other than the run's, an occlusion query open around the run, a capture,
@@ -367,10 +366,8 @@ write at every Map.
   - are the draw before's takes that draw's answers (`run_targets`, around
   what is now `draw_targets`), when nothing was done in order between them
   (the census's splits move a serial), nobody else took the GPU mutex since
-  (its count of takes is one more), no target was made, resized or retired
-  (`g_rt_gen`), and no HTILE fill was noted or taken (`g_pending_htile_gen`:
-  a fill that meets no target stays pending for good, so the map is seldom
-  empty). It applies what each lookup's hit would (`target_hit`) and keeps
+  (its count of takes is one more), and no target was made, resized or retired
+  (`g_rt_gen`). It applies what each lookup's hit would (`target_hit`) and keeps
   the census's counts. Tessellated and geometry-shader draws look up as
   before.
 - **The drain.** Once a draw, at its first vertex record.
@@ -488,6 +485,37 @@ its workers resolving 73% of the draws) and under lavapipe at the 12 places
 (the homes off and on), none of 123 million memo answers differed. A Steam
 Deck asks neither lookup (no pool, no buffer shadow, no staging).
 
+## What a copy asks of a GX buffer (`BBHOST_GX_BUFFER_TABLE`)
+
+A dynamic buffer's Map hands the game a fresh copy to write, and GX copies it
+back to the buffer's own memory: some 400 such copies a frame, recorded by the
+five threads that record the frame and by GX's own. Of each the host asks what
+buffer lies at its destination (`native_copy`, `src/hle/gx_trace.cpp`): one of
+constants, whose copies the buffer shadow never hears of, or vertex data the
+CPU rewrites, which the copy is marked with. Every question took the lock of
+GX's registry (`src/engine/gx_resources.cpp`) and walked its index by memory, a
+tree of some 77,000 resources, with the lock held; and each buffer Map, 72 a
+frame, walked it once more for a line of the exit report. The game's main loop
+waits for those five threads, and they waited for each other.
+
+Now a word stands beside the index for each buffer, by where its memory starts
+(`src/engine/buffers_at.h`): its usage, its bind flags and its size, written
+where the index is, with the lock held, and read by anyone without it
+(`src/engine/live_table.h`). A copy asks once and has all it needs; only one
+into the middle of a buffer goes to the registry. The Map's extra walk, whose
+memory it is that a Map hands out, is made with `BBHOST_RESOURCE_CENSUS=1` only.
+
+`BBHOST_GX_BUFFER_TABLE=0` asks the registry under its lock, as before;
+`=compare` asks both and counts and logs the differences (the exit report's
+`gx-resources:` lines). Compared on a Steam Deck at the 12 places, uncapped,
+with the loading screens between them, none of 9.3 million answers differed.
+
+On the Steam Deck, uncapped at Central Yharnam, Old Yharnam, the Nightmare of
+Mensis and Cathedral Ward, the five threads spent 18, 18, 7 and 15% of a core
+at a lock before and 3, 7, 1 and 3% now, and are switched out a fifth less
+often. The main loop's own work is 0.01 to 0.17 ms shorter there and the frame
+rate up to 2% higher (a b b a): the GPU is what limits it.
+
 ## The draw's own context (`BBHOST_DRAW_CONTEXT`)
 
 The first step of committing per run: what a draw allocates, taken through an
@@ -602,7 +630,7 @@ page-table walk's windows, lavapipe's command-buffer split or its depth-only
 mark (`render.cpp` `lvp_blend_split`: the split submits, which a part on a run
 worker once did beside the command processor's own part). At the join the command processor merges the
 sinks and the parts' notes (their pipelines' counts, the vertex-shader
-census, the lazy barriers' sampled images), appends the parts' packets in
+census), appends the parts' packets in
 their order up to the run's first stop, and commits every draw from there in
 order itself, into the packets reserved for them: a stop's own work - a
 store above all - can change what the draws after it are answered.
@@ -784,6 +812,8 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
 - `BBHOST_RUN_LOOKUPS=0|compare`: the run's lookups above - the publication and
   the GX buffer's extent answered from the lookup before. On by default; `=0`
   looks both up every time.
+- `BBHOST_GX_BUFFER_TABLE=0|compare`: the buffer at a copy's destination, above,
+  asked of the registry under its lock. On by default without it.
 - `BBHOST_DRAW_CONTEXT=chunks|compare`: the draw's own context above, with its
   census and checks. Off by default.
 - `BBHOST_RUN_COMMIT=fork|on|compare` (`BBHOST_RUN_COMMIT_THREADS`,
@@ -799,9 +829,10 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   three other places 2.2-4.0%; since 2026-11-09 wherever `BBHOST_GXVK_HOMES=1`
   binds the homes too, and by default at 60 and below as well (at a true 60
   they took 15-33 points of CPU less than the run commit, the frame the same).
-  It stays on everywhere else (an integrated GPU such as the Radeon 8060S; a
-  card with tight memory; a card under 5,000 MiB free until v0.2.40, and since
-  with `BBHOST_GXVK_HOMES_SMALL=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
+  It stays on everywhere else (a card taken as one with
+  tight memory until v0.3.0 and one under 5,000 MiB free until v0.2.40, and since
+  with `BBHOST_GXVK_HOMES_SMALL=0`; an integrated GPU until v0.2.42, and since
+  with `BBHOST_GXVK_HOMES_APU=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
   (or `off`) commits every draw in order, the draw path then taking the same
   branches as before; `BBHOST_TEST_RUN_COMMIT_DEFAULT=on` takes Windows' default
   on Linux (`=off` Linux's on Windows), to test the default and its give-way. On
@@ -823,7 +854,8 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
 - With it, `BBHOST_GXVK_BUFFERS` defaults to on for an integrated GPU with
   8 GiB of video memory or more (`host_gpu_integrated_with_room`), as for a
   discrete GPU with room: the section above on the vertex data in video
-  memory. A smaller integrated GPU keeps today's path.
+  memory. A smaller integrated GPU binds them by handle since v0.2.42, where the
+  game keeps them, for the pool (rendering.md).
 - `BBHOST_RUN_COMMIT_ARENA=1` (a test; `BBHOST_RUN_COMMIT_ARENA_AB=<seconds>`
   turns it on and off by turns in one run, each turn logged): the run commit
   where GX's upload heap is bound in place (Upload heap in place at On, or

@@ -272,14 +272,17 @@ def run(args):
 
 
 def launch_argv(argv, numa_node):
-    """The command that starts bbhost: under numactl, bound to one node's CPUs and memory, when numa_node is set.
+    """The command that starts bbhost: under numactl, on one node's CPUs and with its memory first, when numa_node is set.
 
     On a two-socket host the scheduler otherwise moves the command processor's
     threads between nodes, and CPU-bound timings vary by 10-20% from run to run.
+    The node's memory is preferred, not insisted on (--membind): a node that
+    another program has filled would end the run, or another, out of memory
+    while the other node has room.
     """
     if numa_node is None:
         return list(argv)
-    return ["numactl", f"--cpunodebind={numa_node}", f"--membind={numa_node}", *argv]
+    return ["numactl", f"--cpunodebind={numa_node}", f"--preferred={numa_node}", *argv]
 
 
 def main():
@@ -296,7 +299,7 @@ def main():
     parser.add_argument("--decomp", help="BBHOST_DECOMP for the run: 1 (the pilot shader), all, or PS hashes")
     parser.add_argument("--dump-frame", type=int, help="BBHOST_DUMP_FRAME: keep the displayed frame at this flip as frame-N.ppm")
     parser.add_argument("--env", action="append", default=[], metavar="BBHOST_NAME=VALUE",
-                        help="extra BBHOST_* setting for the run (repeatable), e.g. BBHOST_ARENA_MONITOR=1")
+                        help="extra BBHOST_* setting for the run (repeatable), e.g. BBHOST_LOCK_PROFILE=1")
     parser.add_argument("--capture-count", type=int, default=1, help="capture mode: draws to capture")
     parser.add_argument("--capture-every", type=int, default=1, help="capture mode: one of every n matching draws")
     parser.add_argument("--skip-intro", action=argparse.BooleanOptionalAction, default=True,

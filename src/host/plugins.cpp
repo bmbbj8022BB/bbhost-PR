@@ -12,15 +12,18 @@
 #include "engine/addr.h"
 #include "engine/camera.h"
 #include "engine/camera_target.h"
+#include "engine/code_store.h"
 #include "engine/debug_menu.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
 #include "engine/gx_resources.h"
 #include "engine/gx_state.h"
+#include "engine/image_changes.h"
 #include "engine/image_text.h"
 #include "engine/texture_origin.h"
 #include "decomp/events/flag_store.h"
 #include "decomp/gx/render_queue.h"
+#include "decomp/tasks/runner.h"
 #include "gcn/container.h"
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
@@ -43,7 +46,10 @@
 #include "hle/np.h"
 #include "host/audio_crush.h"
 #include "host/bindings.h"
+#include "host/chr_hooks.h"
+#include "host/chr_sets.h"
 #include "host/options.h"
+#include "host/plugin_files.h"
 #include "host/plugin_panel.h"
 #include "host/ruleset.h"
 #include "host/pixel_cutaway.h"
@@ -52,10 +58,15 @@
 #include "host/render_hooks.h"
 #include "host/shader_overrides.h"
 #include "host/scene_look.h"
+#include "host/stable_list.h"
+#include "host/script_hooks.h"
+#include "host/task_hooks.h"
 #include "host/updater.h"
 #include "host/window.h"
 #include "host/overlay.h"
 #include "log.h"
+
+#include <x86intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -84,6 +95,13 @@
 
 namespace {
 
+// A library function a plugin has replaced (register_hle), and what was there.
+struct Replaced {
+    std::string name;
+    void* fn = nullptr;
+    RegisteredHle was;
+};
+
 struct Plugin {
     std::string name, path;
     void* handle = nullptr;
@@ -95,6 +113,7 @@ struct Plugin {
     bool visitor = false;   // off, but loaded to play other players' worlds (BB_PLUGIN_ADOPTS_RULES)
     bool dormant = false;   // off, but loaded to be turned on in game (BB_PLUGIN_LIVE_SWITCH); main thread
     int shader_owner = 0;   // its shader overrides' owner (host/shader_overrides.h): its place in the load order, from 1
+    std::vector<Replaced> replaced;  // in its init
 };
 
 // A plugin that turns on and off while the game runs (BB_PLUGIN_LIVE_SWITCH):
@@ -102,18 +121,42 @@ struct Plugin {
 bool live_switch(std::uint32_t flags) {
     return (flags & BB_PLUGIN_LIVE_SWITCH) && (flags & BB_PLUGIN_OPT_IN) && !(flags & BB_PLUGIN_GAMEPLAY);
 }
+// Changed by the main thread alone (a plugin loaded, one that gives up, a live switch), under the lock: its own reads need
+// none. A plugin's own threads may call while the start still adds plugins, so what a call asks of the plugin it names
+// (known, below) is read under it.
 std::vector<Plugin> g_plugins;
+std::mutex g_plugins_mu;
 ElfImage* g_image = nullptr;
 bool g_early = true;  // register_hle allowed
 bool g_in_image = false;  // the plugins' image phase: replace_text allowed
 std::string g_config_value;
+
+struct Known {
+    bool here = false, visitor = false, dormant = false;
+    std::uint32_t flags = 0;
+    const BbOption* options = nullptr;
+};
+Known known(const char* name) {
+    std::lock_guard<std::mutex> lk(g_plugins_mu);
+    for (const Plugin& p : g_plugins)
+        if (name && p.name == name) return {true, p.visitor, p.dormant, p.info ? p.info->flags : 0, p.options};
+    return {};
+}
+
+// What a plugin changes in a phase that may yet give up (drop_plugin): the library functions it replaces in its init, the
+// image's bytes on the thread that runs its image phase.
+std::vector<Replaced> g_replaced;
+thread_local ImageChanges* t_changes = nullptr;
 
 struct Hook {
     BbHookFn fn;
     BbHookFn2 fn2;  // version 8: hook2
     void* user;
 };
-std::vector<Hook> g_hooks;  // by id, from 1
+// The hooks by id, from 1. The game's threads look theirs up each time a hooked function runs, while the main thread may
+// add more (a plugin that places one from a callback): one added never moves (host/stable_list.h).
+StableList<Hook, 64, 256> g_hooks;
+std::mutex g_hook_mu;  // for the adding ones
 
 void* sym(void* handle, const char* name) {
 #if defined(_WIN32)
@@ -164,6 +207,7 @@ const char* api_mods_dir() { return hle_fs_mods_root(); }
 
 int api_register_hle(const char* name, void* fn) {
     if (!g_early || !name || !fn) return 1;
+    g_replaced.push_back({name, fn, registered_hle(name)});
     register_hle_fn(name, fn);
     host_log("plugin: %s replaced by a plugin", name);
     return 0;
@@ -210,6 +254,7 @@ int api_write(std::uint64_t bn, const void* data, std::size_t n) {
     GuestMemory& mem = g_image->mem;
     const std::uint64_t lo = at & ~0xfffull, hi = (at + n + 0xfff) & ~0xfffull;
     if (!guest_protect_rw(&mem, lo, hi - lo)) return 2;
+    if (t_changes) t_changes->note(*g_image, at, n);
     std::memcpy(guest_ptr(mem, at), data, n);
     return 0;
 }
@@ -226,7 +271,7 @@ int api_replace_text(const BbText* texts, std::size_t count) {
         for (const std::uint16_t* c = texts[i].text; *c && t.text.size() < 4096; ++c) t.text.push_back(static_cast<char16_t>(*c));
         items.push_back(std::move(t));
     }
-    const ImageTextResult r = image_replace_text(g_image, items.data(), items.size());
+    const ImageTextResult r = image_replace_text(g_image, items.data(), items.size(), t_changes);
     host_log("plugin: text: %zu strings replaced (%zu instructions, %zu pointers); %zu named by nothing found, %zu refused",
              r.strings, r.leas, r.pointers, r.unreferenced, r.rejected + (count - items.size()));
     return static_cast<int>(r.leas + r.pointers);
@@ -250,8 +295,9 @@ int api_patch(std::uint64_t bn, const void* expect, const void* bytes, std::size
     }
     const std::uint64_t lo = at & ~0xfffull, hi = (at + n + 0xfff) & ~0xfffull;
     if (!guest_protect_rwx(&mem, lo, hi - lo)) return 2;
+    if (t_changes) t_changes->note(*g_image, at, n);
     legacy_cpu_release(at, n, "a plugin's patch");
-    std::memcpy(p, bytes, n);
+    code_store::write(p, static_cast<const std::uint8_t*>(bytes), n, true);
     if (!guest_protect_rx(&mem, lo, hi - lo)) {
         host_log("plugin: cannot restore the protection of 0x%llx", static_cast<unsigned long long>(bn));
         std::abort();
@@ -262,8 +308,9 @@ int api_patch(std::uint64_t bn, const void* expect, const void* bytes, std::size
 // Every plugin hook's stub calls this with its id; the saved registers are
 // r9, r8, rcx, rdx, rsi, rdi.
 GUEST_ABI std::int64_t hook_dispatch(std::uint64_t id, const std::uint64_t* saved) {
-    if (id == 0 || id > g_hooks.size()) return 0;
-    const Hook& h = g_hooks[id - 1];
+    const Hook* const hook = id ? g_hooks.at(id - 1) : nullptr;
+    if (!hook || (!hook->fn && !hook->fn2)) return 0;  // (neither: its plugin gave up, drop_plugin)
+    const Hook& h = *hook;
     if (h.fn2) {
         // The stub's frame (core/thunk.h): saved[0..5] = r9 r8 rcx rdx rsi
         // rdi, saved[-1] the return slot, xmm0-7 16 bytes apart 136 bytes
@@ -283,6 +330,26 @@ GUEST_ABI std::int64_t hook_dispatch(std::uint64_t id, const std::uint64_t* save
     return h.fn(&f, h.user) ? 1 : 0;
 }
 
+// A hook of bbhost's own at a place inside a function, for what a plugin asks: it goes with a plugin that gives up at the
+// start.
+bool site_hook(std::uint64_t bn, const std::uint8_t* bytes, std::size_t n, void* host) {
+    const std::uint64_t at = runtime_of(bn, n);
+    if (!at) return false;
+    if (t_changes) t_changes->note(*g_image, at, n);
+    return engine_site_hook(g_image, at, bytes, n, host);
+}
+
+// A hook in the list, then the jump to it at its function's entry (`head`: the `n` bytes it takes the place of). 0, or 2
+// where it can't be placed.
+int add_hook(std::uint64_t at, const std::uint8_t* head, std::size_t n, const Hook& h) {
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    if (!g_hooks.push(h)) return 2;
+    if (t_changes) t_changes->note(*g_image, at, n);
+    if (engine_prologue_hook(g_image, at, head, n, reinterpret_cast<void*>(&hook_dispatch), g_hooks.size())) return 0;
+    g_hooks.pop();
+    return 2;
+}
+
 int api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn, void* user) {
     if (!fn || n < 14 || !api_eboot_is_109()) return 1;
     const std::uint64_t at = runtime_of(bn, n);
@@ -291,14 +358,7 @@ int api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn,
     if (n > sizeof(have)) return 1;
     legacy_cpu_original(at, n, have);  // as the game has them (core/legacy_cpu.h)
     if (std::memcmp(have, prologue, n) != 0) return 1;
-    g_hooks.push_back({fn, nullptr, user});
-    const std::uint64_t id = g_hooks.size();
-    if (!engine_prologue_hook(g_image, at, static_cast<const std::uint8_t*>(prologue), n,
-                              reinterpret_cast<void*>(&hook_dispatch), id)) {
-        g_hooks.pop_back();
-        return 2;
-    }
-    return 0;
+    return add_hook(at, static_cast<const std::uint8_t*>(prologue), n, {fn, nullptr, user});
 }
 
 // Version 2: the engine's services.
@@ -428,13 +488,7 @@ int api_hook2(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn2 f
     std::uint8_t have[64];
     legacy_cpu_original(at, n, have);  // as the game has them (core/legacy_cpu.h): what the stub runs, expanded there
     if (prologue && std::memcmp(have, prologue, n) != 0) return 1;
-    g_hooks.push_back({nullptr, fn, user});
-    const std::uint64_t id = g_hooks.size();
-    if (!engine_prologue_hook(g_image, at, have, n, reinterpret_cast<void*>(&hook_dispatch), id)) {
-        g_hooks.pop_back();
-        return 2;
-    }
-    return 0;
+    return add_hook(at, have, n, {nullptr, fn, user});
 }
 
 int api_param_ids(const char* table, std::uint32_t* ids, std::size_t max, std::size_t* count) {
@@ -471,45 +525,10 @@ std::uint64_t world_chr_man() {
     return g_image && api_eboot_is_109() ? rp(runtime_of(bb::WORLD_CHR_MAN_SINGLETON_PTR.bn(), 8)) : 0;
 }
 
-bool fill_chr(std::uint64_t ins, std::uint64_t player_vtable, BbChr* c) {
-    std::uint64_t vt = 0;
-    if (!rd(ins, &vt) || !vt) return false;
-    *c = BbChr{};
-    c->ins = reinterpret_cast<void*>(static_cast<std::uintptr_t>(ins));
-    rd(ins + 0x08, &c->handle);
-    rd(ins + 0x78, &c->chr_type);
-    rd(ins + 0x88, &c->team_type);
-    const bool player = vt == player_vtable;
-    c->npc_param = -1;
-    if (!player) {
-        // NpcIns+0x3c8: the NpcParam reference its constructor fills (an id,
-        // then the row at +8; 0x1ce4870).
-        const std::uint64_t ref = rp(ins + 0x3c8);
-        std::int32_t id = -1;
-        if (ref && rd(ref, &id)) c->npc_param = id;
-    }
-    const std::uint64_t modules = rp(ins + 0x3b0);
-    const std::uint64_t data = modules ? rp(modules + 0x20) : 0;
-    const std::uint64_t phys = modules ? rp(modules + 0x68) : 0;
-    if (data) {
-        rd(data + 0xf8, &c->hp);
-        rd(data + 0xfc, &c->max_hp);
-        // The character id ("c2560"): a small-string wide string at +0x158.
-        std::uint16_t inl[8] = {};
-        std::uint64_t len = 0, cap = 0;
-        if (rd(data + 0x158, &inl) && rd(data + 0x168, &len) && rd(data + 0x170, &cap) && len && len <= 16) {
-            std::uint16_t w[16] = {};
-            bool ok = true;
-            if (cap <= 7) std::memcpy(w, inl, sizeof(inl));
-            else ok = host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(rp(data + 0x158))), w, len * 2);
-            if (ok && w[0] == 'c') {
-                for (std::uint64_t i = 1; i < len && w[i] >= '0' && w[i] <= '9'; ++i) c->model = c->model * 10 + (w[i] - '0');
-            }
-        }
-    }
-    if (phys) rd(phys + 0x1e0, &c->pos);
-    return true;
-}
+// For host/chr_sets.h, which walks the sets and reads a character in as few of these as it takes.
+const auto read_chr = [](std::uint64_t at, void* out, std::size_t bytes) {
+    return at && host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), out, bytes);
+};
 
 int api_chr_list(BbChr* out, std::size_t max, std::size_t* count) {
     const std::uint64_t man = world_chr_man();
@@ -520,29 +539,22 @@ int api_chr_list(BbChr* out, std::size_t max, std::size_t* count) {
     std::size_t n = 0;
     const auto add = [&](std::uint64_t ins, bool is_main) {
         BbChr c;
-        if (!fill_chr(ins, player_vt, &c)) return;
+        if (!bbhost::chr_sets::fill(ins, player_vt, read_chr, &c)) return;
         c.is_player = is_main ? 1 : 0;
         if (out && n < max) out[n] = c;
         ++n;
     };
     add(main, true);
-    // The handle-indexed sets (WorldChrMan+0x850, 0x3e ChrSet pointers):
-    // every set a character can be looked up through, players' included.
-    for (std::size_t i = 0; i < 0x3e; ++i) {
-        const std::uint64_t set = rp(man + 0x850 + i * 8);
-        std::uint32_t cap = 0;
-        const std::uint64_t entries = set ? rp(set + 0x08) : 0;
-        if (!entries || !rd(set, &cap) || cap > 4096) continue;
-        for (std::uint32_t k = 0; k < cap; ++k) {
-            const std::uint64_t ins = rp(entries + k * 0x38);
-            if (!ins) continue;
-            bool dup = false;
-            for (std::uint64_t s2 : seen) dup = dup || s2 == ins;
-            if (dup) continue;
-            seen.push_back(ins);
-            add(ins, false);
+    // The handle-indexed sets: every set a character can be looked up
+    // through, players' included.
+    bbhost::chr_sets::each(man, read_chr, [&](std::uint64_t ins) {
+        for (const std::uint64_t s2 : seen) {
+            if (s2 == ins) return true;
         }
-    }
+        seen.push_back(ins);
+        add(ins, false);
+        return true;
+    });
     if (count) *count = n;
     return 0;
 }
@@ -553,8 +565,30 @@ std::uint64_t chr_or_player(void* chr) {
     return man ? rp(man + 0x60) : 0;
 }
 
+// Whether `ins` is a character the world holds now: the one its own handle leads to - the set in bits 14-19, the place
+// in it below (WorldChrMan::chr_ins_by_handle) - or, where that leads elsewhere, any set's.
+bool chr_in_world(std::uint64_t ins) {
+    const std::uint64_t man = world_chr_man();
+    if (!man || !ins) return false;
+    if (ins == rp(man + 0x60)) return true;
+    const auto set_at = [&](std::size_t i, std::uint32_t* cap) {
+        const std::uint64_t set = rp(man + 0x850 + i * 8);
+        const std::uint64_t entries = set ? rp(set + 0x08) : 0;
+        return entries && rd(set, cap) && *cap <= 4096 ? entries : std::uint64_t{0};
+    };
+    std::uint32_t handle = 0, cap = 0;
+    if (rd(ins + 0x08, &handle) && ((handle >> 14) & 0x3f) < 0x3e) {
+        const std::uint64_t entries = set_at((handle >> 14) & 0x3f, &cap);
+        const std::uint32_t at = handle & 0x3fff;
+        if (entries && at < cap && rp(entries + at * 0x38) == ins) return true;
+    }
+    return !bbhost::chr_sets::each(man, read_chr, [&](std::uint64_t other) { return other != ins; });
+}
+
 int api_sp_effect_apply(void* chr, std::int32_t id) {
     const std::uint64_t ins = chr_or_player(chr);
+    // A character kept from an earlier frame may be gone, and the call below goes through whatever is there now.
+    if (!chr_in_world(ins)) return 1;
     const std::uint64_t vt = ins ? rp(ins) : 0;
     const std::uint64_t fn = vt ? rp(vt + 0x3f0) : 0;
     if (!fn) return 1;
@@ -1080,6 +1114,8 @@ int api_overlay_file(const char* name, const char* path, const void* data, std::
 // (the account setting on the site turns it off server side too).
 bool join_modded_worlds() { return config_value("plugins.join_modded_worlds") != "false"; }
 
+std::mutex g_ruleset_mu;
+std::string g_ruleset;  // own_ruleset's answer once it is final; under g_ruleset_mu
 std::mutex g_rules_mu;
 std::map<std::string, std::string> g_rules;  // a plugin's own entry (set_rules), under g_rules_mu
 std::string g_visiting;                       // the host's rules while a guest plays by them, under g_rules_mu
@@ -1090,18 +1126,10 @@ struct WorldRulesCallback {
 };
 std::vector<WorldRulesCallback> g_world_rules_callbacks;  // under g_rules_mu
 
-int api_visitor(const char* name) {
-    for (const Plugin& p : g_plugins) {
-        if (name && p.name == name) return p.visitor ? 1 : 0;
-    }
-    return 0;
-}
+int api_visitor(const char* name) { return known(name).visitor ? 1 : 0; }
 
 int api_set_rules(const char* name, const char* rules) {
-    if (!name || !rules) return 1;
-    for (const Plugin& p : g_plugins) {
-        if (p.name == name && p.visitor) return 1;  // a visitor plays no rules of its own
-    }
+    if (!name || !rules || known(name).visitor) return 1;  // a visitor plays no rules of its own
     std::lock_guard<std::mutex> lk(g_rules_mu);
     g_rules[name] = rules;
     return 0;
@@ -1188,12 +1216,10 @@ int api_on_camera(void (*fn)(BbCamera*, void*), void* user) {
                                           0x10, 0x40, 0x50, 0xc4, 0xc1, 0x7a, 0x11, 0x47, 0x50};
     // mov rax, [r14+0x118]; mov rdi, [rax+0x68]; mov esi, [rax+0x20] - after the other update's blend
     static const std::uint8_t other[14] = {0x49, 0x8b, 0x86, 0x18, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x78, 0x68, 0x8b, 0x70, 0x20};
-    if (!engine_site_hook(g_image, runtime_of(0x1d3be5a, sizeof copy), copy, sizeof copy,
-                          reinterpret_cast<void*>(&camera_hook))) {
+    if (!site_hook(0x1d3be5a, copy, sizeof copy, reinterpret_cast<void*>(&camera_hook))) {
         host_log("plugin: 0x1d3be5a is not the scene camera's copy; on_camera is not called");
     }
-    if (!engine_site_hook(g_image, runtime_of(0x1d39c32, sizeof other), other, sizeof other,
-                          reinterpret_cast<void*>(&camera_hook_other))) {
+    if (!site_hook(0x1d39c32, other, sizeof other, reinterpret_cast<void*>(&camera_hook_other))) {
         host_log("plugin: 0x1d39c32 is not the other game state's blend return; on_camera is not called there");
     }
     return 0;
@@ -1242,8 +1268,7 @@ int api_on_view(void (*fn)(BbCamera*, void*), void* user) {
     g_view_hooked = true;
     static const std::uint8_t after_copy[14] = {0x49, 0x8b, 0x85, 0x10, 0x01, 0x00, 0x00,
                                                 0x83, 0xb8, 0xc4, 0x00, 0x00, 0x00, 0x00};
-    if (!engine_site_hook(g_image, runtime_of(0x1d3bec5, sizeof after_copy), after_copy, sizeof after_copy,
-                          reinterpret_cast<void*>(&view_hook))) {
+    if (!site_hook(0x1d3bec5, after_copy, sizeof after_copy, reinterpret_cast<void*>(&view_hook))) {
         host_log("plugin: 0x1d3bec5 is not the end of the scene camera's copy; on_view is not called");
     }
     return 0;
@@ -1268,8 +1293,7 @@ constexpr auto kScreenHold = std::chrono::milliseconds(250);
 int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) {
     if (!name || !*name || (n && !tris) || n > kMaxScreenTris) return 1;
     if (n) {
-        const auto it = std::find_if(g_plugins.begin(), g_plugins.end(), [&](const Plugin& p) { return p.name == name; });
-        if (it == g_plugins.end() || it->dormant) return 1;
+        if (const Known k = known(name); !k.here || k.dormant) return 1;
     }
     std::lock_guard<std::mutex> lk(g_screen_mu);
     if (!n) {
@@ -1284,6 +1308,39 @@ int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) 
 
 // Version 31: the game's draws one by one (host/draw_hooks.h, hle/gx_trace.cpp).
 int shader_owner(const char* name);
+bool too_early(const char* name, const char* call) {
+    if (g_early) host_log("plugin: %s: %s before the image phase - refused (from bb_plugin_image on)", name ? name : "", call);
+    return g_early;
+}
+int api_on_task(const char* name, const char* group, std::uint32_t when, BbTaskFn fn, void* user) {
+    if (too_early(name, "on_task")) return 1;
+    if (!known(name).here) {  // it would be called whether its plugin is on or off
+        host_log("plugin: on_task: no plugin's name is \"%s\" - refused", name ? name : "");
+        return 1;
+    }
+    return task_hooks::add(name, group, when, fn, user);
+}
+
+// Plugin API 32's lines of the scripts (host/script_hooks.h): for a plugin
+// that says it changes the game, whose worlds are its own online.
+bool changes_the_game(const char* name) { return (known(name).flags & BB_PLUGIN_GAMEPLAY) != 0; }
+int api_event_instruction(const char* name, std::int32_t bank, std::int32_t id, BbEventInstructionFn fn, void* user) {
+    return too_early(name, "event_instruction") ? 1 : script_hooks::event_instruction(name, changes_the_game(name), bank, id, fn, user);
+}
+int api_event_condition(const char* name, std::int32_t bank, std::int32_t id, BbEventConditionFn fn, void* user) {
+    return too_early(name, "event_condition") ? 1 : script_hooks::event_condition(name, changes_the_game(name), bank, id, fn, user);
+}
+int api_talk_function(const char* name, std::int32_t id, BbTalkFn fn, void* user) {
+    return too_early(name, "talk_function") ? 1 : script_hooks::talk_function(name, changes_the_game(name), id, fn, user);
+}
+int api_talk_command(const char* name, std::int32_t id, BbTalkFn fn, void* user) {
+    return too_early(name, "talk_command") ? 1 : script_hooks::talk_command(name, changes_the_game(name), id, fn, user);
+}
+// Version 33: a character's own time (host/chr_hooks.h).
+int api_on_chr_update(const char* name, BbChrUpdateFn fn, void* user) {
+    return too_early(name, "on_chr_update") ? 1 : chr_hooks::add(name, changes_the_game(name), fn, user);
+}
+
 int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, name ? shader_owner(name) : 0, fn, user); }
 
 int api_draw_texture_name(std::uint64_t view, std::uint32_t id, char* out, std::size_t n) {
@@ -1329,8 +1386,20 @@ int api_key_bound(std::uint16_t scancode) {
 
 void api_draw_style(int style) { gx_draw_style(style & kGxDrawAll); }
 
+struct SceneCallback {
+    void (*fn)(std::uint64_t, void*);
+    void* user;
+    bool operator==(const SceneCallback&) const = default;
+};
+std::vector<SceneCallback> g_scene_callbacks;  // those ever given to the render queue; under g_frame_mu
+
 int api_on_scene_category(std::int32_t pass, void (*fn)(std::uint64_t, void*), void* user) {
     if (!g_image || !api_eboot_is_109()) return 1;
+    {
+        std::lock_guard<std::mutex> lk(g_frame_mu);
+        const SceneCallback c{fn, user};
+        if (fn && std::find(g_scene_callbacks.begin(), g_scene_callbacks.end(), c) == g_scene_callbacks.end()) g_scene_callbacks.push_back(c);
+    }
     render_queue_scene_insert(pass, fn, user);
     return 0;
 }
@@ -1580,11 +1649,8 @@ void api_audio_crush(int rate_hz, int bits, float lowpass_hz) {
 // Version 29: the world held still, the controller, and who else is in the
 // world.
 bool plugin_named(const char* name) {
-    if (!name || !name[0]) return false;
-    for (const Plugin& p : g_plugins) {
-        if (p.name == name && !p.visitor) return true;
-    }
-    return false;
+    const Known k = known(name);
+    return k.here && !k.visitor;
 }
 
 int api_world_pause(const char* name, int paused) {
@@ -1817,14 +1883,12 @@ int api_panel_state(const char* name, BbPanelState* out) {
 }
 
 int api_option_set(const char* name, const char* key, const char* value) {
-    if (!key || !value || !plugin_named(name)) return 1;
-    for (const Plugin& p : g_plugins) {
-        if (p.name != name || p.visitor) continue;
-        for (const BbOption* o = p.options; o && o->type != BB_OPT_END; ++o) {
-            if (o->key && std::strcmp(o->key, key) == 0 && (o->type & 0xffu) != BB_OPT_HEADING && (o->type & 0xffu) != BB_OPT_ACTION) {
-                plugins_set_option(name, key, value);
-                return 0;
-            }
+    const Known k = known(name);
+    if (!key || !value || !k.here || k.visitor) return 1;
+    for (const BbOption* o = k.options; o && o->type != BB_OPT_END; ++o) {
+        if (o->key && std::strcmp(o->key, key) == 0 && (o->type & 0xffu) != BB_OPT_HEADING && (o->type & 0xffu) != BB_OPT_ACTION) {
+            plugins_set_option(name, key, value);
+            return 0;
         }
     }
     return 1;
@@ -1928,8 +1992,11 @@ const BbHostApi g_api = {
     &api_panel_rows, &api_panel_value, &api_panel_open,
     &api_cutscene,
     &api_screen_shapes,
-    &api_overlay_image_set, &api_overlay_image_place, &api_overlay_area,
     &api_on_draw, &api_draw_texture_name, &api_draw_state, &api_draw_state_make,
+    &api_on_task, &api_event_instruction, &api_event_condition, &api_talk_function, &api_talk_command,
+    &api_on_chr_update,
+    {},  // fork_reserved
+    &api_overlay_image_set, &api_overlay_image_place, &api_overlay_area,
 };
 
 std::string read_file(const std::string& path) {
@@ -2019,6 +2086,43 @@ bool is_plugin_file(const std::string& n) {
 #endif
 }
 
+// The file of each plugin's name in `dirs` (host/plugin_files.h): a later folder's, but for an official copy fetched into
+// the player's folder that is older than the one the package brought. Only a name that lies in two folders is opened.
+std::map<std::string, std::string> plugin_files_of(const std::vector<std::string>& dirs, bool say) {
+    const bool signed_only = config_value("plugins.signed_only") == "true";
+    // 1: signed with the release key; 0: not signed; -1: changed since it was.
+    const auto signature = [](const std::string& path) {
+        const std::string sig = read_file(path + ".sig");
+        if (sig.empty()) return 0;
+        return updater::signature_ok(read_file(path), sig, updater::release_key()) ? 1 : -1;
+    };
+    return bbhost::plugin_files::pick(
+        dirs,
+        [](const std::string& dir) {
+            std::vector<std::string> names, out;
+            if (!host_list_dir(dir.c_str(), &names)) return out;
+            for (const std::string& n : names) {
+                if (is_plugin_file(n)) out.push_back(n);
+            }
+            return out;
+        },
+        [&](const std::string& path) { return signature(path) == 1; },
+        [&](const std::string& path) {
+            std::string version, err;
+            const int s = signature(path);
+            if (s < 0 || (s == 0 && signed_only)) return version;  // (plugins_load would refuse it)
+            void* h = open_lib(path, &err);
+            if (!h) return version;
+            const auto* info = static_cast<const BbPluginInfo*>(sym(h, "bb_plugin_info"));
+            if (info && info->version) version = info->version;
+            close_lib(h);
+            return version;
+        },
+        [&](const std::string& path, const std::string& version, const std::string& taken, const std::string& newer) {
+            if (say) host_log("plugin: %s is version %s; %s, version %s, is loaded in its place", path.c_str(), version.c_str(), taken.c_str(), newer.c_str());
+        });
+}
+
 }  // namespace
 
 // Other players connected to this world - their characters here or the game's
@@ -2038,6 +2142,101 @@ int host_chr_list(BbChr* out, std::size_t max, std::size_t* count) { return api_
 int host_param_get(const char* table, std::uint32_t id, const char* field, char* out, std::size_t n) {
     return api_param_get(table, id, field, out, n);
 }
+
+namespace {
+
+// What a plugin holds of the game: let go as it is turned off, or gives up at the start.
+void let_go(const std::string& name) {
+    world_pause_drop(name);                // the world
+    scene_look_drop_hud(name.c_str());     // the HUD
+    drop_look(name);                       // its look
+    plugin_panel_hide(name);               // its panel
+    host_plugin_take_drop(name.c_str());   // the controls it takes
+}
+
+// Whether `fn` is code of the plugin's library.
+bool its_own(const Plugin& p, const void* fn) {
+#if defined(_WIN32)
+    HMODULE h = nullptr;
+    return fn && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(fn), &h) &&
+           h == p.handle;
+#else
+    Dl_info here{}, there{};
+    const void* const entry = p.image ? reinterpret_cast<const void*>(p.image) : reinterpret_cast<const void*>(p.init);
+    return fn && dladdr(fn, &there) && dladdr(entry, &here) && there.dli_fbase == here.dli_fbase;
+#endif
+}
+
+// One that gives up, in its init or its image phase (`changes`): the game goes on as if it had not been there. What it has
+// registered goes, by its name where the call took that, else by whose code it is; what it has changed in the image and
+// the library functions it has replaced are as they were. The looks set by calls without a name (draw_style, scene_*,
+// audio_crush, view_cutaway) stay as it left them.
+//
+// Its library stays loaded: its code has run, and a thread of its own may still be in it.
+void drop_plugin(const Plugin& p, ImageChanges* changes) {
+    render_hooks_drop(p.name);
+    draw_hooks::drop_plugin(p.name);
+    task_hooks::drop_plugin(p.name);
+    script_hooks::drop_plugin(p.name);
+    chr_hooks::drop_plugin(p.name);
+    let_go(p.name);
+    const auto its = [&](const auto& c) { return its_own(p, reinterpret_cast<const void*>(c.fn)); };
+    {
+        std::lock_guard<std::mutex> lk(g_frame_mu);
+        std::erase_if(g_frame_callbacks, its);
+        std::erase_if(g_flag_callbacks, its);
+        std::erase_if(g_world_callbacks, its);
+        std::erase_if(g_option_callbacks, its);
+        std::erase_if(g_action_callbacks, its);
+        std::erase_if(g_camera_callbacks, its);
+        std::erase_if(g_view_callbacks, its);
+        std::erase_if(g_scene_callbacks, [&](const SceneCallback& c) {
+            if (!its(c)) return false;
+            render_queue_scene_insert(-1, c.fn, c.user);
+            return true;
+        });
+    }
+    if (its_own(p, reinterpret_cast<const void*>(camera_target::callback))) camera_target::drop();
+    {
+        std::lock_guard<std::mutex> lk(g_rules_mu);
+        std::erase_if(g_world_rules_callbacks, its);
+        g_rules.erase(p.name);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_screen_mu);
+        g_screen.erase(p.name);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_aa_mu);
+        g_aa_claims.erase(p.name);
+    }
+    gpu::overrides_drop_owner(p.shader_owner);
+    {
+        std::lock_guard<std::mutex> lk(g_shader_owner_mu);
+        g_shader_owners.erase(p.name);
+    }
+    if (const std::string root = overlay_root(); !root.empty() && !p.name.empty() && !std::strpbrk(p.name.c_str(), "/\\.:")) {
+        std::error_code ec;
+        std::filesystem::remove_all(root + "/" + p.name, ec);  // the files it wrote for this run (overlay_file)
+    }
+    for (auto r = p.replaced.rbegin(); r != p.replaced.rend(); ++r) {
+        for (Plugin& later : g_plugins)
+            for (Replaced& x : later.replaced)
+                if (x.name == r->name && x.was.fn == r->fn) x.was = r->was;
+        if (registered_hle(r->name.c_str()).fn != r->fn) continue;  // another has replaced it since
+        register_hle_again(r->name.c_str(), r->was);
+        if (g_image) rebind_import(g_image, r->name);
+    }
+    // Its hooks: the image is as it was, and where another's was placed over one of them that leads nowhere now.
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    for (std::size_t i = 0; i < g_hooks.size(); ++i) {
+        Hook& h = *g_hooks.own(i);
+        if (its_own(p, reinterpret_cast<const void*>(h.fn)) || its_own(p, reinterpret_cast<const void*>(h.fn2))) h = {};
+    }
+    if (changes) changes->undo(g_image);
+}
+
+}  // namespace
 
 void plugins_load() {
     if (const char* e = std::getenv("BBHOST_PLUGINS"); e && e[0] == '0') {
@@ -2065,14 +2264,7 @@ void plugins_load() {
             }
         }
     }
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : dirs) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = plugin_files_of(dirs, true);
     // Official plugins carry <file>.sig: the release key's Ed25519 signature
     // over the file, made by the release workflow. A plugin with a signature
     // that does not verify was changed after signing and is not loaded;
@@ -2156,6 +2348,9 @@ void plugins_load() {
         if (p.visitor || p.dormant) {
             render_hooks_plugin_on(p.name, false);
             draw_hooks::plugin_on(p.name, false);
+            task_hooks::plugin_on(p.name, false);
+            script_hooks::plugin_on(p.name, false);
+            chr_hooks::plugin_on(p.name, false);
         }
         if (const int aa = render_api::aa_of_flags(flags); aa != kAaNone) {
             std::lock_guard<std::mutex> lk(g_aa_mu);
@@ -2175,20 +2370,10 @@ void plugins_load() {
         }
         if (p.init) {
             const int r = p.init(&g_api);
+            p.replaced = std::exchange(g_replaced, {});
             if (r != 0) {
-                host_log("plugin: %s: init returned %d; unloaded", p.name.c_str(), r);
-                render_hooks_drop(p.name);  // what it registered goes with it
-                draw_hooks::drop_plugin(p.name);
-                {
-                    std::lock_guard<std::mutex> lk(g_aa_mu);
-                    g_aa_claims.erase(p.name);
-                }
-                gpu::overrides_drop_owner(p.shader_owner);
-                {
-                    std::lock_guard<std::mutex> lk(g_shader_owner_mu);
-                    g_shader_owners.erase(p.name);
-                }
-                close_lib(h);
+                host_log("plugin: %s: init returned %d; out, with all it has registered", p.name.c_str(), r);
+                drop_plugin(p, nullptr);
                 continue;
             }
         }
@@ -2207,6 +2392,7 @@ void plugins_load() {
         } else {
             host_log("plugin: %s loaded%s (%s)", p.name.c_str(), official ? ", official" : "", path.c_str());
         }
+        const std::lock_guard<std::mutex> lk(g_plugins_mu);
         g_plugins.push_back(p);
     }
     aa_update();
@@ -2226,6 +2412,7 @@ void plugins_load() {
 
 void plugins_image(ElfImage* image) {
     g_image = image;
+    script_hooks::install();
     if (!g_plugins.empty() && api_eboot_is_109()) {
         world_pause_install(image);  // plugin API 29's world_pause
         static const std::uint8_t prologue[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
@@ -2243,22 +2430,21 @@ void plugins_image(ElfImage* image) {
     for (std::size_t i = 0; i < g_plugins.size();) {
         Plugin& p = g_plugins[i];
         if (p.image) {
+            ImageChanges changes;
+            const bool camera = g_camera_hooked, view = g_view_hooked;
+            t_changes = &changes;
             const int r = p.image(&g_api);
+            t_changes = nullptr;
             if (r != 0) {
-                host_log("plugin: %s: image phase returned %d; unloaded", p.name.c_str(), r);
-                render_hooks_drop(p.name);
-                draw_hooks::drop_plugin(p.name);
+                host_log("plugin: %s: image phase returned %d; out, with all it has registered and changed", p.name.c_str(), r);
+                drop_plugin(p, &changes);
+                g_camera_hooked = camera, g_view_hooked = view;  // (site_hook)
                 {
-                    std::lock_guard<std::mutex> lk(g_aa_mu);
-                    g_aa_claims.erase(p.name);
+                    const std::lock_guard<std::mutex> lk(g_plugins_mu);
+                    g_plugins.erase(g_plugins.begin() + static_cast<std::ptrdiff_t>(i));
                 }
-                gpu::overrides_drop_owner(p.shader_owner);
-                {
-                    std::lock_guard<std::mutex> lk(g_shader_owner_mu);
-                    g_shader_owners.erase(p.name);
-                }
-                close_lib(p.handle);
-                g_plugins.erase(g_plugins.begin() + static_cast<std::ptrdiff_t>(i));
+                const std::lock_guard<std::mutex> lk(g_ruleset_mu);
+                g_ruleset.clear();  // it counted as one of this session's rules
                 continue;
             }
         }
@@ -2321,6 +2507,7 @@ void plugins_frame() {
         now = g_frame_callbacks;
         loads = g_world_callbacks;
     }
+    const std::uint64_t called = __rdtsc();
     for (const MenuRequest& r : requests) {
         if (r.action) {
             host_log("plugin: %s: action %s", r.name.c_str(), r.key.c_str());
@@ -2334,19 +2521,19 @@ void plugins_frame() {
             const bool on = r.value == "true";
             for (Plugin& p : g_plugins) {
                 if (p.name != r.name) continue;
-                p.dormant = !on;
+                {
+                    const std::lock_guard<std::mutex> lk(g_plugins_mu);
+                    p.dormant = !on;
+                }
                 gpu::overrides_owner_on(p.shader_owner, on);  // its shader overrides with it
             }
-            if (!on) {
-                world_pause_drop(r.name);  // and its hold on the world
-                scene_look_drop_hud(r.name.c_str());  // and on the HUD
-                drop_look(r.name);  // and its look
-                plugin_panel_hide(r.name);  // and its panel
-                host_plugin_take_drop(r.name.c_str());  // and the controls it takes
-            }
+            if (!on) let_go(r.name);
             host_log("plugin: %s turned %s", r.name.c_str(), on ? "on" : "off");
             if (render_hooks_plugin_on(r.name, on)) republish_settings();
             draw_hooks::plugin_on(r.name, on);
+            task_hooks::plugin_on(r.name, on);
+            script_hooks::plugin_on(r.name, on);
+            chr_hooks::plugin_on(r.name, on);
             aa_update();
         } else if (r.kept) {
             const std::string raw = toml_value(r.value);
@@ -2374,6 +2561,7 @@ void plugins_frame() {
     }
     host_plugin_pad_frame();  // the controller's presses since the last frame, the same for every reader (pad)
     for (const FrameCallback& c : now) c.fn(c.user);
+    task_loop_called(__rdtsc() - called);  // the plugins' part of the frame, in the performance lines (decomp/tasks/runner.h)
 }
 
 void plugins_event_flag(unsigned id, bool value) {
@@ -2395,14 +2583,7 @@ std::vector<std::string> plugins_dirs() {
 }
 
 std::vector<PluginEntry> plugins_scan() {
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : plugins_dirs()) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = plugin_files_of(plugins_dirs(), false);
     std::vector<PluginEntry> out;
     for (const auto& [name, path] : files) {
         PluginEntry e;
@@ -2520,15 +2701,13 @@ std::string ruleset_seed(const std::string& seed) { return bb::seed_token(seed);
 namespace {
 // The rules this session's own world is played by (not a host's).
 std::string own_ruleset() {
-    static std::mutex mu;
-    static std::string cached;
-    std::lock_guard<std::mutex> lk(mu);
+    std::lock_guard<std::mutex> lk(g_ruleset_mu);
     std::map<std::string, std::string> own;
     {
         std::lock_guard<std::mutex> rk(g_rules_mu);
         own = g_rules;
     }
-    if (!cached.empty() && own.empty()) return cached;
+    if (!g_ruleset.empty() && own.empty()) return g_ruleset;
     std::vector<std::string> parts;
     bool unseeded = false;
     for (const Plugin& p : g_plugins) {
@@ -2551,7 +2730,7 @@ std::string own_ruleset() {
     // the manifests have applied, so the rules are kept only from then on.
     for (const std::string& name : patch_manifests_gameplay()) parts.push_back(patch_rule_token(name));
     const std::string out = ruleset_join(parts);
-    if (!unseeded && patch_manifests_done()) cached = out;
+    if (!unseeded && patch_manifests_done()) g_ruleset = out;
     static std::string logged;
     if (out != logged) {
         logged = out;

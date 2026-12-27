@@ -2352,9 +2352,9 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     return i18n::trs(r);
                 };
                 for (const std::string& r : failed) {
-                    if (r.find("LDS use outside a compute shader") != std::string::npos)
-                        details += "\n" + tf("Not compiled alone (%s): vertex shaders that write LDS, which only run inside another "
-                                              "stage (tessellation); they are compiled when the game draws them.",
+                    if (r.find("LDS use outside a compute shader") != std::string::npos)  // a compile before v0.3.0
+                        details += "\n" + tf("Not compiled alone (%s): domain shaders, the second half of a tessellated surface's; "
+                                              "they are compiled with their first half when the game draws them.",
                                               r.substr(r.rfind(' ') + 1).c_str());
                     else
                         details += "\n" + tf("Failed: %s", counted_reason(r).c_str());

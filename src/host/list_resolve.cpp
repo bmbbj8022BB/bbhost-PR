@@ -73,12 +73,12 @@ int run_commit_from_env() {
 }  // namespace
 
 namespace {
-// Whether stage 4b's pool may commit draws ahead (BBHOST_GXVK_LISTS=splice*,
-// segments*, or unset with the homes asked for: the segments follow them),
-// read from the environment as g_parts is.
+// Whether stage 4b's pool may commit draws ahead (BBHOST_GXVK_LISTS=segments*,
+// or unset with the homes asked for: the segments follow them), read from the
+// environment as g_parts is.
 bool lists_may_splice_from_env() {
     const char* l = std::getenv("BBHOST_GXVK_LISTS");
-    if (l && *l) return std::strncmp(l, "splice", 6) == 0 || std::strncmp(l, "segments", 8) == 0;
+    if (l && *l) return std::strncmp(l, "segments", 8) == 0;
     const char* h = std::getenv("BBHOST_GXVK_HOMES");
     return h && h[0] == '1' && !h[1];
 }
@@ -223,8 +223,7 @@ constexpr int kShapes = 4;
 // Flips from a draw's GX call to the command processor reaching it: 0, 1, 2, 3 and more.
 constexpr int kLags = 4;
 
-const char* const kSplitName[kSplits] = {"targets",  "wait",        "label",       "copy",  "dispatch",    "query",
-                                         "YEBIS/Scaleform", "CP write", "predication", "constant engine", "call", "draw packet",
+const char* const kSplitName[kSplits] = {"targets", "wait", "label", "copy", "dispatch", "query", "YEBIS/Scaleform", "call",
                                          "submission end"};
 
 struct Counts {
@@ -389,13 +388,13 @@ void log_batch() {
     const auto n = [](int k) { return g_batch_n[k].load(std::memory_order_relaxed); };
     const u64 asked = n(kBatchTargetsAsked);
     host_log("list-resolve: run batching (%s): targets shared with the draw before for %llu of %llu draws (%.1f%%); not "
-             "shared: something in order since %llu, the GPU mutex taken by another %llu, a target made or resized %llu, an HTILE fill "
-             "noted or taken %llu, other targets or state %llu, a draw that does not share %llu; compared %llu, differed %llu; lite drains at a "
-             "draw's first vertex record %llu; constant-buffer bindings that took the copy an earlier draw of their run took %llu "
-             "(compared %llu, differed %llu)",
+             "shared: something in order since %llu, the GPU mutex taken by another %llu, a target made or resized %llu, other "
+             "targets or state %llu, a draw that does not share %llu; compared %llu, differed %llu; lite drains at a draw's first vertex "
+             "record %llu; constant-buffer bindings that took the copy an earlier draw of their run took %llu (compared %llu, differed "
+             "%llu)",
              batch_compare() ? "compare" : "on", static_cast<ull>(n(kBatchTargetsShared)), static_cast<ull>(asked),
              pct(n(kBatchTargetsShared), asked), static_cast<ull>(n(kBatchMissSplit)), static_cast<ull>(n(kBatchMissLock)),
-             static_cast<ull>(n(kBatchMissRemade)), static_cast<ull>(n(kBatchMissFill)), static_cast<ull>(n(kBatchMissInputs)),
+             static_cast<ull>(n(kBatchMissRemade)), static_cast<ull>(n(kBatchMissInputs)),
              static_cast<ull>(n(kBatchMissKind)),
              static_cast<ull>(n(kBatchCompared)), static_cast<ull>(n(kBatchDiffered)), static_cast<ull>(n(kBatchDrains)),
              static_cast<ull>(n(kBatchCbShared)), static_cast<ull>(n(kBatchCbCompared)), static_cast<ull>(n(kBatchCbDiffered)));

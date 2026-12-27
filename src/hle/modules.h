@@ -68,7 +68,10 @@ struct GuestMapInfo {
 };
 void hle_kernel_snapshot_maps(std::vector<GuestMapInfo>& out);
 std::uint64_t hle_kernel_maps_generation();  // changes whenever the map list does
-std::uint64_t hle_kernel_map_host(std::uint64_t len);  // host read/write memory in the GPU page table; 0 on failure
+// Host read/write memory in the GPU page table, a memory file's with `by_file` (Linux alone); 0 on failure.
+std::uint64_t hle_kernel_map_host(std::uint64_t len, bool by_file = false);
+// The file behind an address of a mapping hle_kernel_map_host made with one, and the address's offset in it; -1: none.
+int hle_kernel_host_file(std::uint64_t va, std::uint64_t* offset);
 std::uint64_t hle_kernel_gpu_alias(std::uint64_t va);  // direct memory's GPU alias of a CPU address; 0 when none
 std::uint64_t hle_kernel_mappings_of(std::uint64_t va);
 // Write-protects [va, va+len) for the texture cache when it is direct memory
@@ -114,21 +117,10 @@ std::uint64_t hle_gnm_walked_floor();
 // hle_gnm_submitted_total counts them (1 the first); 0 on any other thread.
 std::uint64_t hle_gnm_cp_job_seq();
 std::string hle_gnm_flush_reasons();
-// BBHOST_ARENA_MONITOR=1: per-flip scan of the game's command-arena markers
-// (logs `arena: LOW`). The report carries the arena-wait counts whenever the
-// wait has run, and the per-arena states under the monitor ("" otherwise).
-void hle_gnm_arena_flip();
-std::string hle_gnm_arena_report();
+std::string hle_gnm_arena_report();  // the command arena's acquires that waited; empty when none did
 // Replaces the game's command-arena acquire (guest 0x2ad3b80, runtime.cpp):
 // the same scan, but a failed one waits for the GPU to free a chunk.
 GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out);
-// Whether [va, va + bytes) lies in a command arena the host acquire has seen;
-// `chunk_base` (optional) gets the chunk holding va.
-bool hle_gx_arena_overlap(std::uint64_t va, std::uint64_t bytes, std::uint64_t* chunk_base);
-bool hle_gx_arena_marker(std::uint64_t va);  // the last word of a chunk in a known arena
-bool hle_gx_arena_covers_marker(std::uint64_t va, std::uint64_t bytes);  // a range covering any chunk's marker
-bool hle_gnm_arena_monitor();  // BBHOST_ARENA_MONITOR=1
-bool hle_gnm_arena_early_free();  // BBHOST_ARENA_EARLY_FREE=1
 // The buttons the last scePadRead handed the game (system.cpp).
 std::uint32_t hle_pad_delivered_buttons();
 // How long ago (seconds) Cross or Circle last went down in what the game was
@@ -154,9 +146,6 @@ std::string hle_gx_source_window();
 void hle_gnm_label_report();
 // Addresses whose waits timed out, against how often we wrote them.
 void hle_gnm_wait_report();
-// Diagnostic: warn when a GPU-side write lands on a recently submitted command
-// buffer (which would erase packets the command processor has not read yet).
-void hle_gnm_warn_if_command_buffer(const char* what, std::uint64_t va, std::size_t bytes);
 void hle_gnm_dump_recent_writes(std::uint64_t near, unsigned count);
 // Crash diagnostics: the recorded CP writes over [va, va + bytes) or of `value`.
 void hle_gnm_find_writes(std::uint64_t va, std::uint64_t bytes, std::uint64_t value);
@@ -189,6 +178,7 @@ int hle_save_writable_mounts();  // saves mounted for writing now (system.cpp)
 // the window shows (a live resolution change renders into buffers allocated
 // for the largest size). 0, 0 shows the whole buffer.
 void hle_video_set_picture(unsigned w, unsigned h);
+bool hle_video_picture(unsigned* w, unsigned* h);  // false while the whole buffer is shown
 // A pad press the game reads as the player's: `button` (the pad's bits) from
 // `delay_ms` on, held `hold_ms`. Any thread.
 void hle_pad_tap(std::uint32_t button, int delay_ms, int hold_ms);
@@ -262,13 +252,7 @@ const GpuDrawInputs* hle_gx_native_peek(std::uint64_t id, const struct GxDrawObj
 // thread's next unpack), its user data as a token draw has it - without taking
 // it. False when the slot is not stored or not this token's.
 bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects);
-// Stage 4b.1a's pool (host/gxvk_lists.h): a draw token's slot held for reading
-// on a pool thread while it is stored and not taken - its inputs, and its
-// objects copied into `objects` with their records (unpacked into the calling
-// thread's own set when packed) - until hle_gx_native_unpin(id); the command
-// processor's take waits for it. Null (nothing held) otherwise.
-const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, struct GxDrawObjects* objects);
-void hle_gx_native_unpin(std::uint64_t id);
+void hle_gx_native_unpin(std::uint64_t id);  // a slot hle_gx_native_pin_copy held, given back
 // Stage 4b.2: token `id`'s slot given back without a take - the draw of a
 // spliced segment's member, drawn already. False when the slot was not that
 // token's, stored (the caller takes it the usual way then).
@@ -278,20 +262,19 @@ bool hle_gx_native_skip(std::uint64_t id);
 // draw's token), for stage 4b.2's pool, which reads a list's packets between
 // its draws' tokens.
 int hle_gnm_list_split_of(std::uint32_t op, const std::uint32_t* body, std::size_t n);
-// Stage 4b.1b's pool: as hle_gx_native_pin, the inputs copied into `in` with a
-// token draw's user data at the take (gx_trace.cpp); null also when those come
-// from the register file. Given back with hle_gx_native_unpin(id).
+// Stage 4b.1b's pool (host/gxvk_lists.h): a draw token's slot held for reading
+// on a pool thread while it is stored and not taken - the command processor's
+// take waits for it - its inputs copied into `in` with a token draw's user data
+// at the take (gx_trace.cpp), its objects into `objects` with their records
+// (unpacked into the calling thread's own set when packed). Null (nothing held)
+// otherwise, and also when those come from the register file. Given back with
+// hle_gx_native_unpin(id).
 // `own_records`: set when the records are the calling thread's own copy (packed records unpacked) - then nothing of
 // the slot is read after this, and the caller may give it back at once.
 const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects, bool* own_records = nullptr);
-// BBHOST_GX_NATIVE_COPIES: a GX buffer-copy pass's copy token, a type-3 NOP
+// A GX buffer-copy pass's copy token, a type-3 NOP
 // with payload {kGxCopyMagic, id low, id high}; runs the call's copies.
 constexpr std::uint32_t kGxCopyMagic = 0x50434242u;  // "BBCP"
-// GX's fill primitive (0x2ab5380) and the per-slice colour clear
-// (0x2ab4ef0) write a fill token, {kGxFillMagic, id low, id high}, in place of
-// their fill dispatch; the command processor runs the fills there.
-constexpr std::uint32_t kGxFillMagic = 0x4c464242u;  // "BBFL"
-void hle_gx_fill_token(std::uint64_t id);
 // The texture upload (0x2ab35e0) writes an upload token in place
 // of its dispatches; the command processor copies the rows into the image.
 constexpr std::uint32_t kGxUploadMagic = 0x50554242u;  // "BBUP"
@@ -303,11 +286,11 @@ void hle_gx_image_copy_token(std::uint64_t id);
 // GX's colour and depth-stencil clears (0x2ab4ef0 and 0x2ab5f50, which
 // ClearRenderTargetView and ClearDepthStencilView call and the engine also
 // calls directly) write a clear token, {kGxClearMagic, id low, id high},
-// naming the view (BBHOST_GX_CLEAR_VIEWS); the command processor clears the
-// view's image. With an id of 0 the clear itself follows, kGxClearWords
-// dwords (YEBIS's, decomp/yebis/clear.cpp, a leaf that keeps no record): the
-// colour target's five words (CB_COLOR BASE, PITCH, SLICE, VIEW, INFO), the
-// colour, the view's extent and its resource's generation (0: not known).
+// naming the view; the command processor clears the view's image. With an id
+// of 0 the clear itself follows, kGxClearWords dwords (YEBIS's, decomp/yebis/
+// clear.cpp, a leaf that keeps no record): the colour target's five words
+// (CB_COLOR BASE, PITCH, SLICE, VIEW, INFO), the colour, the view's extent and
+// its resource's generation (0: not known).
 constexpr std::uint32_t kGxClearMagic = 0x4c434242u;  // "BBCL"
 constexpr std::uint32_t kGxClearWords = 11;
 void hle_gx_clear_token(std::uint64_t id);
@@ -317,18 +300,13 @@ void hle_gx_clear_words(const std::uint32_t* w);
 // (GpuClearView::rect: the sun's shadow atlas a quadrant at a time,
 // engine/shadow_cadence.h). Taken by that clear; w 0 drops a request.
 void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h);
-// Whether depth clears are clear tokens alone (BBHOST_GX_CLEAR_VIEWS=2, the
-// default, with the native GX path): the only way a rectangle is honoured.
-bool hle_gx_depth_clear_rects_work();
-// Requests a clear could not honour since the start (no token: it cleared whole).
+// Requests no clear honoured since the start (no room for its token).
 std::uint64_t hle_gx_depth_clear_rects_refused();
 // GX's CopyStructureCount (0x2568be0) writes a count copy token,
-// {kGxCountCopyMagic, id low, id high} (BBHOST_GX_COUNT_COPIES): the
-// destination and the UAV's count word; `check` when the packet still
-// follows (the switch's check mode). The command processor copies the word
-// (hle_gnm_count_copy).
+// {kGxCountCopyMagic, id low, id high}: the destination and the UAV's count
+// word. The command processor copies the word (hle_gnm_count_copy).
 constexpr std::uint32_t kGxCountCopyMagic = 0x43534242u;  // "BBSC"
-bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src, bool* check);
+bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src);
 // A Scaleform HAL draw (0x73e670, 0x73e6b0, 0x73e640) or a utility draw
 // through the Gnm wrapper writes a draw token built from their objects. For a
 // draw whose record is in the map: the draw's inputs (its objects through
@@ -359,9 +337,8 @@ void hle_gx_copy_token(std::uint64_t id);
 constexpr std::uint32_t kGxYebisMagic = 0x42595242u;  // "BRYB"
 // GX's pipeline drain as a barrier token (decomp/gx/drain_token.cpp): a
 // two-dword NOP {kGxBarrierMagic} where gx_command_buffer_wait_for_eop wrote
-// its label, end-of-pipe event and wait. The command processor takes it as
-// that wait: what it writes to memory itself after it goes behind the work
-// before it, on the GPU's timeline.
+// its label, end-of-pipe event and wait. Nothing has to wait there: the
+// renderer orders its own work. The command processor counts it.
 constexpr std::uint32_t kGxBarrierMagic = 0x52424242u;  // "BBBR"
 // An occlusion query's begin or end as one token (decomp/gx/query_token.cpp):
 // {kGxQueryMagic, block | kind, block >> 32}, kind 0 a begin (the block reset,

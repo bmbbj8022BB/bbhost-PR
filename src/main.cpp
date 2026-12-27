@@ -1,4 +1,5 @@
 #include "engine/frame_pool.h"
+#include "engine/graphics_patch.h"
 #include "engine/key_prompts.h"
 #include "engine/texture_mods.h"
 #include "decomp/decomp.h"
@@ -26,6 +27,7 @@
 #include "engine/sf_heap_probe.h"
 #include "guest_abi.h"
 #include "hle/fs.h"
+#include "hle/guest_console.h"
 #include "core/mods.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
@@ -41,7 +43,8 @@
 #endif
 #include "host/settings.h"
 #include "engine/debug_menu.h"
-#include "host/draw_hooks.h"
+#include "host/plugin_calls.h"
+#include "host/script_hooks.h"
 #include "host/plugins.h"
 #include "host/sampler.h"
 #include "host/audio.h"
@@ -83,6 +86,7 @@
 #include <ucontext.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <dlfcn.h>
 #include <link.h>
 #endif
@@ -105,6 +109,11 @@ void exit_step(const char* step) {
         host_window_pump();
     }
 }
+
+// Ended from outside - SIGTERM (`timeout`, a harness, the desktop or Steam stopping the game), Ctrl-C, a terminal or a
+// console closed: once the game runs (g_end_taken), the window's thread ends the run as it does for a closed window, so
+// that a save being written finishes and what was compiled since the last periodic write is kept (on_term).
+std::atomic<bool> g_end_asked{false}, g_end_taken{false};
 
 // Saves first: an exit waits while the game has a save mounted for writing
 // (its threads keep running, so the write ends), up to 30 s - a mount still
@@ -135,11 +144,7 @@ void exit_deadline(int code, double seconds) {
         host_log("exit: not done %.0f s on, at %s - the rest skipped (the renderer, the GPU or the driver is stuck), saves first, then the end",
                  seconds, at ? at : "its start");
         exit_wait_for_saves(false);
-        std::fflush(nullptr);
-#if defined(_WIN32)
-        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-#endif
-        _exit(code);
+        host_end_process(code);
     }).detach();
 }
 
@@ -270,6 +275,7 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
         return e ? std::strtod(e, nullptr) : 0.0;
     }();
     static const auto run_start = std::chrono::steady_clock::now();
+    g_end_taken.store(true);
     static const std::uint64_t fault_flip = [] {
         const char* e = std::getenv("BBHOST_FAULT_AT_FLIP");
         return e ? std::strtoull(e, nullptr, 10) : 0ull;
@@ -293,13 +299,7 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
                 host_window_stop();
                 exit_step("write_pgo_profile (the window closed)");
                 write_pgo_profile();
-                std::fflush(nullptr);
-#if defined(_WIN32)
-                // Not ExitProcess (what _exit is here): it detaches every DLL
-                // under the loader lock, and a driver thread inside one hangs it.
-                TerminateProcess(GetCurrentProcess(), 0);
-#endif
-                _exit(0);
+                host_end_process(0);
             }
             if (fault_flip && hle_video_flip_count() >= fault_flip) {
                 // BBHOST_FAULT_AT_FLIP: a deliberate null write on this thread,
@@ -316,13 +316,18 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
                 if (kind && !std::strcmp(kind, "invalid")) std::fclose(static_cast<FILE*>(nullptr));
                 *static_cast<volatile int*>(nullptr) = 1;
             }
-            if ((exit_flip && hle_video_flip_count() >= exit_flip) ||
+            const bool asked = g_end_asked.load();
+            if (asked || (exit_flip && hle_video_flip_count() >= exit_flip) ||
                 (exit_seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count() >= exit_seconds) ||
                 hle_video_test_exit_requested()) {
                 // The guest keeps running while this prints; the window is
                 // not stopped (that waits for the GPU lock the command
                 // processor may hold), the process just ends.
-                host_log("exit: flip %llu reached (BBHOST_EXIT_FLIP)", static_cast<unsigned long long>(exit_flip));
+                if (asked) host_log("exit: asked to end, by a signal or a closed console");
+                else host_log("exit: flip %llu reached (BBHOST_EXIT_FLIP)", static_cast<unsigned long long>(exit_flip));
+#if !defined(_WIN32)
+                ::alarm(0);  // (on_term's: this thread has it in hand)
+#endif
                 g_exit_pumps.store(windowed);
                 exit_wait_for_saves(windowed);
                 exit_deadline(0, 30.0);
@@ -343,13 +348,7 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
                 if (!saved.load()) host_log("exit: the pipeline cache save did not finish in 5 s; leaving without it");
                 exit_step("write_pgo_profile");
                 write_pgo_profile();
-                std::fflush(nullptr);
-#if defined(_WIN32)
-                // Not ExitProcess: it detaches every DLL under the loader
-                // lock, and a guest or driver thread inside one hangs it.
-                TerminateProcess(GetCurrentProcess(), 0);
-#endif
-                _exit(0);
+                host_end_process(0);
             }
             // The window's input and events every 4 ms, on the high-resolution
             // timer: sleep_for is winpthreads' Sleep on Windows, a 15.6 ms
@@ -508,11 +507,7 @@ void device_lost_exit(bool windowed) {
         exit_step("waiting for the pipeline cache's save");
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    std::fflush(nullptr);
-#if defined(_WIN32)
-    TerminateProcess(GetCurrentProcess(), 3);
-#endif
-    _exit(3);
+    host_end_process(3);
 }
 
 void exit_reports() {
@@ -543,6 +538,8 @@ void exit_reports() {
     key_prompts_report();
     exit_step("decomp_report");
     decomp_report();
+    exit_step("script_hooks_report");
+    script_hooks::report();
     exit_step("mouse_camera_report");
     mouse_camera_report();
     exit_step("fmod_ring_report");
@@ -550,26 +547,41 @@ void exit_reports() {
     facegen_jobs_report();
     exit_step("sf_text_layout_report");
     sf_text_layout_report();
+    exit_step("the game's prints");
+    bb::guest_console::flush_all();
     exit_step("the reports written");
 }
 
 #if !defined(_WIN32)
 // SIGTERM lands on whichever thread the kernel picks, often a guest thread
 // running guest code with the guest's FS - where libc's thread state (errno,
-// the stack guard, its locks' owner) is not glibc's. The reports then crashed
-// in snprintf or write, and the run dumped core on its way out (two in ~40
-// soaks, both with a guest thread inside a memcpy). Back to the host's FS
-// first, as the crash handler does; this frame reads no guard, since it
-// starts under the guest's FS and never returns.
-__attribute__((no_stack_protector)) void on_term(int) {
+// the stack guard, its locks' owner) is not glibc's. So the first is only noted
+// (no call of libc's here) and the window's thread ends the run. One that comes
+// before there is a game to end, or that thread not taking it within ten seconds,
+// ends it here, with the reports alone. They crashed in snprintf or write under
+// the guest's FS, and the run dumped core on its way out (two in ~40 soaks, both
+// with a guest thread inside a memcpy): back to the host's FS first, as the crash
+// handler does; this frame reads no guard, since it starts under the guest's FS.
+__attribute__((no_stack_protector)) void on_term(int sig) {
+    if (sig != SIGALRM && g_end_taken.load()) {
+        if (!g_end_asked.exchange(true)) {
+            long r = SYS_alarm;
+            asm volatile("syscall" : "+a"(r) : "D"(10L) : "rcx", "r11", "memory");
+        } else if (sig == SIGINT) {
+            _exit(130);  // (Ctrl-C again: at once)
+        }
+        return;
+    }
     hle_fs_host();
     exit_reports();
     _exit(0);
 }
 #else
+// On a thread of the system's own. A closed console ends the process as this returns, or some five seconds on.
 BOOL WINAPI on_console_ctrl(DWORD) {
+    if (g_end_taken.load() && !g_end_asked.exchange(true)) Sleep(10000);  // (the window's thread ends the process)
     exit_reports();
-    _exit(0);
+    host_end_process(0);
     return TRUE;
 }
 #endif
@@ -914,7 +926,7 @@ void on_segv(int sig, siginfo_t* info, void* ctx) {
     host_log("SIGSEGV pc=0x%llx addr=0x%llx (guest pc 0x%llx)", static_cast<unsigned long long>(pc),
              static_cast<unsigned long long>(addr), static_cast<unsigned long long>(legacy_cpu_guest_pc(pc)));
     legacy_cpu_crash_line(pc);
-    if (const char* plugin = draw_hooks::in_call()) host_log("  inside plugin %s's on_draw hook (plugin API 31)", plugin);
+    if (const plugin_calls::In in = plugin_calls::t_in; in.plugin) host_log("  inside plugin %s's %s", in.plugin, in.what);
     host_log("  rax=%llx rdi=%llx rsi=%llx rdx=%llx rcx=%llx r8=%llx r13=%llx r15=%llx rsp=%llx rbp=%llx",
              static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RAX]),
              static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RDI]),
@@ -1276,7 +1288,10 @@ int main(int argc, char** argv) {
     log_cpu();
     if (!legacy_cpu_check_floor()) return 4;  // below AVX, SSE4.2 and POPCNT: said, and nothing runs
     legacy_cpu_log();
-    std::signal(SIGTERM, on_term);
+    std::signal(SIGALRM, on_term);
+    for (const int sig : {SIGTERM, SIGINT, SIGHUP}) {
+        if (std::signal(sig, on_term) == SIG_IGN && sig != SIGTERM) std::signal(sig, SIG_IGN);  // (nohup, a shell's background job)
+    }
     {
         struct sigaction sa{};
         sa.sa_sigaction = on_segv_entry;
@@ -1475,8 +1490,8 @@ int main(int argc, char** argv) {
         std::_Exit(rc);  // the GPU's threads run on: no static destructors under them
     }
 #endif
-    plugins_load();  // before the HLE table is bound: a plugin may replace an import
     register_hle();
+    plugins_load();  // over bbhost's own functions, and before the eboot's imports are bound: a plugin may replace one
 
     ElfImage image{};
     if (!load_orbis_elf(eboot, &image, legacy_cpu_arena_size())) {
@@ -1541,6 +1556,7 @@ int main(int argc, char** argv) {
         }
     }
     legacy_cpu_verify("before the guest starts");  // no patch or hook wrote into a rewritten site
+    engine_game_runs();
     host_log("calling _start 0x%llx (CRT runs _init, stack=0x%zx)",
              static_cast<unsigned long long>(image.entry), kGuestMainStack);
     run_guest_start(reinterpret_cast<GuestStart>(image.entry), stack.data(), windowed);
