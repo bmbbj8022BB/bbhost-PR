@@ -2087,6 +2087,16 @@ for _k, _v in _V041_ADD.items():
     KO.setdefault(_k, _v)
 
 
+# ---- ko_031: 0.3.1 새 문구 ----
+for _k, _v in {
+    "Distant characters": "멀리 있는 캐릭터",
+    "Every 2nd frame": "2프레임마다",
+    "Every frame": "매 프레임",
+    "How smoothly enemies and people farther away move. The game moves the ten nearest every frame and the others on the screen only every 2nd, so where many are about the farther ones look choppy beside the near ones. Every frame moves them all as it moves the near ones, for a little more work for the CPU in a crowd. While another player is in your world the game's own way stays. Changes at once.": "멀리 있는 적과 사람이 얼마나 부드럽게 움직이는지입니다. 게임은 가장 가까운 10명만 매 프레임 움직이고 화면에 보이는 나머지는 2프레임마다 움직이므로, 여럿이 있으면 먼 쪽이 끊겨 보입니다. 매 프레임은 모두를 가까운 캐릭터처럼 움직이며, 붐빌 때 CPU를 조금 더 씁니다. 다른 플레이어가 내 월드에 있는 동안에는 게임의 원래 방식을 씁니다. 바로 적용됩니다."
+}.items():
+    KO.setdefault(_k, _v)
+
+
 # ---- ko_joined BEGIN (fix_joined_keys.py가 만듦, 손대지 마) ----
 _JOINED = {
     "Requires a restart. Overlay and capture tools (OBS, RivaTuner, CapFrameX, the Discord and Steam overlays, ReShade) hook into games, and their hooks can freeze or crash this one. None (the default) keeps them all out: no overlay layer, and a hook another program puts into bbhost does nothing - use OBS's Window or Display Capture. Auto lets a tool's layer in only while the tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: started from Steam). All lets every layer in.": '다시 시작해야 적용됩니다. 오버레이·캡처 도구(OBS, RivaTuner, CapFrameX, Discord·Steam 오버레이, ReShade)는 게임에 후크를 걸며, 그 후크 때문에 이 게임이 멈추거나 꺼질 수 있습니다. 없음(기본값)은 모두 차단합니다. 오버레이 계층이 없고 다른 프로그램이 bbhost에 넣는 후크도 아무 일을 하지 않으니, OBS는 창 캡처나 디스플레이 캡처를 쓰세요. 자동은 도구가 실행 중일 때만 그 도구의 계층을 들입니다(ReShade: bbhost.exe 옆에 ReShade.ini가 있을 때, Steam 오버레이: Steam에서 시작했을 때). 모두는 모든 계층을 들입니다.',
