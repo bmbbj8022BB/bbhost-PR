@@ -55,11 +55,11 @@ struct HostConfig {
     std::string ui_language = "en";   // ui.language: "en" or "ko" (the setup window and the F9/F10 screens)
     std::string ui_font;              // ui.font: a font file with Hangul; empty: the system's (Malgun Gothic on Windows)
     int vblank_hz = 0;         // video.vblank_hz: the flip clock's rate; 0 = the display's own
-    // video.frame_clock: the Native frame clock setting's default (F10's DISPLAY,
-    // the setup window's Game page), off; what they save in bbhost-options.toml
+    // video.frame_clock: the Native frame clock setting's default (F9's DISPLAY,
+    // the setup window's Game page), on; what they save in bbhost-options.toml
     // wins over it, and BBHOST_FRAME_CLOCK=0|1 over both (config_frame_clock).
     // The file's value, before either.
-    bool frame_clock = false;
+    bool frame_clock = true;
     bool headless = false;     // video.headless / --headless / BBHOST_HEADLESS=1
     bool skip_intro = true;    // startup.skip_intro / BBHOST_SKIP_INTRO=0|1: the three company logos only
     // loading.quick_reentry / BBHOST_QUICK_REENTRY=0|1: a load after a death or
